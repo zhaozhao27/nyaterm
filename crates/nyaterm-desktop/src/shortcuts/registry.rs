@@ -39,6 +39,9 @@ pub(crate) enum ShortcutId {
     MultiplexSshWithCommand,
     ToggleLeftSidebar,
     ToggleRightSidebar,
+    SplitHorizontal,
+    SplitVertical,
+    Unsplit,
     TogglePaneFocus,
     ToggleWorkspaceFocus,
     SetStandardLayout,
@@ -93,6 +96,9 @@ impl ShortcutId {
             Self::MultiplexSshWithCommand => "tab.multiplexSshWithCommand",
             Self::ToggleLeftSidebar => "view.toggleLeftSidebar",
             Self::ToggleRightSidebar => "view.toggleRightSidebar",
+            Self::SplitHorizontal => "view.splitHorizontal",
+            Self::SplitVertical => "view.splitVertical",
+            Self::Unsplit => "view.unsplit",
             Self::TogglePaneFocus => "view.togglePaneFocus",
             Self::ToggleWorkspaceFocus => "view.toggleWorkspaceFocus",
             Self::SetStandardLayout => "view.layoutStandard",
@@ -292,7 +298,7 @@ macro_rules! shortcut {
     };
 }
 
-pub(crate) const SHORTCUT_REGISTRY: [ShortcutDefinition; 49] = [
+pub(crate) const SHORTCUT_REGISTRY: [ShortcutDefinition; 52] = [
     shortcut!(
         TerminalCopy,
         Terminal,
@@ -633,6 +639,39 @@ pub(crate) const SHORTCUT_REGISTRY: [ShortcutDefinition; 49] = [
         "meta+shift+b",
         Supported,
         "Toggles the Inspector panel."
+    ),
+    shortcut!(
+        SplitHorizontal,
+        View,
+        "settings.shortcutLabels.splitHorizontal",
+        Workspace,
+        ShortcutKind::Direct,
+        "ctrl+shift+alt+h",
+        "meta+shift+alt+h",
+        Supported,
+        "Splits the workspace top/bottom with a duplicate of the active session."
+    ),
+    shortcut!(
+        SplitVertical,
+        View,
+        "settings.shortcutLabels.splitVertical",
+        Workspace,
+        ShortcutKind::Direct,
+        "ctrl+shift+alt+v",
+        "meta+shift+alt+v",
+        Supported,
+        "Splits the workspace left/right with a duplicate of the active session."
+    ),
+    shortcut!(
+        Unsplit,
+        View,
+        "settings.shortcutLabels.unsplit",
+        Workspace,
+        ShortcutKind::Direct,
+        "ctrl+shift+alt+u",
+        "meta+shift+alt+u",
+        Supported,
+        "Removes the split around the active pane."
     ),
     shortcut!(
         TogglePaneFocus,

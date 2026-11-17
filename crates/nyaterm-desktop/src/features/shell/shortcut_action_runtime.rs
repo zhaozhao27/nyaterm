@@ -1,20 +1,20 @@
 use gpui::{Context, Div, InteractiveElement, Stateful, Window};
 
 use crate::features::NyaTermApp;
-use crate::models::{NavItem, StartupCommandAction};
+use crate::models::{BottomPanelMode, NavItem, StartupCommandAction, WorkspaceSplitDirection};
 use crate::shortcuts::{
     CloseTab, CopySelectedConnections, DownloadFiles, DuplicateSession,
     DuplicateSessionWithCommand, LockScreen, ManageSyncGroups, MultiplexSsh,
     MultiplexSshWithCommand, NewLocalTerminal, NewSession, NextTab, NextTerminalGroup, OpenChat,
     OpenLayoutMenu, OpenNewSessionMenu, OpenSettings, PreviousTab, PreviousTerminalGroup,
     QuickSwitch, RenameFile, ResetZoom, SetCompactLayout, SetStandardLayout, ShortcutId,
-    ShortcutInvocation, ShowAllCommands, ShowCommandSuggestions, SwitchToTab, TemporarySshLink,
-    TerminalClear, TerminalClearAll, TerminalCommandNext, TerminalCommandPrevious,
-    TerminalCommandSelect, TerminalCopy, TerminalCopyOrInterrupt, TerminalFind, TerminalLocalMode,
-    TerminalPaste, TerminalPasteSelected, TerminalSelectAll, ToggleLeftSidebar,
-    ToggleNativeFullscreen, TogglePaneFocus, ToggleRdpFullscreen, ToggleRecording,
-    ToggleRightSidebar, ToggleWorkspaceFocus, UploadFile, ZoomIn, ZoomOut,
-};
+    ShortcutInvocation, ShowAllCommands, ShowCommandSuggestions, SplitHorizontal, SplitVertical,
+    SwitchToTab, TemporarySshLink, TerminalClear, TerminalClearAll, TerminalCommandNext,
+    TerminalCommandPrevious, TerminalCommandSelect, TerminalCopy, TerminalCopyOrInterrupt,
+    TerminalFind, TerminalLocalMode, TerminalPaste, TerminalPasteSelected, TerminalSelectAll,
+    ToggleLeftSidebar, ToggleNativeFullscreen, TogglePaneFocus, ToggleRdpFullscreen,
+    ToggleRecording, ToggleRightSidebar, ToggleWorkspaceFocus, Unsplit, UploadFile, ZoomIn,
+    ZoomOut,};
 use nyaterm_core::models::workspace_layout::BaseLayoutMode;
 
 fn shortcut_interceptor_dispatches(id: ShortcutId) -> bool {
@@ -241,6 +241,17 @@ impl NyaTermApp {
             ShortcutId::ToggleRightSidebar => {
                 self.execute_title_menu_command(&TitleMenuCommand::ToggleRightSidebar, window, cx)
             }
+            ShortcutId::SplitHorizontal => {
+                self.split_workspace_with_duplicate(
+                    WorkspaceSplitDirection::Horizontal,
+                    window,
+                    cx,
+                );
+            }
+            ShortcutId::SplitVertical => {
+                self.split_workspace_with_duplicate(WorkspaceSplitDirection::Vertical, window, cx);
+            }
+            ShortcutId::Unsplit => self.unsplit_workspace(cx),
             ShortcutId::TogglePaneFocus => {
                 if self.session.active_id().is_some()
                     && !self.active_workspace_tab().is_some_and(|key| {
@@ -434,6 +445,9 @@ impl NyaTermApp {
             ))
             .on_action(direct_handler!(ToggleLeftSidebar, ToggleLeftSidebar))
             .on_action(direct_handler!(ToggleRightSidebar, ToggleRightSidebar))
+            .on_action(direct_handler!(SplitHorizontal, SplitHorizontal))
+            .on_action(direct_handler!(SplitVertical, SplitVertical))
+            .on_action(direct_handler!(Unsplit, Unsplit))
             .on_action(direct_handler!(TogglePaneFocus, TogglePaneFocus))
             .on_action(direct_handler!(OpenLayoutMenu, OpenLayoutMenu))
             .on_action(direct_handler!(ToggleWorkspaceFocus, ToggleWorkspaceFocus))
