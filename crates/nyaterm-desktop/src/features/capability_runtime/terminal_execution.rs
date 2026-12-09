@@ -853,6 +853,39 @@ impl NyaTermApp {
             shell_dialect,
             text,
         );
+        // 命令超时后守卫会一直挂到人工确认。提示符已经回来了就说明 shell 空闲，
+        // 直接放行：终端缓冲区由 GUI 维护，这里拿它的尾部判形状最可靠。
+        if previous_guard.is_some()
+            && self
+                .mcp
+                .capabilities
+                .terminal_executions
+                .recovery_required(session_id)
+            && !self
+                .mcp
+                .capabilities
+                .terminal_executions
+                .tasks
+                .contains_key(session_id)
+        {
+            let tail = self.terminal_buffer_tail_for_session(session_id);
+            let line = tail
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or_default()
+                .trim_end();
+            let looks_like_prompt = nyaterm_core::terminal::shell_prompt::classify_shell_prompt(line)
+                .is_some()
+                || (matches!(line.chars().last(), Some('#' | '$' | '%'))
+                    && line[..line.len().saturating_sub(1)].contains('@'));
+            if looks_like_prompt {
+                self.mcp
+                    .capabilities
+                    .terminal_executions
+                    .confirm_recovered(session_id);
+            }
+        }
         if let Some((marker_id, mcp_owned)) = previous_guard {
             let still_guarded = self
                 .mcp
