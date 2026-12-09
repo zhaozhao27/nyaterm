@@ -215,6 +215,36 @@ pub(super) fn looks_like_network_cli_prompt_line(line: &str) -> bool {
         })
 }
 
+/// Returns true when `line` looks like an interactive POSIX shell prompt:
+/// `[root@host:/path]#`, `user@host:~$`, `(venv) user@host:~/src$`.
+///
+/// Device prompts (`Router#`, `<HOST>`, `[HOST-interface]`) are rejected first,
+/// so a line only counts here when it cannot be a network CLI prompt. A bare
+/// `#`/`$` is not enough: an output line that happens to be one would end the
+/// command early.
+pub(super) fn looks_like_posix_prompt_line(line: &str) -> bool {
+    let line = line.trim_end();
+    if line.is_empty() || looks_like_cli_input_wait(line) {
+        return false;
+    }
+    let Some(sigil) = line
+        .chars()
+        .last()
+        .filter(|c| matches!(c, '#' | '$' | '%'))
+    else {
+        return false;
+    };
+    if looks_like_network_cli_prompt_line(line) {
+        return false;
+    }
+    let body = line[..line.len() - sigil.len_utf8()].trim_end();
+    if body.is_empty() {
+        return false;
+    }
+    // `user@host:path`, `[user@host path]`, `host:~`；`~` 与 `]$` 两类很常见。
+    body.contains('@') || body.ends_with(':') || body.ends_with(']') || body.contains(":~")
+}
+
 pub(super) fn looks_like_cli_input_wait(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     [

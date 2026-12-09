@@ -47,11 +47,35 @@ enum ExpectedPrompt {
     Sql(SqlClient),
 }
 
+/// POSIX 提示符形状判定：设备提示符先排除；裸 `#`/`$` 不算。
+fn looks_like_posix_prompt_line(line: &str) -> bool {
+    let line = line.trim_end();
+    if line.is_empty() || looks_like_cli_input_wait(line) {
+        return false;
+    }
+    let Some(sigil) = line
+        .chars()
+        .last()
+        .filter(|c| matches!(c, '#' | '$' | '%'))
+    else {
+        return false;
+    };
+    if looks_like_network_cli_prompt_line(line) {
+        return false;
+    }
+    let body = line[..line.len() - sigil.len_utf8()].trim_end();
+    if body.is_empty() {
+        return false;
+    }
+    body.contains('@') || body.ends_with(':') || body.ends_with(']') || body.contains(":~")
+}
+
 #[derive(Debug)]
 pub struct RawCliCapture {
     output: String,
     line: PromptLine,
     expected: Option<ExpectedPrompt>,
+    posix: bool,
     last_output: Instant,
     received: bool,
     truncated: bool,
@@ -63,15 +87,21 @@ impl RawCliCapture {
         // The caller supplies only a bounded tail.
         initial.feed(initial_output);
         let prompt = initial.text().trim().to_string();
+        let posix = looks_like_posix_prompt_line(&prompt);
         Self {
             output: String::new(),
             line: PromptLine::default(),
-            expected: sql_prompt(initial_output)
+            posix,
+            expected: if posix {
+                None
+            } else {
+                sql_prompt(initial_output)
                 .map(|prompt| ExpectedPrompt::Sql(prompt.client))
                 .or_else(|| {
                     looks_like_network_cli_prompt_line(&prompt)
                         .then_some(ExpectedPrompt::Network(prompt))
-                }),
+                })
+            },
             last_output: now,
             received: false,
             truncated: false,
@@ -113,6 +143,16 @@ impl RawCliCapture {
         let line = observed.trim();
         if looks_like_cli_input_wait(line) {
             return Some(RawCliEnd::Interaction);
+        }
+        if self.posix {
+            // POSIX prompt 路径随 `cd` 变化，判形状而不是比对原提示符。
+            if looks_like_posix_prompt_line(line) {
+                return Some(RawCliEnd::Prompt);
+            }
+            if now.duration_since(self.last_output) >= UNKNOWN_IDLE {
+                return Some(RawCliEnd::IdleUnconfirmed);
+            }
+            return None;
         }
         let returned = match &self.expected {
             Some(ExpectedPrompt::Sql(client)) => {
