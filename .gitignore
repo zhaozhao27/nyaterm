@@ -36,6 +36,7 @@ dist-ssr
 .codex
 .trae
 .kiro
+.omc
 
 # Also holds read-only copies of the sources that used to be vendored. Not part
 # of the build: those dependencies come from pinned fork revisions in Cargo.toml.
@@ -53,3 +54,5 @@ nyaterm-portable
 /gen/schemas
 /src-tauri
 docs/
+
+
