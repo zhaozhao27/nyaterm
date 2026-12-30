@@ -78,6 +78,30 @@ class PackageNativeTests(unittest.TestCase):
         spice_patcher = mock.patch.object(package_native, "copy_spice_resources", side_effect=stage_spice_fixture)
         spice_patcher.start(); self.addCleanup(spice_patcher.stop)
 
+    def test_cooker_payload_is_opt_in_and_matches_agent_lookup(self) -> None:
+        target = "x86_64-unknown-linux-gnu"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "fresh-agent"
+            binary.write_bytes(b"new Linux agent")
+            with mock.patch.dict(os.environ, {"NYATERM_PACKAGE_COOKER": "0"}):
+                self.assertEqual(package_native.copy_cooker_agent(root, target), [])
+            with mock.patch.dict(os.environ, {"NYATERM_PACKAGE_COOKER": "1", "NYATERM_COOKER_AGENT": ""}):
+                with self.assertRaisesRegex(ValueError, "NYATERM_COOKER_AGENT"):
+                    package_native.copy_cooker_agent(root, target)
+            with mock.patch.dict(os.environ, {"NYATERM_PACKAGE_COOKER": "1", "NYATERM_COOKER_AGENT": str(binary)}):
+                with self.assertRaises(ValueError):
+                    package_native.copy_cooker_agent(root, "aarch64-unknown-linux-gnu")
+                [agent] = package_native.copy_cooker_agent(root, target)
+            source = package_native.ROOT_DIR / "vendor/cooker/linux"
+            self.assertEqual(agent, root / "cooker-agent/cooker-agent")
+            self.assertEqual(agent.read_bytes(), binary.read_bytes())
+            self.assertTrue(agent.stat().st_mode & 0o111)
+            layout = Path("bootrom/prj009/layout.json")
+            self.assertEqual(
+                (agent.parent / layout).read_bytes(), (source / layout).read_bytes()
+            )
+
     @unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb is not installed")
     def test_real_deb_icons_are_readable_root_owned_and_repaired_on_configure(self) -> None:
         for version in ("2.0.0", "2.0.0-preview.1"):
@@ -173,6 +197,29 @@ class PackageNativeTests(unittest.TestCase):
                     actual = {entry.filename for entry in archive.infolist()
                               if not entry.is_dir()}
                 self.assertEqual(actual, package_native.windows_portable.archive_files(target))
+
+    def test_windows_cooker_companion_preserves_portable_payload(self) -> None:
+        target = "x86_64-pc-windows-msvc"
+        with (
+            staged_package(target) as (root, binary, info),
+            mock.patch.dict(os.environ, {"NYATERM_PACKAGE_COOKER": "1"}),
+        ):
+            agent = root / "fresh-agent.exe"
+            agent.write_bytes(b"new Windows agent")
+            with mock.patch.dict(os.environ, {"NYATERM_COOKER_AGENT": str(agent)}):
+                package_native.create_windows_packages(binary, info, "2.0.1", "2.0.1")
+            companion = f"NyaTerm_2.0.1_{info.label}_cooker-agent.zip"
+            self.assertIn(companion, package_native.artifact_names(target, "2.0.1"))
+            with zipfile.ZipFile(root / "dist" / companion) as archive:
+                self.assertEqual(archive.read("cooker-agent/cooker-agent.exe"), agent.read_bytes())
+                self.assertIn("cooker-agent/bootrom/prj009/layout.json", archive.namelist())
+                self.assertIsNone(archive.testzip())
+            portable = root / f"dist/NyaTerm_2.0.1_{info.label}_portable.zip"
+            with zipfile.ZipFile(portable) as archive:
+                self.assertEqual(
+                    {entry.filename for entry in archive.infolist() if not entry.is_dir()},
+                    package_native.windows_portable.archive_files(target),
+                )
 
     @unittest.skipUnless(shutil.which("makensis"), "NSIS is not installed")
     def test_windows_installer_with_conpty_compiles_with_nsis(self) -> None:

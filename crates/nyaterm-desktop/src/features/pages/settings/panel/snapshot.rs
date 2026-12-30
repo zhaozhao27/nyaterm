@@ -76,6 +76,7 @@ pub(in crate::features) struct SettingsSnapshot {
     pub cloud_sync: CloudSyncPresentation,
     pub translation: TranslationSettingsView,
     pub transfer: TransferSettingsPresentation,
+    pub cooker: super::super::cooker::CookerSettingsView,
     pub text_inputs: HashMap<SharedString, Entity<nyaterm_ui::NyaInputState>>,
     pub number_inputs: HashMap<SharedString, Entity<NyaNumberInputState>>,
     pub draft_open: bool,
@@ -126,8 +127,8 @@ impl SettingsSnapshot {
             | SettingsTab::RemoteMonitoring
             | SettingsTab::TerminalGeneral
             | SettingsTab::Search
-            | SettingsTab::Security
-            | SettingsTab::Cooker => self.settings == other.settings,
+            | SettingsTab::Security => self.settings == other.settings,
+            SettingsTab::Cooker => self.cooker == other.cooker,
         }
     }
 }

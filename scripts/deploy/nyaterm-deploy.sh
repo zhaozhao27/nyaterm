@@ -1,15 +1,72 @@
 #!/usr/bin/env bash
 # 组装 /opt/nyaterm：GUI、MCP、sidecar（含 bootrom 载荷）、Android 原生包与资源清单。
-# 先在临时目录组装并校验，通过后才合并进安装目录；不清除安装目录里用户自己补的文件。
+# 先以普通用户执行 --build，再执行安装。安装目录里的自定义文件会随新目录保留。
 set -euo pipefail
 
 NYA=${NYATERM_SRC:-$(cd "$(dirname "$0")/../.." && pwd)}
 DST=${NYATERM_DST:-/opt/nyaterm}
 TARGET=${NYATERM_TARGET:-x86_64-unknown-linux-gnu}
-REL=$NYA/target/release
+REL=$NYA/target/cooker-deploy
+BUILD_TARGET=${NYATERM_BUILD_TARGET_DIR:-$NYA/target}
 VENDOR=$NYA/vendor/cooker
+COOKER_SRC=${COOKER_SRC:-$NYA/../zrt-vera}
 
 fail() { echo "$*" >&2; exit 1; }
+
+if [ "${1:-}" = "--build" ]; then
+  [ "$#" = 1 ] || fail "用法：$0 --build"
+  [ "$EUID" != 0 ] || fail "请用普通用户执行 --build"
+  mkdir -p "$NYA/target"
+  scratch=$(mktemp -d "$NYA/target/cooker-build.XXXXXX")
+  trap 'rm -rf -- "$scratch"' EXIT
+  if [ -n "${NYATERM_COOKER_AGENT:-}" ]; then
+    install -m 755 "$NYATERM_COOKER_AGENT" "$scratch/cooker-agent"
+  else
+    agent_target=$NYA/target/cooker-agent-build
+    (
+      cd "$COOKER_SRC"
+      cargo build --release -j "${NYATERM_BUILD_JOBS:-4}" \
+        --manifest-path src/agent/Cargo.toml --target "$TARGET" --target-dir "$agent_target"
+    )
+    install -m 755 "$agent_target/$TARGET/release/cooker-agent" "$scratch/cooker-agent"
+  fi
+  (
+    cd "$NYA"
+    cargo build --release --locked -j "${NYATERM_BUILD_JOBS:-4}" \
+      --target-dir "$BUILD_TARGET" -p nyaterm-app -p nyaterm-mcp \
+      --bin nyaterm --bin nyaterm-mcp --message-format=json-render-diagnostics > "$scratch/cargo.json"
+  )
+  python3 - "$scratch" <<'INNER'
+import json, pathlib, shutil, sys
+
+stage = pathlib.Path(sys.argv[1])
+expected = {"nyaterm", "nyaterm-mcp"}
+outputs = {}
+for line in (stage / "cargo.json").read_text().splitlines():
+    event = json.loads(line)
+    if event["reason"] == "compiler-artifact" and event.get("executable"):
+        name = event["target"]["name"]
+        if name in expected:
+            outputs[name] = event["executable"]
+if outputs.keys() != expected:
+    raise SystemExit("Cargo did not report both deployment binaries")
+for name, binary in outputs.items():
+    shutil.copy2(binary, stage / name)
+INNER
+  mkdir -p "$REL"
+  (
+    flock -x 9
+    rm -f -- "$REL/SHA256SUMS"
+    for name in nyaterm nyaterm-mcp; do mv -f -- "$scratch/$name" "$REL/$name"; done
+    mkdir -p "$REL/cooker-agent"
+    mv -f -- "$scratch/cooker-agent" "$REL/cooker-agent/cooker-agent"
+    (cd "$REL" && sha256sum nyaterm nyaterm-mcp cooker-agent/cooker-agent) > "$scratch/SHA256SUMS"
+    mv -f -- "$scratch/SHA256SUMS" "$REL/SHA256SUMS"
+  ) 9<"$REL"
+  exit 0
+fi
+[ "$#" = 0 ] || fail "用法：$0 [--build]"
+[ -s "$REL/SHA256SUMS" ] || fail "请先以普通用户执行 $0 --build"
 
 # 以调用者身份操作其 systemd 用户实例：sudo 环境里 systemctl --user 找不到会话总线，必须显式给运行时目录。
 CALLER=${SUDO_USER:-}
@@ -32,11 +89,7 @@ stop_running() {
   done
 }
 
-[ -x "$REL/nyaterm" ] || fail "缺少 $REL/nyaterm：先在 $NYA 执行 cargo build --release"
-[ -x "$REL/nyaterm-mcp" ] || fail "缺少 $REL/nyaterm-mcp：先在 $NYA 执行 cargo build --release"
-[ -x "$VENDOR/linux/cooker-agent" ] || fail "缺少随仓库自带的 $VENDOR/linux/cooker-agent"
 [ -d "$VENDOR/android/linux/adb" ] || fail "缺少随仓库自带的 adb 原生包"
-[ -f "$VENDOR/components/android-glibc-2.35.zip" ] || fail "缺少随仓库自带的 Android 组件包"
 if [ "${NYATERM_SKIP_BOOTROM:-0}" != "1" ]; then
   [ -d "$VENDOR/linux/bootrom" ] || fail "缺少随仓库自带的 bootrom 载荷"
 fi
@@ -55,32 +108,43 @@ running_from_dst() {
   return $found
 }
 
+[ -w "$(dirname "$DST")" ] || fail "目标父目录不可写：用 sudo 运行本脚本"
+[ ! -L "$DST" ] || fail "安装目录不能是符号链接"
+[ ! -e "$DST" ] || [ -d "$DST" ] || fail "安装路径不是目录：$DST"
+STAGE=$(mktemp -d "$(dirname "$DST")/.nyaterm-stage.XXXXXX")
+stopped=0
 AGENT_SERVICE_RUNNING=0
-if userctl is-active --quiet cooker-agent.service >/dev/null 2>&1; then
-  AGENT_SERVICE_RUNNING=1
+cleanup() {
+  local result=$?
+  if [ "$stopped" = 1 ] && [ "$AGENT_SERVICE_RUNNING" = 1 ]; then
+    userctl start cooker-agent.service >/dev/null 2>&1 \
+      || echo "cooker-agent.service 启动失败" >&2
+  fi
+  rm -rf -- "$STAGE"
+  return "$result"
+}
+trap cleanup EXIT
+exec 8<"$(dirname "$DST")"
+flock -x 8
+if [ -d "$DST" ]; then
+  cp -a --reflink=auto -- "$DST/." "$STAGE/"
 fi
-stop_running
-sleep 1
-if pgrep -x nyaterm >/dev/null 2>&1 || pgrep -x cooker-agent >/dev/null 2>&1 \
-  || running_from_dst >/tmp/nyaterm-busy.txt; then
-  cat /tmp/nyaterm-busy.txt 2>/dev/null || true
-  rm -f /tmp/nyaterm-busy.txt
-  fail "有进程正从 $DST 运行（nyaterm / cooker-agent）：先结束它们再部署"
+rm -rf -- "$STAGE/cooker-agent" "$STAGE/adb" "$STAGE/android-libs"
+(
+  flock -s 9
+  for name in nyaterm nyaterm-mcp; do
+    rm -f -- "$STAGE/$name"
+    install -m 755 "$REL/$name" "$STAGE/$name"
+  done
+  install -D -m 755 "$REL/cooker-agent/cooker-agent" "$STAGE/cooker-agent/cooker-agent"
+  cd "$STAGE"
+  sha256sum nyaterm nyaterm-mcp cooker-agent/cooker-agent | cmp - "$REL/SHA256SUMS"
+) 9<"$REL"
+rm -f -- "$STAGE/android-resources.json" "$STAGE/nyaterm-android-helper"
+if [ -L "$STAGE/native-components" ]; then
+  fail "native-components 不能是符号链接"
 fi
-rm -f /tmp/nyaterm-busy.txt
-
-if [ ! -w "$DST" ] && [ ! -w "$(dirname "$DST")" ]; then
-  fail "目标 $DST 不可写：用 sudo 运行本脚本（sudo $0）"
-fi
-
-install -d "$DST" 2>/dev/null || fail "创建 $DST 失败：用 sudo 运行本脚本"
-STAGE=$(mktemp -d "${TMPDIR:-/tmp}/nyaterm-stage.XXXXXX")
-trap 'rm -rf "$STAGE"' EXIT
-
-install -m 755 "$REL/nyaterm" "$STAGE/nyaterm"
-install -m 755 "$REL/nyaterm-mcp" "$STAGE/nyaterm-mcp"
-install -d "$STAGE/cooker-agent"
-install -m 755 "$VENDOR/linux/cooker-agent" "$STAGE/cooker-agent/cooker-agent"
+rm -f -- "$STAGE/native-components/android.zip"
 
 install -d "$STAGE/adb" "$STAGE/android-libs"
 rsync -a "$VENDOR/android/linux/adb/" "$STAGE/adb/"
@@ -157,18 +221,32 @@ if [ "${NYATERM_SKIP_BOOTROM:-0}" != "1" ]; then
   [ -f "$STAGE/cooker-agent/bootrom/prj009/layout.json" ] || fail "bootrom 载荷缺 prj009/layout.json"
 fi
 
-# MCP 常被客户端长期占用，先单独重命名替换，再合并其余文件。
-install -m 755 "$STAGE/nyaterm-mcp" "$DST/nyaterm-mcp.new"
-mv -f "$DST/nyaterm-mcp.new" "$DST/nyaterm-mcp"
-rm -f "$STAGE/nyaterm-mcp"
+if userctl is-active --quiet cooker-agent.service >/dev/null 2>&1; then
+  AGENT_SERVICE_RUNNING=1
+fi
+stopped=1
+stop_running
+if busy=$(running_from_dst); then
+  fail "请先退出从 $DST 运行的程序：$busy"
+fi
 
-cp -a -v "$STAGE/." "$DST/"
-chmod 755 "$DST"
+chmod 755 "$STAGE"
+if [ -d "$DST" ]; then
+  python3 - "$STAGE" "$DST" <<'INNER'
+import ctypes, os, sys
 
-# 部署前在跑的 sidecar 服务装完要还原；没装服务的机器由 nyaterm 自己拉起。
-if [ "$AGENT_SERVICE_RUNNING" = 1 ]; then
-  userctl start cooker-agent.service >/dev/null 2>&1 \
-    || echo "cooker-agent.service 启动失败：systemctl --user start cooker-agent.service 查看原因" >&2
+# Both directories are on the same filesystem. Until the exchange succeeds,
+# the live path keeps pointing at the previous installation.
+libc = ctypes.CDLL(None, use_errno=True)
+rename = libc.renameat2
+rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+rename.restype = ctypes.c_int
+if rename(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 2):
+    error = ctypes.get_errno()
+    raise OSError(error, os.strerror(error), sys.argv[2])
+INNER
+else
+  mv -T -- "$STAGE" "$DST"
 fi
 
 echo "已部署到 $DST（Android 资源清单 $(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))['files']))" "$DST/android-resources.json") 个文件）"

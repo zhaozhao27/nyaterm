@@ -11,11 +11,11 @@ use crate::features::NyaTermApp;
 impl NyaTermApp {
     /// 当前窗口选中的固件；选择按串口会话各记一份。
     pub(in crate::features) fn cooker_selected_catalog(&self) -> Option<&Catalog> {
-        let (workspace, board) = self.cooker_ui().selected_catalog?;
+        let id = self.cooker_ui().selected_catalog?;
         self.cooker
             .catalogs
             .iter()
-            .find(|catalog| catalog.workspace == workspace && catalog.board == board)
+            .find(|catalog| catalog.id == id)
     }
 
     /// 已注册的固件，最新在前。绑定设备不隐藏列表，只标记是否匹配。
@@ -48,7 +48,7 @@ impl NyaTermApp {
 
     pub(in crate::features) fn cooker_select_catalog(&mut self, catalog: Catalog, cx: &mut Context<Self>) {
         if let Some(ui) = self.cooker_ui_mut() {
-            ui.selected_catalog = Some((catalog.workspace, catalog.board));
+            ui.selected_catalog = Some(catalog.id);
             ui.catalog_menu_open = false;
             ui.selected_entries.clear();
             // 选服务端固件就退出本地文件模式。
@@ -69,10 +69,10 @@ impl NyaTermApp {
 
     /// 分区是否还有未处理的新变化。
     pub(in crate::features) fn cooker_entry_changed(&self, key: &str, changed_seq: u64) -> bool {
-        let Some((workspace, board)) = self.cooker_ui().selected_catalog else {
+        let Some(catalog) = self.cooker_selected_catalog() else {
             return false;
         };
-        let firmware = format!("{workspace}/{board}");
+        let firmware = format!("{}/{}", catalog.workspace, catalog.board);
         changed_seq
             > *self
                 .cooker

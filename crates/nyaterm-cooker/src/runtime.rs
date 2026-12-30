@@ -4,11 +4,12 @@
 //! 不占 UI 线程。sidecar 的连接断开后自动重连。
 
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::model::{Binding, Catalog, DeviceList, DeviceRef, FlashScope, Status, TtyId};
+use crate::client::AgentRejection;
 use crate::{ControlClient, sidecar};
 
 const TICK: Duration = Duration::from_millis(300);
@@ -37,8 +38,10 @@ pub enum Command {
     Unbind {
         binding: String,
     },
+    Preview(FlashRequest),
     Flash {
         binding: String,
+        device: DeviceRef,
         scope: FlashScope,
         catalog: String,
         client_key: String,
@@ -47,6 +50,7 @@ pub enum Command {
     /// 本地整包镜像：从地址 0 写入。
     FlashFile {
         binding: String,
+        device: DeviceRef,
         path: String,
         client_key: String,
     },
@@ -60,6 +64,27 @@ pub enum Command {
 }
 
 #[derive(Debug, Clone)]
+pub struct FlashRequest {
+    pub session: String,
+    pub binding: String,
+    pub device: DeviceRef,
+    pub scope: FlashScope,
+    pub catalog: String,
+    pub allow_unverified: bool,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct FlashPreview {
+    pub device: DeviceRef,
+    pub board: String,
+    pub seq: u64,
+    pub partitions: Vec<String>,
+    pub all: bool,
+    pub reboot: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Event {
     Status(Status),
     Devices(DeviceList),
@@ -68,6 +93,15 @@ pub enum Event {
     Job(crate::client::JobStatus),
     Log(String),
     Service(serde_json::Value),
+    Configured,
+    PreviewReady(FlashRequest, FlashPreview),
+    PreviewFailed(String),
+    CatalogUnavailable(String),
+    TrackingUnavailable,
+    TrackingRestored,
+    StopAccepted,
+    StopFailed(String),
+    UncertainSubmission,
     Error(String),
     Finished,
 }
@@ -103,37 +137,202 @@ fn push(events: &Arc<Mutex<Vec<Event>>>, event: Event) {
     events.lock().unwrap_or_else(|e| e.into_inner()).push(event);
 }
 
+struct PendingSubmission {
+    key: String,
+    instance: String,
+    sent_at: std::time::Instant,
+}
+
+struct JobTracking {
+    id: u64,
+    cursor: u64,
+}
+
 fn worker(binary: Option<PathBuf>, rx: Receiver<Command>, events: Arc<Mutex<Vec<Event>>>) {
-    let mut client: Option<ControlClient> = None;
+    let mut client = None;
+    let mut tracking: Option<JobTracking> = None;
+    let mut pending: Option<PendingSubmission> = None;
+    let mut last_job = None;
+    let mut last_discovery = None;
+    let mut unavailable = false;
+    let mut wanted_stop = None;
     loop {
         let command = match rx.recv_timeout(TICK) {
-            Ok(command) => command,
-            Err(RecvTimeoutError::Timeout) => continue,
+            Ok(command) => Some(command),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        if matches!(command, Command::Shutdown) {
-            if let Some(client) = client.as_mut() {
-                let _ = client.shutdown();
+        if let Some(Command::Stop { job }) = command.as_ref() {
+            wanted_stop = Some(*job);
+        }
+        if matches!(command, Some(Command::Shutdown)) {
+            if tracking.is_none() && pending.is_none() {
+                if let Some(active) = client.as_mut() {
+                    let _ = ControlClient::shutdown(active);
+                }
             }
-            push(&events, Event::Finished);
             return;
+        }
+        if command.is_none() && client.is_none() && tracking.is_none() && pending.is_none() && wanted_stop.is_none() {
+            continue;
         }
         if client.is_none() {
             match connect(binary.as_deref()) {
                 Ok(found) => client = Some(found),
                 Err(err) => {
-                    push(&events, Event::Error(format!("{err:#}")));
+                    if tracking.is_some() || pending.is_some() {
+                        if !unavailable {
+                            push(&events, Event::TrackingUnavailable);
+                            unavailable = true;
+                        }
+                    } else {
+                        push(&events, Event::Error(format!("{err:#}")));
+                    }
+                    if command.is_some() {
+                        push(&events, Event::Finished);
+                    }
                     std::thread::sleep(RETRY);
                     continue;
                 }
             }
         }
-        let Some(active) = client.as_mut() else {
-            continue;
-        };
-        if let Err(err) = execute(active, command, &rx, &events) {
-            push(&events, Event::Error(err));
-            client = None;
+        let active = client.as_mut().expect("connected above");
+        if let Some(job) = wanted_stop {
+            match active.stop_job(job) {
+                Ok(()) => {
+                    wanted_stop = None;
+                    push(&events, Event::StopAccepted);
+                }
+                Err(err) if err.is::<AgentRejection>() => {
+                    wanted_stop = None;
+                    push(&events, Event::StopFailed(err.to_string()));
+                }
+                Err(_) => {
+                    client = None;
+                    if !unavailable {
+                        unavailable = true;
+                        push(&events, Event::TrackingUnavailable);
+                    }
+                    continue;
+                }
+            }
+        }
+        let inspect_jobs = tracking.is_none()
+            && (pending.is_some() || last_discovery.is_none_or(|last: std::time::Instant| last.elapsed() >= Duration::from_secs(2)));
+        if inspect_jobs {
+            match active.list_jobs() {
+                Ok(list) => {
+                    last_discovery = Some(std::time::Instant::now());
+                    if let Some(submission) = pending.as_ref() {
+                        if let Some(job) = list.jobs.iter().find(|job| job.client_key == submission.key) {
+                            tracking = Some(JobTracking { id: job.id, cursor: 0 });
+                            pending = None;
+                        } else if (!list.instance.is_empty() && list.instance != submission.instance)
+                            || (submission.sent_at.elapsed() >= Duration::from_secs(120)
+                                && active.status().is_ok_and(|status| !status.busy))
+                        {
+                            pending = None;
+                            push(&events, Event::UncertainSubmission);
+                        }
+                    }
+                    if tracking.is_none() && pending.is_none() {
+                        if let Some(job) = list.jobs.iter().find(|job| !job.finished())
+                            .or_else(|| list.jobs.first().filter(|job| last_job != Some(job.id)))
+                        {
+                            tracking = Some(JobTracking { id: job.id, cursor: 0 });
+                        }
+                    }
+                }
+                Err(_) => {
+                    if pending.is_some() && !unavailable {
+                        push(&events, Event::TrackingUnavailable);
+                        unavailable = true;
+                    }
+                    client = None;
+                    if command.is_some() { push(&events, Event::Finished); }
+                    continue;
+                }
+            }
+        }
+        if let Some(job) = tracking.as_mut() {
+            match poll_job(active, job, &events) {
+                Ok(finished) => {
+                    if unavailable {
+                        push(&events, Event::TrackingRestored);
+                        unavailable = false;
+                    }
+                    if finished {
+                        last_job = Some(job.id);
+                        tracking = None;
+                    }
+                }
+                Err(err) if err.is::<AgentRejection>() => {
+                    last_job = Some(job.id);
+                    tracking = None;
+                    push(&events, Event::UncertainSubmission);
+                }
+                Err(_) => {
+                    if !unavailable {
+                        push(&events, Event::TrackingUnavailable);
+                        unavailable = true;
+                    }
+                    client = None;
+                    if command.is_some() { push(&events, Event::Finished); }
+                    continue;
+                }
+            }
+        }
+        let Some(command) = command else { continue };
+        match command {
+            Command::Stop { .. } | Command::Shutdown => {}
+            Command::Flash { .. } | Command::FlashFile { .. } if tracking.is_some() || pending.is_some() => {
+                push(&events, Event::Error("已有烧录作业或未确认的提交".into()));
+            }
+            Command::Flash { binding, device, scope, catalog, client_key, allow_unverified } => {
+                let result = active.submit_flash(&binding, &device, &scope, &catalog, &client_key, allow_unverified);
+                record_submission(active, result, client_key, &events, &mut tracking, &mut pending);
+                if pending.is_some() { client = None; }
+            }
+            Command::FlashFile { binding, device, path, client_key } => {
+                let result = active.submit_flash_file(&binding, &device, &path, &client_key);
+                record_submission(active, result, client_key, &events, &mut tracking, &mut pending);
+                if pending.is_some() { client = None; }
+            }
+            Command::Preview(request) => {
+                match active.preview_flash(&request) {
+                    Ok(preview) => push(&events, Event::PreviewReady(request, preview)),
+                    Err(error) => push(&events, Event::PreviewFailed(error.to_string())),
+                }
+            }
+            Command::Refresh if tracking.is_some() => push(&events, Event::Finished),
+            other => {
+                if let Err(err) = execute(active, other, &events) {
+                    push(&events, Event::Error(err));
+                    client = None;
+                }
+            }
+        }
+    }
+}
+
+fn record_submission(
+    active: &ControlClient,
+    result: anyhow::Result<u64>,
+    client_key: String,
+    events: &Arc<Mutex<Vec<Event>>>,
+    tracking: &mut Option<JobTracking>,
+    pending: &mut Option<PendingSubmission>,
+) {
+    match result {
+        Ok(id) => *tracking = Some(JobTracking { id, cursor: 0 }),
+        Err(err) if err.is::<AgentRejection>() => push(events, Event::Error(format!("{err:#}"))),
+        Err(_) => {
+            *pending = Some(PendingSubmission {
+                key: client_key,
+                instance: active.submission_instance().to_owned(),
+                sent_at: std::time::Instant::now(),
+            });
+            push(events, Event::TrackingUnavailable);
         }
     }
 }
@@ -146,7 +345,6 @@ fn connect(binary: Option<&std::path::Path>) -> anyhow::Result<ControlClient> {
 fn execute(
     client: &mut ControlClient,
     command: Command,
-    rx: &Receiver<Command>,
     events: &Arc<Mutex<Vec<Event>>>,
 ) -> Result<(), String> {
     match command {
@@ -156,6 +354,7 @@ fn execute(
             client
                 .configure(&server, &token)
                 .map_err(|err| format!("{err:#}"))?;
+            push(events, Event::Configured);
             refresh(client, events)
         }
         Command::Bind { tty, device, replace } => {
@@ -175,30 +374,7 @@ fn execute(
             client.unbind(&binding).map_err(|err| format!("{err:#}"))?;
             refresh_devices(client, events)
         }
-        Command::Flash {
-            binding,
-            scope,
-            catalog,
-            client_key,
-            allow_unverified,
-        } => {
-            run_flash(
-                client,
-                &binding,
-                &scope,
-                &catalog,
-                &client_key,
-                allow_unverified,
-                rx,
-                events,
-            )
-        }
-        Command::FlashFile {
-            binding,
-            path,
-            client_key,
-        } => run_file_flash(client, &binding, &path, &client_key, rx, events),
-        Command::Stop { job } => client.stop_job(job).map_err(|err| format!("{err:#}")),
+        Command::Flash { .. } | Command::FlashFile { .. } | Command::Stop { .. } | Command::Preview(_) => Ok(()),
         Command::ServiceInstall | Command::ServiceUninstall | Command::ServiceStatus => {
             let action = match command {
                 Command::ServiceInstall => "install",
@@ -219,11 +395,13 @@ fn execute(
 
 fn refresh(client: &mut ControlClient, events: &Arc<Mutex<Vec<Event>>>) -> Result<(), String> {
     refresh_devices_events(client, events)?;
-    client
-        .catalog()
-        .map(Event::Catalogs)
-        .map_err(|err| format!("{err:#}"))
-        .map(|event| push(events, event))?;
+    match client.catalog() {
+        Ok(catalogs) => push(events, Event::Catalogs(catalogs)),
+        Err(error) if error.is::<AgentRejection>() => {
+            push(events, Event::CatalogUnavailable(error.to_string()));
+        }
+        Err(error) => return Err(format!("{error:#}")),
+    }
     push(events, Event::Finished);
     Ok(())
 }
@@ -260,131 +438,21 @@ fn refresh_devices_events(
     Ok(())
 }
 
-fn run_flash(
+fn poll_job(
     client: &mut ControlClient,
-    binding: &str,
-    scope: &FlashScope,
-    catalog: &str,
-    client_key: &str,
-    allow_unverified: bool,
-    rx: &Receiver<Command>,
+    job: &mut JobTracking,
     events: &Arc<Mutex<Vec<Event>>>,
-) -> Result<(), String> {
-    // 首包丢失时按请求键找回同一次提交，不会重复写盘。
-    let job = match client.start_flash(binding, scope, catalog, Some(client_key), allow_unverified) {
-        Ok(job) => job,
-        Err(err) => match client.list_jobs() {
-            Ok(list) => match list.jobs.into_iter().find(|job| {
-                if job.client_key != client_key || job.binding != binding || job.catalog != catalog
-                {
-                    return false;
-                }
-                // 同一请求键必须对应同一选区：全量看 all 标志，多选比分区集合。
-                match scope {
-                    FlashScope::All => job.all,
-                    FlashScope::Keys(keys) => {
-                        let mut wanted: Vec<&str> = keys.iter().map(String::as_str).collect();
-                        wanted.sort_unstable();
-                        wanted.dedup();
-                        let mut got: Vec<&str> =
-                            job.keys.iter().map(String::as_str).collect();
-                        got.sort_unstable();
-                        wanted == got
-                    }
-                }
-            }) {
-                Some(found) => {
-                    push(
-                        events,
-                        Event::Log(format!("提交回包丢失，找回作业 {}", found.id)),
-                    );
-                    found.id
-                }
-                None => return Err(format!("{err:#}")),
-            },
-            Err(_) => return Err(format!("{err:#}")),
-        },
-    };
-    follow_job(client, job, rx, events)
-}
-
-/// 本地整包镜像：提交后与目录烧录共用同一套作业轮询。
-fn run_file_flash(
-    client: &mut ControlClient,
-    binding: &str,
-    path: &str,
-    client_key: &str,
-    rx: &Receiver<Command>,
-    events: &Arc<Mutex<Vec<Event>>>,
-) -> Result<(), String> {
-    let job = match client.start_flash_file(binding, path, Some(client_key)) {
-        Ok(job) => job,
-        Err(err) => match client.list_jobs() {
-            Ok(list) => match list.jobs.into_iter().find(|job| {
-                job.client_key == client_key && job.binding == binding
-            }) {
-                Some(found) => {
-                    push(
-                        events,
-                        Event::Log(format!("提交回包丢失，找回作业 {}", found.id)),
-                    );
-                    found.id
-                }
-                None => return Err(format!("{err:#}")),
-            },
-            Err(_) => return Err(format!("{err:#}")),
-        },
-    };
-    follow_job(client, job, rx, events)
-}
-
-fn follow_job(
-    client: &mut ControlClient,
-    job: u64,
-    rx: &Receiver<Command>,
-    events: &Arc<Mutex<Vec<Event>>>,
-) -> Result<(), String> {
-    let mut from = 0u64;
-    loop {
-        // 轮询期间也要能停：停止命令直接在这里消费。
-        match rx.try_recv() {
-            Ok(Command::Stop { job: wanted }) if wanted == job => {
-                client.stop_job(job).map_err(|err| format!("{err:#}"))?;
-            }
-            Ok(Command::Shutdown) => {
-                let _ = client.stop_job(job);
-                return Err("已请求退出，当前烧录结果按未知处理".into());
-            }
-            Ok(_) => {
-                // 烧录中的其他命令直接丢弃；不带参数打印，避免把凭据写进日志。
-                push(events, Event::Log("烧录中忽略了一条命令".into()));
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                let _ = client.stop_job(job);
-                return Err("运行时通道已关闭".into());
-            }
-        }
-        let batch = client
-            .job_events(job, from)
-            .map_err(|err| format!("{err:#}"))?;
-        if from < batch.base {
-            push(
-                events,
-                Event::Log(format!("（日志缺失 {} 条）", batch.base - from)),
-            );
-        }
-        for line in &batch.lines {
-            push(events, Event::Log(line.clone()));
-        }
-        from = batch.next;
-        let status = client.job_status(job).map_err(|err| format!("{err:#}"))?;
-        let finished = status.finished();
-        push(events, Event::Job(status));
-        if finished {
-            push(events, Event::Finished);
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(200));
+) -> anyhow::Result<bool> {
+    let status = client.job_status(job.id)?;
+    let batch = client.job_events(job.id, job.cursor)?;
+    if job.cursor < batch.base {
+        push(events, Event::Log(format!("（日志缺失 {} 条）", batch.base - job.cursor)));
     }
+    for line in batch.lines {
+        push(events, Event::Log(line));
+    }
+    job.cursor = batch.next;
+    let finished = status.finished();
+    push(events, Event::Job(status));
+    Ok(finished)
 }

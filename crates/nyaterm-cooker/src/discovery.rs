@@ -1,3 +1,5 @@
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -9,7 +11,7 @@ pub const VERSION: u32 = 4;
 pub const MIN_SUPPORTED: u32 = 4;
 
 /// sidecar 写到用户数据目录下的 `cooker-agent/control.json`。
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct Discovery {
     pub version: u32,
     pub host: String,
@@ -38,7 +40,28 @@ pub struct Discovery {
     pub proto_max: Option<u32>,
 }
 
+impl fmt::Debug for Discovery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Discovery")
+            .field("version", &self.version)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("pid", &self.pid)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Discovery {
+    pub(crate) fn loopback_addr(&self) -> Option<SocketAddr> {
+        let host = self
+            .host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(&self.host);
+        let ip: IpAddr = host.parse().ok()?;
+        (ip.is_loopback() && self.port != 0).then(|| SocketAddr::new(ip, self.port))
+    }
+
     /// 宿主协议版本是否在 agent 声明的区间内；老 agent 没有区间，返回 false。
     pub fn negotiated(&self) -> bool {
         match (self.proto_min, self.proto_max) {
@@ -89,7 +112,21 @@ pub fn data_local_dir() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Discovery;
+
+    #[test]
+    fn discovery_accepts_only_loopback_and_redacts_token() {
+        let mut discovery: Discovery = serde_json::from_str(
+            r#"{"version":4,"host":"127.0.0.1","port":4321,"token":"example-secret","pid":7}"#,
+        )
+        .unwrap();
+        assert!(discovery.loopback_addr().is_some());
+        discovery.host = "[::1]".into();
+        assert!(discovery.loopback_addr().is_some());
+        discovery.host = "192.0.2.1".into();
+        assert!(discovery.loopback_addr().is_none());
+        assert!(!format!("{discovery:?}").contains("example-secret"));
+    }
 
     #[test]
     fn parses_legacy_discovery_without_negotiation() {

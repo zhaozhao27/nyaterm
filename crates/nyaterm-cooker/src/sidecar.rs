@@ -46,7 +46,7 @@ pub fn ensure_running(override_path: Option<&Path>) -> Result<Discovery> {
 }
 
 pub fn alive(discovery: &Discovery) -> bool {
-    let Ok(addr) = format!("{}:{}", discovery.host, discovery.port).parse() else {
+    let Some(addr) = discovery.loopback_addr() else {
         return false;
     };
     std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()

@@ -8,10 +8,44 @@ use nyaterm_ui::{NyaButton, NyaButtonVariant};
 use rust_i18n::t;
 
 use crate::features::NyaTermApp;
-use crate::features::cooker::CookerFeatureState;
 use crate::features::pages::settings::panel::SettingsPanel;
 
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::features) struct CookerSettingsView {
+    connection: Option<bool>,
+    catalog_access: Option<Result<(), String>>,
+    server: String,
+    autostart: Option<(bool, bool)>,
+    busy: bool,
+    configuring: bool,
+    saved: bool,
+    error: Option<String>,
+}
+
 impl NyaTermApp {
+    pub(in crate::features) fn cooker_settings_view(&self) -> CookerSettingsView {
+        CookerSettingsView {
+            connection: self.cooker.status.as_ref().map(|status| status.connected),
+            catalog_access: self.cooker.catalog_access.clone(),
+            server: self
+                .cooker
+                .status
+                .as_ref()
+                .map(|status| status.server.clone())
+                .unwrap_or_default(),
+            autostart: self.cooker.service.as_ref().and_then(|service| {
+                Some((
+                    service["installed"].as_bool()?,
+                    service["enabled"].as_bool()?,
+                ))
+            }),
+            busy: self.cooker.busy,
+            configuring: self.cooker.configuring,
+            saved: self.cooker.configuration_saved,
+            error: self.cooker.error.clone(),
+        }
+    }
+
     /// 「设置 → 烧录」的输入在标签激活时创建一次。
     pub(in crate::features) fn ensure_cooker_settings_inputs(&mut self, cx: &mut Context<Self>) {
         // 打开「烧录」设置页就把 sidecar 运行时和状态泵拉起来。
@@ -22,12 +56,7 @@ impl NyaTermApp {
             .as_ref()
             .map(|status| status.server.clone())
             .unwrap_or_default();
-        self.text_input(
-            "settings.cooker.server",
-            &server,
-            Default::default(),
-            cx,
-        );
+        self.text_input("settings.cooker.server", &server, Default::default(), cx);
         self.text_input(
             "settings.cooker.token",
             "",
@@ -40,47 +69,30 @@ impl NyaTermApp {
 impl SettingsPanel {
     pub(in crate::features) fn cooker_settings_section(
         &mut self,
+        view: CookerSettingsView,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = self.theme_palette();
-        let Some(app) = self.app_entity() else {
-            return div().into_any_element();
+        let status_text = match view.connection {
+            Some(true) => format!(
+                "cooker-agent · {} · cookerd · {}",
+                t!("cooker.connected"),
+                view.server,
+            ),
+            Some(false) => t!("cooker.serverDown").to_string(),
+            None if view.error.is_some() => t!("cooker.disconnected").to_string(),
+            None => t!("cooker.connecting").to_string(),
         };
-        let (connected, server, installed, enabled, busy) = {
-            let app = app.read(cx);
-            let state: &CookerFeatureState = &app.cooker;
-            let status = state.status.as_ref();
-            (
-                status.map(|status| status.connected).unwrap_or(false),
-                status.map(|status| status.server.clone()).unwrap_or_default(),
-                state
-                    .service
-                    .as_ref()
-                    .map(|service| service["installed"].as_bool().unwrap_or(false))
-                    .unwrap_or(false),
-                state
-                    .service
-                    .as_ref()
-                    .map(|service| service["enabled"].as_bool().unwrap_or(false))
-                    .unwrap_or(false),
-                state.busy,
-            )
+        let catalog_text = match &view.catalog_access {
+            Some(Ok(())) => t!("cooker.catalogReady").to_string(),
+            Some(Err(error)) => format!("{} · {error}", t!("cooker.catalogUnavailable")),
+            None => t!("cooker.catalogUnchecked").to_string(),
         };
-
-        let status_text = if connected {
-            format!(
-                "cooker-agent · {} · cookerd · {server}",
-                t!("cooker.connected")
-            )
-        } else {
-            t!("cooker.disconnected").to_string()
-        };
-        let autostart_state = if enabled {
-            t!("cooker.installed")
-        } else if installed {
-            t!("cooker.disabled")
-        } else {
-            t!("cooker.notInstalled")
+        let autostart_state = match view.autostart {
+            Some((_, true)) => t!("cooker.installed"),
+            Some((true, false)) => t!("cooker.disabled"),
+            Some((false, false)) => t!("cooker.notInstalled"),
+            None => "—".into(),
         };
         let server_field = self.existing_text_input_field(
             "settings.cooker.server",
@@ -92,14 +104,14 @@ impl SettingsPanel {
             t!("cooker.token").to_string(),
             false,
         );
-        let service_button = if installed {
+        let service_button = if view.autostart.is_some_and(|(installed, _)| installed) {
             NyaButton::new(
                 "settings-cooker-uninstall",
                 t!("cooker.uninstall").to_string(),
             )
             .variant(NyaButtonVariant::Secondary)
             .form_control()
-            .disabled(busy)
+            .disabled(view.busy || view.configuring || view.autostart.is_none())
             .on_click(cx.listener(|panel, _, _, cx| {
                 panel.with_app(cx, |app, _| app.cooker_service("uninstall"))
             }))
@@ -107,7 +119,7 @@ impl SettingsPanel {
             NyaButton::new("settings-cooker-install", t!("cooker.install").to_string())
                 .variant(NyaButtonVariant::Primary)
                 .form_control()
-                .disabled(busy)
+                .disabled(view.busy || view.configuring || view.autostart.is_none())
                 .on_click(cx.listener(|panel, _, _, cx| {
                     panel.with_app(cx, |app, _| app.cooker_service("install"))
                 }))
@@ -127,13 +139,14 @@ impl SettingsPanel {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(if connected {
+                    .text_color(rgb(if view.connection == Some(true) {
                         palette.success
                     } else {
                         palette.warning
                     }))
                     .child(status_text),
             )
+            .child(div().text_xs().text_color(rgb(palette.text_muted)).child(catalog_text))
             .child(server_field)
             .child(token_field)
             .child(
@@ -145,6 +158,7 @@ impl SettingsPanel {
             .child(
                 NyaButton::new("settings-cooker-save", t!("cooker.save").to_string())
                     .form_control()
+                    .disabled(view.busy || view.configuring)
                     .on_click(cx.listener(|panel, _, _, cx| {
                         panel.with_app(cx, |app, cx| {
                             app.cooker_configure_from(
@@ -155,6 +169,17 @@ impl SettingsPanel {
                         })
                     })),
             )
+            .when_some(view.error, |form, error| {
+                form.child(div().text_xs().text_color(rgb(palette.danger)).child(error))
+            })
+            .when(view.saved, |form| {
+                form.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.success))
+                        .child(t!("cooker.configurationSaved").to_string()),
+                )
+            })
             .child(
                 div()
                     .w_full()

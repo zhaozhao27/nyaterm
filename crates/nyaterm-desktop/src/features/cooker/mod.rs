@@ -17,6 +17,7 @@ use gpui::{Context, PathPromptOptions};
 use nyaterm_cooker::model::{
     Binding, Catalog, DeviceList, DeviceRef, FlashScope, Status, TtyId,
 };
+use nyaterm_cooker::runtime::{FlashPreview, FlashRequest};
 use nyaterm_cooker::{Command, Event, Runtime, client::JobStatus};
 use nyaterm_files::adb::AdbFileService;
 use nyaterm_transport::SessionKind;
@@ -30,11 +31,17 @@ const PUMP_INTERVAL: Duration = Duration::from_millis(200);
 const IDLE_INTERVAL: Duration = Duration::from_secs(1);
 const LOG_KEEP: usize = 400;
 
+#[derive(Clone)]
+struct LocalImage {
+    path: PathBuf,
+    size: Option<u64>,
+}
+
 /// 每个串口窗口独立的选择状态：固件、分区勾选、下拉展开与型号豁免。
 #[derive(Clone, Default)]
 pub(in crate::features) struct CookerSessionUi {
     /// 选中的固件（workspace, board）：选中它就选定了工程与板子。
-    pub(in crate::features) selected_catalog: Option<(String, String)>,
+    pub(in crate::features) selected_catalog: Option<String>,
     /// 固件下拉是否展开。
     pub(in crate::features) catalog_menu_open: bool,
     /// 设备下拉是否展开。
@@ -43,12 +50,10 @@ pub(in crate::features) struct CookerSessionUi {
     pub(in crate::features) selected_entries: HashSet<String>,
     /// 型号豁免绑定的目标：(binding id, catalog id)；只对打开时的这一对生效。
     pub(in crate::features) allow_unverified: Option<(String, String)>,
-    /// 全量烧录的二次确认目标：(binding id, catalog id)；只对这一对生效。
-    pub(in crate::features) confirm_flash_all: Option<(String, String)>,
     /// 本地整包镜像；有值时面板只做整包烧录，不显示分区表。
-    pub(in crate::features) local_image: Option<PathBuf>,
-    /// 整包烧录的二次确认镜像。
-    pub(in crate::features) confirm_local_image: Option<PathBuf>,
+    local_image: Option<LocalImage>,
+    /// 二次确认关联当时显示的设备与镜像。
+    confirm_local_image: Option<(Binding, PathBuf)>,
 }
 
 /// 设备下拉的一行：全部 adb/fastboot 设备，已绑在别的窗口的标出占用者。
@@ -72,6 +77,13 @@ pub(in crate::features) struct CookerFeatureState {
     pub(in crate::features) bindings: Vec<Binding>,
     pub(in crate::features) job: Option<JobStatus>,
     pub(in crate::features) service: Option<serde_json::Value>,
+    pub(in crate::features) configuring: bool,
+    pub(in crate::features) configuration_saved: bool,
+    pub(in crate::features) catalog_access: Option<Result<(), String>>,
+    tracking_unavailable: bool,
+    stop_requested: bool,
+    preview_pending: bool,
+    flash_preview: Option<(FlashRequest, FlashPreview)>,
 
     pub(in crate::features) logs: VecDeque<String>,
     pub(in crate::features) error: Option<String>,
@@ -119,6 +131,13 @@ impl Default for CookerFeatureState {
             bindings: Vec::new(),
             job: None,
             service: None,
+            configuring: false,
+            configuration_saved: false,
+            catalog_access: None,
+            tracking_unavailable: false,
+            stop_requested: false,
+            preview_pending: false,
+            flash_preview: None,
 
             logs: VecDeque::new(),
             error: None,
@@ -216,12 +235,16 @@ impl NyaTermApp {
         // 打开固件下拉、作业结束和手动刷新会立即补一次目录。
         // 面板不可见但开着串口会话时只维护绑定快照，2s 一拍且不带目录。
         // 上一拍还没回来就不发新指令，避免队列堆积让按钮点击排在刷新后面。
+        let settings_open = self.settings.has_settings_draft()
+            && self.shell.settings_active_tab() == crate::models::SettingsTab::Cooker;
         if self.cooker.panel_seen {
             if self.cooker.pump_tick % 50 == 0 {
                 self.request_cooker_refresh(true);
             } else if self.cooker.pump_tick % 5 == 0 {
                 self.request_cooker_refresh(false);
             }
+        } else if settings_open && self.cooker.pump_tick % 10 == 0 {
+            self.request_cooker_refresh(true);
         } else if self.cooker.pump_tick % 10 == 0
             && self
                 .session
@@ -230,6 +253,17 @@ impl NyaTermApp {
                 .any(|info| info.kind == SessionKind::Serial)
         {
             self.request_cooker_refresh(false);
+        }
+        if self.cooker.pump_tick % 5 == 0
+            && self.settings.has_settings_draft()
+            && self.shell.settings_active_tab() == crate::models::SettingsTab::Cooker
+            && self.cooker.service.is_none()
+            && !self.cooker.busy
+            && !self.cooker.configuring
+            && !self.cooker.refresh_pending
+            && self.cooker_send(Command::ServiceStatus)
+        {
+            self.cooker.refresh_pending = true;
         }
         self.cooker.panel_seen = false;
         if events.is_empty() {
@@ -243,15 +277,23 @@ impl NyaTermApp {
             match event {
                 Event::Status(status) => {
                     settings_dirty = true;
+                    if self.cooker.status.is_none()
+                        && let Some(field) = self.existing_text_input("settings.cooker.server")
+                        && field.read(cx).value(cx).is_empty()
+                    {
+                        self.reset_text_input("settings.cooker.server", &status.server, cx);
+                    }
                     // 状态轮询成功不代表目录可用：错误只在目录刷新成功时清除，
                     // 否则每次轮询都会把同一条错误先清掉再写回，面板一直闪。
-                    self.cooker.busy = status.busy;
+                    self.cooker.busy = status.busy || self.cooker.tracking_unavailable
+                        || self.cooker.job.as_ref().is_some_and(|job| !job.finished());
                     self.cooker.status_seen = Some(std::time::Instant::now());
                     self.cooker.status = Some(status);
                 }
                 Event::Devices(devices) => self.cooker.devices = devices,
                 Event::Catalogs(catalogs) => {
-                    self.cooker.error = None;
+                    self.cooker.catalog_access = Some(Ok(()));
+                    settings_dirty = true;
                     self.cooker.catalogs = catalogs;
                     // 勾选项跟着各自的固件走：目录变了就只留还存在的分区键。
                     let catalogs = self.cooker.catalogs.clone();
@@ -259,11 +301,7 @@ impl NyaTermApp {
                         let valid: HashSet<String> = ui
                             .selected_catalog
                             .as_ref()
-                            .and_then(|(workspace, board)| {
-                                catalogs.iter().find(|catalog| {
-                                    &catalog.workspace == workspace && &catalog.board == board
-                                })
-                            })
+                            .and_then(|id| catalogs.iter().find(|catalog| &catalog.id == id))
                             .map(|catalog| {
                                 catalog.entries.iter().map(|entry| entry.key.clone()).collect()
                             })
@@ -271,9 +309,21 @@ impl NyaTermApp {
                         ui.selected_entries.retain(|key| valid.contains(key));
                     }
                 }
-                Event::Bindings(bindings) => self.cooker.bindings = bindings,
+                Event::Bindings(bindings) => {
+                    for ui in self.cooker.session_ui.values_mut() {
+                        if ui.confirm_local_image.as_ref().is_some_and(|(target, _)| {
+                            !bindings.contains(target)
+                        }) {
+                            ui.confirm_local_image = None;
+                        }
+                    }
+                    self.cooker.bindings = bindings;
+                }
                 Event::Job(job) => {
                     self.cooker.busy = !job.finished();
+                    self.cooker.stop_requested = !job.finished() && job.stop_requested;
+                    self.cooker.tracking_unavailable = false;
+                    settings_dirty = true;
                     if job.finished() {
                         self.acknowledge_flash(&job);
                         self.cooker.flash_key = None;
@@ -298,16 +348,68 @@ impl NyaTermApp {
                 }
                 Event::Log(line) => self.cooker.push_log(line),
                 Event::Service(service) => {
+                    if self.cooker.status.is_none() {
+                        self.cooker.refresh_pending = false;
+                        self.request_cooker_refresh(false);
+                    }
                     self.cooker.service = Some(service);
+                    settings_dirty = true;
+                }
+                Event::Configured => {
+                    self.cooker.configuring = false;
+                    self.cooker.configuration_saved = true;
+                    self.reset_text_input("settings.cooker.token", "", cx);
+                    settings_dirty = true;
+                }
+                Event::PreviewReady(request, preview) => {
+                    self.cooker.preview_pending = false;
+                    self.cooker.flash_preview = Some((request, preview));
+                }
+                Event::PreviewFailed(error) => {
+                    self.cooker.preview_pending = false;
+                    self.cooker.error = Some(error);
+                }
+                Event::CatalogUnavailable(message) => {
+                    self.cooker.catalog_access = Some(Err(message));
+                    settings_dirty = true;
+                }
+                Event::TrackingUnavailable => {
+                    self.cooker.tracking_unavailable = true;
+                    self.cooker.busy = true;
+                    settings_dirty = true;
+                }
+                Event::TrackingRestored => {
+                    self.cooker.tracking_unavailable = false;
+                    settings_dirty = true;
+                }
+                Event::StopAccepted => self.cooker.stop_requested = true,
+                Event::StopFailed(error) => {
+                    self.cooker.stop_requested = false;
+                    self.cooker.error = Some(error);
+                }
+                Event::UncertainSubmission => {
+                    self.cooker.tracking_unavailable = false;
+                    self.cooker.busy = false;
+                    self.cooker.job = None;
+                    self.cooker.stop_requested = false;
+                    self.cooker.flash_key = None;
+                    self.cooker.flash_catalog = None;
+                    self.cooker.error = Some(t!("cooker.jobOutcomeUnknown").to_string());
+                    self.request_cooker_refresh(false);
                     settings_dirty = true;
                 }
                 Event::Error(message) => {
                     settings_dirty = true;
+                    self.cooker.preview_pending = false;
+                    self.cooker.configuring = false;
                     self.cooker.error = Some(message);
-                    self.cooker.busy = false;
-                    self.cooker.flash_catalog = None;
-                    // 下一次提交必须换新的请求键，不能拿旧键去认领别人的作业。
-                    self.cooker.flash_key = None;
+                    if !self.cooker.tracking_unavailable
+                        && self.cooker.job.as_ref().is_none_or(JobStatus::finished)
+                    {
+                        self.cooker.busy = false;
+                        self.cooker.flash_catalog = None;
+                        self.cooker.flash_key = None;
+                    }
                     // 连接断开时不会再有 Finished，别把刷新节流卡死。
                     self.cooker.refresh_pending = false;
                 }
@@ -363,7 +465,7 @@ impl NyaTermApp {
                 .catalogs
                 .iter()
                 .max_by_key(|catalog| catalog.seq)
-                .map(|catalog| (catalog.workspace.clone(), catalog.board.clone())),
+                .map(|catalog| catalog.id.clone()),
             ..Default::default()
         }
     }
@@ -376,25 +478,6 @@ impl NyaTermApp {
             self.cooker.session_ui.insert(id.clone(), default);
         }
         self.cooker.session_ui.get_mut(&id)
-    }
-
-    /// 设备是否还挂着：渲染里校验选中的候选用，不构造整张设备表。
-    pub(in crate::features) fn cooker_device_present(&self, device: &DeviceRef) -> bool {
-        match device.kind.as_str() {
-            "adb" => self
-                .cooker
-                .devices
-                .adb
-                .iter()
-                .any(|item| item.serial == device.serial && item.usb_port == device.usb_port),
-            "fastboot" => self
-                .cooker
-                .devices
-                .fastboot
-                .iter()
-                .any(|item| item.serial == device.serial && item.usb_port == device.usb_port),
-            _ => false,
-        }
     }
 
     /// 全部设备；已绑在别的会话上的照样列出，`owner` 是占用者的端口名。
@@ -473,6 +556,14 @@ impl NyaTermApp {
 
     /// 选本地整包镜像：选中后该会话进入整包烧录模式。
     pub(in crate::features) fn cooker_pick_local_image(&mut self, cx: &mut Context<Self>) {
+        if self.cooker.busy || !self.cooker_current_binding().is_some_and(|binding| binding.supports_whole_image()) {
+            self.cooker.error = Some(t!("cooker.wholeImageRequiresFastboot").to_string());
+            cx.notify();
+            return;
+        }
+        let Some(session_id) = self.cooker_session_id() else {
+            return;
+        };
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -480,17 +571,27 @@ impl NyaTermApp {
             prompt: Some(t!("cooker.selectLocalFile").to_string().into()),
         });
         cx.spawn(async move |this, cx| {
-            let selected = match picker.await {
-                Ok(Ok(Some(paths))) => paths.into_iter().next(),
-                _ => None,
+            let Ok(Ok(Some(paths))) = picker.await else {
+                return;
             };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let image = cx
+                .background_executor()
+                .spawn(async move {
+                    let size = std::fs::metadata(&path).ok().map(|metadata| metadata.len());
+                    LocalImage { path, size }
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(path) = selected {
-                    if let Some(ui) = this.cooker_ui_mut() {
-                        ui.local_image = Some(path);
-                        ui.confirm_local_image = None;
-                        ui.catalog_menu_open = false;
-                    }
+                if this.cooker_session_id().as_ref() != Some(&session_id) {
+                    return;
+                }
+                if let Some(ui) = this.cooker_ui_mut() {
+                    ui.local_image = Some(image);
+                    ui.confirm_local_image = None;
+                    ui.catalog_menu_open = false;
                 }
                 cx.notify();
             });
@@ -506,25 +607,51 @@ impl NyaTermApp {
         cx.notify();
     }
 
-    /// 本地整包烧录：从地址 0 写入，二次确认在面板里完成。
-    pub(in crate::features) fn cooker_flash_local(
+    fn cooker_confirm_or_flash_local(
         &mut self,
-        binding: String,
+        session_id: &str,
+        binding: Binding,
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ui) = self.cooker_ui_mut() {
-            ui.confirm_local_image = None;
+        if self.cooker.busy
+            || !binding.supports_whole_image()
+            || self.cooker_session_id().as_deref() != Some(session_id)
+            || self.cooker_current_binding().as_ref() != Some(&binding)
+        {
+            return;
         }
+        let Some(ui) = self.cooker_ui_mut() else {
+            return;
+        };
+        if ui.local_image.as_ref().map(|image| &image.path) != Some(&path) {
+            return;
+        }
+        let confirmation = (binding, path);
+        if ui.confirm_local_image.as_ref() != Some(&confirmation) {
+            ui.confirm_local_image = Some(confirmation);
+            cx.notify();
+            return;
+        }
+        ui.confirm_local_image = None;
+        let (binding, path) = confirmation;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|time| time.as_nanos())
             .unwrap_or(0);
-        self.cooker_send(Command::FlashFile {
-            binding,
+        let Some(device) = binding.resolved_device() else { return };
+        if self.cooker_send(Command::FlashFile {
+            binding: binding.id,
+            device,
             path: path.to_string_lossy().into_owned(),
             client_key: format!("file-{}-{nanos}", std::process::id()),
-        });
+        }) {
+            self.cooker.busy = true;
+            self.cooker.job = None;
+            self.cooker.logs.clear();
+        } else {
+            self.cooker.error = Some(t!("cooker.error.runtimeGone").to_string());
+        }
         cx.notify();
     }
 
@@ -549,6 +676,10 @@ impl NyaTermApp {
         server_id: &str,
         token_id: &str,
     ) {
+        if self.cooker.busy || self.cooker.configuring {
+            return;
+        }
+        self.cooker.configuration_saved = false;
         let server = self
             .existing_text_input(server_id)
             .map(|input| input.read(cx).value(cx))
@@ -559,13 +690,17 @@ impl NyaTermApp {
             .unwrap_or_default();
         if server.trim().is_empty() || token.trim().is_empty() {
             self.cooker.error = Some(t!("cooker.error.needServer").to_string());
-            cx.notify();
-            return;
-        }
-        self.cooker_send(Command::Configure {
+        } else if self.cooker_send(Command::Configure {
             server: server.trim().to_string(),
             token: token.trim().to_string(),
-        });
+        }) {
+            self.cooker.error = None;
+            self.cooker.configuring = true;
+        } else {
+            self.cooker.error = Some(t!("cooker.error.runtimeGone").to_string());
+        }
+        self.request_settings_panel_refresh(cx);
+        cx.notify();
     }
 
     /// 下拉里选中设备：只记下来，绑定由右侧按钮提交。
@@ -647,81 +782,93 @@ impl NyaTermApp {
 
     /// 提交烧录。`binding` / `catalog_id` 是按钮渲染时看到的身份：任何一个变了都拒绝，
     /// 不把用户没看见的设备或固件烧下去。
-    pub(in crate::features) fn cooker_flash(
-        &mut self,
-        binding: String,
-        catalog_id: String,
-        all: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let current_binding = self.cooker_current_binding();
-        if current_binding.as_ref().map(|item| item.id.as_str()) != Some(binding.as_str()) {
-            self.cooker.error = Some(t!("cooker.error.staleTarget").to_string());
-            cx.notify();
+    fn cooker_preview_flash(&mut self, all: bool, cx: &mut Context<Self>) {
+        if self.cooker.busy || self.cooker.preview_pending {
             return;
         }
-        let Some(catalog) = self.cooker_selected_catalog().cloned() else {
-            self.cooker.error = Some(t!("cooker.error.needCatalog").to_string());
-            cx.notify();
-            return;
-        };
-        if catalog.id != catalog_id {
-            self.cooker.error = Some(t!("cooker.error.staleTarget").to_string());
-            cx.notify();
-            return;
-        }
-        if self.cooker.busy {
-            return;
-        }
+        let Some(session) = self.cooker_session_id() else { return };
+        let Some(binding) = self.cooker_current_binding() else { return };
+        let Some(device) = binding.resolved_device() else { return };
+        let Some(catalog) = self.cooker_selected_catalog() else { return };
         let ui = self.cooker_ui();
         let scope = if all {
             FlashScope::All
         } else {
-            let mut keys: Vec<String> = ui.selected_entries.iter().cloned().collect();
+            let mut keys: Vec<_> = ui.selected_entries.into_iter().collect();
             keys.sort();
-            if keys.is_empty() {
-                self.cooker.error = Some(t!("cooker.error.needEntries").to_string());
-                cx.notify();
-                return;
-            }
+            if keys.is_empty() { return; }
             FlashScope::Keys(keys)
         };
-        let firmware = format!("{}/{}", catalog.workspace, catalog.board);
-        let layout_seq = catalog.layout_seq;
-        let session = self.cooker_session_id().unwrap_or_default();
-        self.cooker.flash_catalog =
-            Some((session, firmware, catalog.id.clone(), all, layout_seq));
-        self.cooker.busy = true;
-        self.cooker.job = None;
-        self.cooker.logs.clear();
-        if self.cooker.flash_key.is_none() {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0);
-            self.cooker.flash_key = Some(format!("{}-{nanos}", std::process::id()));
+        let request = FlashRequest {
+            session,
+            allow_unverified: ui.allow_unverified == Some((binding.id.clone(), catalog.id.clone())),
+            binding: binding.id,
+            device,
+            scope,
+            catalog: catalog.id.clone(),
+        };
+        self.cooker.flash_preview = None;
+        self.cooker.error = None;
+        if self.cooker_send(Command::Preview(request)) {
+            self.cooker.preview_pending = true;
+        } else {
+            self.cooker.error = Some(t!("cooker.error.runtimeGone").to_string());
         }
-        let client_key = self.cooker.flash_key.clone().unwrap_or_default();
-        // 型号豁免只对这一对（绑定 + 目录）有效：换了设备或固件就得重新打开。
-        let allow_unverified = ui.allow_unverified.as_ref()
-            == Some(&(binding.clone(), catalog.id.clone()));
+        cx.notify();
+    }
+
+    fn cooker_confirm_preview(&mut self, cx: &mut Context<Self>) {
+        let Some((request, _)) = self.cooker.flash_preview.take() else { return };
+        let binding = self.cooker_current_binding();
+        let catalog = self.cooker_selected_catalog().cloned();
+        let current_session = self.cooker_session_id();
+        let mut current_keys: Vec<_> = self.cooker_ui().selected_entries.into_iter().collect();
+        current_keys.sort();
+        let same_scope = match &request.scope {
+            FlashScope::All => true,
+            FlashScope::Keys(keys) => *keys == current_keys,
+        };
+        if self.cooker.busy || current_session.as_ref() != Some(&request.session)
+            || !binding.as_ref().is_some_and(|binding| binding.id == request.binding
+                && binding.resolved_device().as_ref() == Some(&request.device))
+            || !catalog.as_ref().is_some_and(|catalog| catalog.id == request.catalog)
+            || !same_scope
+            || (request.allow_unverified && self.cooker_ui().allow_unverified
+                != Some((request.binding.clone(), request.catalog.clone())))
+        {
+            self.cooker.error = Some(t!("cooker.error.staleTarget").to_string());
+            cx.notify();
+            return;
+        }
+        let Some(catalog) = catalog else { return };
+        let firmware = format!("{}/{}", catalog.workspace, catalog.board);
+        let all = matches!(request.scope, FlashScope::All);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let client_key = format!("{}-{nanos}", std::process::id());
         if let Some(ui) = self.cooker_ui_mut() {
             ui.allow_unverified = None;
         }
-        if !self.cooker_send(Command::Flash {
-            binding,
-            scope,
-            catalog: catalog.id,
-            client_key,
-            allow_unverified,
+        if self.cooker_send(Command::Flash {
+            binding: request.binding,
+            device: request.device,
+            scope: request.scope,
+            catalog: request.catalog,
+            client_key: client_key.clone(),
+            allow_unverified: request.allow_unverified,
         }) {
-            self.cooker.busy = false;
-            self.cooker.flash_catalog = None;
+            self.cooker.flash_catalog = Some((request.session, firmware, catalog.id, all, catalog.layout_seq));
+            self.cooker.flash_key = Some(client_key);
+            self.cooker.busy = true;
+            self.cooker.job = None;
+            self.cooker.logs.clear();
+        } else {
             self.cooker.error = Some(t!("cooker.error.runtimeGone").to_string());
-            cx.notify();
         }
+        cx.notify();
     }
-
 
     pub(in crate::features) fn cooker_service(&mut self, action: &str) {
         let command = match action {

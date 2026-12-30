@@ -128,6 +128,7 @@ impl NavItem {
             NavItem::SecurityAuth => "activityBar.shortLabels.securityAuth",
             NavItem::SyncBackupHistory => "activityBar.shortLabels.syncBackupHistory",
             NavItem::Recording => "activityBar.shortLabels.recording",
+            NavItem::Cooker => "panel.cooker",
         }
     }
 
@@ -155,6 +156,7 @@ impl NavItem {
             NavItem::SecurityAuth => "Security",
             NavItem::SyncBackupHistory => "Sync",
             NavItem::Recording => "Record",
+            NavItem::Cooker => "Cooker",
         }
     }
 
@@ -641,7 +643,6 @@ impl ActivityBarLayoutState {
             .left_top
             .iter()
             .position(|id| id == "networktools")
-            .map(|index| index + 1)
             .or_else(|| self.left_top.iter().position(|id| id == "network"))
             .map(|index| index + 1)
             .unwrap_or(self.left_top.len());
@@ -977,6 +978,17 @@ mod tests {
             Some(NavItem::Connections)
         );
         assert_eq!(layout.side_for_entry("missing"), None);
+    }
+
+    #[test]
+    fn cooker_is_inserted_after_network_tools_at_end_of_custom_zone() {
+        let mut layout = ActivityBarLayoutState {
+            left_top: vec!["notes".into(), "networktools".into()],
+            ..ActivityBarLayoutState::default()
+        };
+        layout.ensure_cooker_entry();
+        layout.ensure_cooker_entry();
+        assert_eq!(layout.left_top, ["notes", "networktools", "cooker"]);
     }
 
     #[test]

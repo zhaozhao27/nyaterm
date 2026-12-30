@@ -18,10 +18,14 @@ impl NyaTermApp {
         // 渲染过就认为面板可见：设备列表按 1s 节拍刷新，插拔实时可见。
         self.cooker.panel_seen = true;
         let palette = self.theme_palette();
+        let has_serial_session = self.cooker_session_id().is_some();
         div()
             .size_full()
             .flex()
             .flex_col()
+            .when_some(self.cooker_job_summary(cx, palette), |panel, summary| {
+                panel.child(summary)
+            })
             .child(
                 div()
                     .id("cooker-scroll")
@@ -41,8 +45,10 @@ impl NyaTermApp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(self.cooker_catalog_view(cx, palette))
-                            .child(self.cooker_job_view(cx, palette)),
+                            .when(has_serial_session, |view| {
+                                view.child(self.cooker_catalog_view(cx, palette))
+                            })
+                            .child(self.cooker_job_view(palette)),
                     ),
             )
             .into_any_element()
@@ -409,17 +415,7 @@ impl NyaTermApp {
         let ui = self.cooker_ui();
         let menu_open = ui.catalog_menu_open;
         let binding = self.cooker_current_binding();
-        let session = self.cooker_current_tty();
-        let session_id = session.as_ref().map(|(id, _, _)| id.clone());
-        let picked = session.as_ref().and_then(|(_, _, tty)| {
-            let key = tty.key();
-            self.cooker
-                .pending_device
-                .as_ref()
-                .filter(|(pending_tty, _)| pending_tty == &key)
-                .map(|(_, device)| device.clone())
-                .filter(|device| self.cooker_device_present(device))
-        });
+        let session_id = self.cooker_session_id();
         let online = binding
             .as_ref()
             .map(|binding| binding.device_state == "online")
@@ -429,6 +425,7 @@ impl NyaTermApp {
             .map(|catalog| self.cooker_catalog_compatible(catalog))
             .unwrap_or(true);
         let busy = self.cooker.busy;
+        let supports_whole_image = binding.as_ref().is_some_and(Binding::supports_whole_image);
 
         let mut body = div().flex().flex_col().gap_1().child(section(
             t!("cooker.firmware").to_string(),
@@ -437,9 +434,10 @@ impl NyaTermApp {
         let layout_changed = self.cooker_layout_changed();
         let header = if let Some(image) = ui.local_image.as_ref() {
             image
+                .path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| image.display().to_string())
+                .unwrap_or_else(|| image.path.display().to_string())
         } else {
             match &selected {
                 Some(catalog) => firmware_label(catalog),
@@ -447,50 +445,13 @@ impl NyaTermApp {
                 None => t!("cooker.selectFirmware").to_string(),
             }
         };
-        // 左边显示当前固件；右边是绑定/解绑，整份与所选烧录都在分区表下面。
-        let bind_action = match &session_id {
-            Some(session_id) => {
-                self.cooker_bind_action(cx, "firmware", session_id, binding.as_ref(), picked.as_ref())
-            }
-            None => div().into_any_element(),
-        };
         let catalog_id = selected.as_ref().map(|catalog| catalog.id.clone());
-        let flash_all_pair = binding
-            .as_ref()
-            .map(|binding| binding.id.clone())
-            .zip(catalog_id.clone());
-        let flash_all_armed = flash_all_pair.is_some() && ui.confirm_flash_all == flash_all_pair;
-        let flash_all = match flash_all_pair.clone() {
-            Some((binding_id, catalog_id)) => NyaButton::new(
-                "cooker.flash-all",
-                if flash_all_armed {
-                    t!("cooker.flashAllConfirmAction").to_string()
-                } else {
-                    t!("cooker.flashAll").to_string()
-                },
-            )
+        let flash_all = NyaButton::new("cooker.flash-all", t!("cooker.flashAll").to_string())
             .variant(NyaButtonVariant::Secondary)
             .small()
             .compact()
-            .disabled(busy || !online)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let pair = (binding_id.clone(), catalog_id.clone());
-                if this.cooker_ui().confirm_flash_all.as_ref() == Some(&pair) {
-                    if let Some(ui) = this.cooker_ui_mut() {
-                        ui.confirm_flash_all = None;
-                    }
-                    this.cooker_flash(pair.0, pair.1, true, cx);
-                } else if let Some(ui) = this.cooker_ui_mut() {
-                    ui.confirm_flash_all = Some(pair);
-                    cx.notify();
-                }
-            })),
-            None => NyaButton::new("cooker.flash-all", t!("cooker.flashAll").to_string())
-                .variant(NyaButtonVariant::Secondary)
-                .small()
-                .compact()
-                .disabled(true),
-        };
+            .disabled(busy || self.cooker.preview_pending || !online || catalog_id.is_none())
+            .on_click(cx.listener(|this, _, _, cx| this.cooker_preview_flash(true, cx)));
         body = body.child(
             div()
                 .w_full()
@@ -539,8 +500,7 @@ impl NyaTermApp {
                             }
                             cx.notify();
                         })),
-                )
-                .child(bind_action),
+                ),
         );
         if menu_open {
             let pick_id = selected.as_ref().map(|catalog| catalog.id.clone());
@@ -588,38 +548,37 @@ impl NyaTermApp {
                 );
             }
             menu = menu.child(
-                div()
-                    .id("cooker-fw-local")
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_1()
-                    .py(px(2.))
-                    .border_t_1()
-                    .border_color(rgb(palette.border))
-                    .cursor_pointer()
-                    .hover(move |this| this.bg(rgb(palette.hover)))
-                    .text_xs()
-                    .text_color(rgb(palette.text_muted))
-                    .child(t!("cooker.selectLocalFile").to_string())
+                NyaButton::new("cooker-fw-local", t!("cooker.selectLocalFile").to_string())
+                    .small()
+                    .compact()
+                    .disabled(busy || !supports_whole_image)
                     .on_click(cx.listener(|this, _, _, cx| this.cooker_pick_local_image(cx))),
             );
+            if !supports_whole_image {
+                menu = menu.child(div().text_xs().text_color(rgb(palette.text_muted))
+                    .child(t!("cooker.wholeImageRequiresFastboot").to_string()));
+            }
             body = body.child(menu);
         }
-        if let Some(image) = ui.local_image.clone() {
-            let name = image
+        if let Some(image) = ui.local_image {
+            let path = image.path;
+            let name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| image.display().to_string());
-            let size = std::fs::metadata(&image)
-                .map(|meta| meta.len())
-                .unwrap_or(0);
-            let armed = ui.confirm_local_image.as_ref() == Some(&image);
-            let binding_id = binding.as_ref().map(|binding| binding.id.clone());
-            let flash = match binding_id.clone() {
-                Some(binding_id) => {
-                    let picked = image.clone();
+                .unwrap_or_else(|| path.display().to_string());
+            let label = image.size.map_or(name.clone(), |size| {
+                format!("{name} · {:.1} MiB", size as f64 / 1048576.0)
+            });
+            let confirmed_binding = binding.as_ref().filter(|binding| {
+                ui.confirm_local_image
+                    .as_ref()
+                    .is_some_and(|(target, image)| target == *binding && image == &path)
+            });
+            let armed = confirmed_binding.is_some();
+            let flash = match (session_id, binding.as_ref()) {
+                (Some(session_id), Some(binding)) => {
+                    let binding = binding.clone();
+                    let picked = path.clone();
                     NyaButton::new(
                         "cooker-flash-local",
                         if armed {
@@ -631,17 +590,17 @@ impl NyaTermApp {
                     .variant(NyaButtonVariant::Primary)
                     .small()
                     .compact()
-                    .disabled(busy || !online)
+                    .disabled(busy || !supports_whole_image)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.cooker_ui().confirm_local_image.as_ref() == Some(&picked) {
-                            this.cooker_flash_local(binding_id.clone(), picked.clone(), cx);
-                        } else if let Some(ui) = this.cooker_ui_mut() {
-                            ui.confirm_local_image = Some(picked.clone());
-                            cx.notify();
-                        }
+                        this.cooker_confirm_or_flash_local(
+                            &session_id,
+                            binding.clone(),
+                            picked.clone(),
+                            cx,
+                        );
                     }))
                 }
-                None => NyaButton::new(
+                _ => NyaButton::new(
                     "cooker-flash-local",
                     t!("cooker.flashWholeImage").to_string(),
                 )
@@ -660,13 +619,13 @@ impl NyaTermApp {
                     div()
                         .text_xs()
                         .text_color(rgb(palette.text))
-                        .child(format!("{name} · {:.1}MB", size as f64 / 1048576.0)),
+                        .child(label),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgb(palette.text_dimmed))
-                        .child(image.display().to_string()),
+                        .child(path.display().to_string()),
                 )
                 .child(
                     div()
@@ -685,7 +644,11 @@ impl NyaTermApp {
                         .child(div().flex_1())
                         .child(flash),
                 );
-            if armed {
+            if let Some(binding) = confirmed_binding {
+                let serial = binding
+                    .resolved_serial
+                    .as_deref()
+                    .unwrap_or(&binding.device.serial);
                 block = block.child(
                     div()
                         .w_full()
@@ -696,7 +659,12 @@ impl NyaTermApp {
                         .py_1()
                         .text_xs()
                         .text_color(rgb(palette.warning))
-                        .child(t!("cooker.localImageConfirm").to_string()),
+                        .child(format!(
+                            "{} · {}\n{}",
+                            binding.tty.port_name,
+                            serial,
+                            t!("cooker.localImageConfirm")
+                        )),
                 );
             }
             body = body.child(block);
@@ -732,8 +700,6 @@ impl NyaTermApp {
             );
         }
         if layout_changed {
-            let arm_binding = binding.as_ref().map(|binding| binding.id.clone());
-            let arm_catalog = catalog.id.clone();
             body = body.child(
                 div()
                     .id("cooker-layout-changed")
@@ -744,19 +710,9 @@ impl NyaTermApp {
                     .px_1()
                     .py(px(2.))
                     .rounded_sm()
-                    .cursor_pointer()
-                    .hover(move |this| this.bg(rgb(palette.hover)))
                     .text_xs()
                     .text_color(rgb(palette.warning))
-                    .child(format!("▲ {}", t!("cooker.layoutChanged")))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(binding_id) = arm_binding.clone() {
-                            if let Some(ui) = this.cooker_ui_mut() {
-                                ui.confirm_flash_all = Some((binding_id, arm_catalog.clone()));
-                            }
-                            cx.notify();
-                        }
-                    })),
+                    .child(format!("▲ {}", t!("cooker.layoutChanged"))),
             );
         }
         let total = entries.len();
@@ -885,26 +841,14 @@ impl NyaTermApp {
         let selected_count = ui.selected_entries.len();
         let all_selected =
             selected_count > 0 && selected_count == catalog.entries.len();
-        let selected_button = match (binding.as_ref().map(|binding| binding.id.clone()), catalog_id) {
-            (Some(binding_id), Some(catalog_id)) => NyaButton::new(
-                "cooker.flash-selected",
-                t!("cooker.flashSelected").to_string(),
-            )
-            .variant(NyaButtonVariant::Primary)
-            .small()
-            .compact()
-            .disabled(busy || !online || selected_count == 0)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.cooker_flash(binding_id.clone(), catalog_id.clone(), false, cx)
-            })),
-            _ => NyaButton::new(
-                "cooker.flash-selected",
-                t!("cooker.flashSelected").to_string(),
-            )
-            .small()
-            .compact()
-            .disabled(true),
-        };
+        let selected_button = NyaButton::new(
+            "cooker.flash-selected", t!("cooker.flashSelected").to_string(),
+        )
+        .variant(NyaButtonVariant::Primary)
+        .small()
+        .compact()
+        .disabled(busy || self.cooker.preview_pending || !online || selected_count == 0)
+        .on_click(cx.listener(|this, _, _, cx| this.cooker_preview_flash(false, cx)));
         // 已选数量与全选单独一行；下面一排：左侧烧录所选（与勾选框左对齐），右侧全量。
         body = body.child(
             div()
@@ -939,53 +883,6 @@ impl NyaTermApp {
                         })),
                 ),
         );
-        if flash_all_armed {
-            let changed_names: Vec<String> = catalog
-                .entries
-                .iter()
-                .filter(|entry| self.cooker_entry_changed(&entry.key, entry.changed_seq))
-                .map(|entry| entry.partition.clone())
-                .collect();
-            let mut confirm = div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .border_1()
-                .border_color(rgb(palette.warning))
-                .text_xs()
-                .text_color(rgb(palette.warning))
-                .child(t!("cooker.flashAllConfirm").to_string());
-            if layout_changed {
-                confirm = confirm.child(format!("▲ {}", t!("cooker.layoutChanged")));
-            }
-            if !changed_names.is_empty() {
-                confirm = confirm.child(format!(
-                    "{}: {}",
-                    t!("cooker.changedEntries"),
-                    changed_names.join("、")
-                ));
-            }
-            confirm = confirm.child(
-                NyaButton::new(
-                    "cooker.flash-all-cancel",
-                    t!("cooker.cancel").to_string(),
-                )
-                .variant(NyaButtonVariant::Ghost)
-                .small()
-                .compact()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(ui) = this.cooker_ui_mut() {
-                        ui.confirm_flash_all = None;
-                    }
-                    cx.notify();
-                })),
-            );
-            body = body.child(confirm);
-        }
         body = body.child(
             div()
                 .w_full()
@@ -997,30 +894,109 @@ impl NyaTermApp {
                 .child(div().flex_1())
                 .child(flash_all),
         );
+        if self.cooker.preview_pending {
+            body = body.child(div().text_xs().child(t!("cooker.preflighting").to_string()));
+        }
+        if let Some((request, preview)) = self.cooker.flash_preview.as_ref() {
+            if self.cooker_session_id().as_ref() == Some(&request.session)
+                && catalog.id == request.catalog
+            {
+                let scope = if preview.all { t!("cooker.flashAll") } else { t!("cooker.flashSelected") };
+                let reboot = if preview.reboot { t!("cooker.previewReboot") } else { t!("cooker.previewStay") };
+                let detail = format!("{} · {} · #{}\n{} · {}\n{}",
+                    preview.device.serial, preview.board, preview.seq, scope, reboot,
+                    preview.partitions.join(" · "));
+                let mut confirmation = div().flex().flex_col().gap_1().text_xs().p_2()
+                    .border_1().border_color(rgb(palette.warning)).child(detail);
+                for warning in &preview.warnings {
+                    confirmation = confirmation.child(warning.clone());
+                }
+                body = body.child(confirmation.child(
+                    div().flex().gap_2()
+                        .child(NyaButton::new("cooker.preview.cancel", t!("cooker.cancel").to_string())
+                            .small().compact().on_click(cx.listener(|this, _, _, cx| {
+                                this.cooker.flash_preview = None;
+                                cx.notify();
+                            })))
+                        .child(NyaButton::new("cooker.preview.confirm", t!("cooker.flashAllConfirmAction").to_string())
+                            .variant(NyaButtonVariant::Primary).small().compact()
+                            .disabled(busy).on_click(cx.listener(|this, _, _, cx| this.cooker_confirm_preview(cx)))),
+                ));
+            }
+        }
         body.into_any_element()
     }
 
-    fn cooker_job_view(&mut self, cx: &mut Context<Self>, palette: ThemePalette) -> AnyElement {
+    fn cooker_job_summary(&mut self, cx: &mut Context<Self>, palette: ThemePalette) -> Option<AnyElement> {
+        if self.cooker.tracking_unavailable {
+            return Some(div().p_2().text_xs().text_color(rgb(palette.warning))
+                .child(t!("cooker.trackingUnavailable").to_string()).into_any_element());
+        }
+        let job = self.cooker.job.as_ref()?;
+        let done = job.entries.iter().filter(|entry| entry.state == "done").count();
+        let phase = match job.progress.phase.as_str() {
+            "downloading" => t!("cooker.phaseDownloading").to_string(),
+            "switching" => t!("cooker.phaseSwitching").to_string(),
+            "writing" => t!("cooker.phaseWriting").to_string(),
+            "rebooting" => t!("cooker.phaseRebooting").to_string(),
+            _ => job_state_label(&job.state),
+        };
+        let target = job.device.serial.as_str();
+        let mut progress = format!("{phase} · {target}");
+        if job.progress.phase == "downloading" {
+            progress.push_str(&format!(" · {:.1}/{:.1} MiB",
+                job.progress.downloaded as f64 / 1048576.0,
+                job.progress.download_total as f64 / 1048576.0));
+        } else if let Some(current) = &job.current {
+            progress.push_str(&format!(" · {current}"));
+        } else if !job.entries.is_empty() {
+            progress.push_str(&format!(" · {done}/{}", job.entries.len()));
+        }
+        let detail = if self.cooker.stop_requested && !job.finished() {
+            Some(if job.progress.phase == "writing" {
+                t!("cooker.stopAtBoundary")
+            } else {
+                t!("cooker.stopRequested")
+            })
+        } else if job.finished() {
+            match job.progress.disposition.as_deref() {
+                Some("rebooted") => Some(t!("cooker.boardRebooted")),
+                Some("manual_reboot") => Some(t!("cooker.boardRebootUnconfirmed")),
+                Some("fastboot") => Some(t!("cooker.boardFastboot")),
+                Some("burner") | Some("bootrom") => Some(t!("cooker.boardRecoveryMode")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Some(div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .border_b_1()
+            .border_color(rgb(palette.border))
+            .child(div().text_xs().text_color(rgb(palette.text)).child(progress))
+            .when_some(detail, |summary, detail| {
+                summary.child(div().text_xs().text_color(rgb(palette.warning)).child(detail.to_string()))
+            })
+            .when(!job.finished(), |summary| {
+                summary.child(
+                    NyaButton::new("cooker.stop", t!("cooker.stopRequest").to_string())
+                        .small()
+                        .compact()
+                        .disabled(self.cooker.stop_requested)
+                        .on_click(cx.listener(|this, _, _, _| this.cooker_stop())),
+                )
+            })
+            .into_any_element())
+    }
+
+    fn cooker_job_view(&self, palette: ThemePalette) -> AnyElement {
         if self.cooker.job.is_none() && self.cooker.logs.is_empty() {
             return div().into_any_element();
         }
         let job = self.cooker.job.as_ref();
-        let state = job
-            .map(|job| job_state_label(&job.state))
-            .unwrap_or_else(|| "—".into());
-        let total = job.map(|job| job.entries.len()).unwrap_or(0);
-        let done = job
-            .map(|job| {
-                job.entries
-                    .iter()
-                    .filter(|entry| entry.state == "done")
-                    .count()
-            })
-            .unwrap_or(0);
-        let current = job
-            .and_then(|job| job.current.clone())
-            .map(|name| format!(" · {name}"))
-            .unwrap_or_default();
         let entries: Vec<(String, String, String)> = job
             .map(|job| {
                 job.entries
@@ -1045,37 +1021,11 @@ impl NyaTermApp {
             .cloned()
             .collect::<Vec<_>>()
             .join("\n");
-        let running = job.map(|job| !job.finished()).unwrap_or(false);
         let mut body = div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(section(t!("cooker.job").to_string(), palette))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(rgb(palette.text))
-                            .child(format!(
-                                "{state}{current}  {done}/{total}"
-                            )),
-                    )
-                    .when(running, |this| {
-                        this.child(
-                            NyaButton::new("cooker.stop", t!("cooker.stop").to_string())
-                                .small()
-                                .compact()
-                                .on_click(cx.listener(|this, _, _, _cx| this.cooker_stop())),
-                        )
-                    }),
-            );
+            .child(section(t!("cooker.job").to_string(), palette));
         let total = entries.len();
         let mut table = div()
             .w_full()
@@ -1202,6 +1152,7 @@ fn firmware_label(catalog: &nyaterm_cooker::model::Catalog) -> String {
     } else {
         catalog.target.clone()
     };
+    let name = format!("{name} · {}/{} · #{}", catalog.workspace, catalog.board, catalog.seq);
     let age = human_age(catalog.published);
     if age.is_empty() {
         name

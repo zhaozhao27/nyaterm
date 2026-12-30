@@ -234,6 +234,8 @@ def artifact_names(target: str, version: str) -> set[str]:
     names = {f"{prefix}_portable.zip", f"{prefix}-setup.exe"}
     if includes_windows_msi(version):
         names.add(f"{prefix}.msi")
+    if target == "x86_64-pc-windows-msvc" and os.environ.get("NYATERM_PACKAGE_COOKER") == "1":
+        names.add(f"{prefix}_cooker-agent.zip")
     return names
 
 
@@ -321,6 +323,41 @@ def copy_helpers(destination: Path, target: str) -> list[Path]:
             make_executable(binary)
         copied.append(binary)
     return copied
+
+
+def copy_cooker_agent(destination: Path, target: str) -> list[Path]:
+    if os.environ.get("NYATERM_PACKAGE_COOKER") != "1":
+        return []
+    if target != "x86_64-unknown-linux-gnu":
+        raise ValueError(f"bundled Linux Cooker agent does not support {target}")
+    source = ROOT_DIR / "vendor" / "cooker" / "linux"
+    binary = cooker_agent_binary()
+    output = destination / "cooker-agent"
+    output.mkdir()
+    agent = output / "cooker-agent"
+    shutil.copy2(binary, agent)
+    make_executable(agent)
+    shutil.copytree(source / "bootrom", output / "bootrom")
+    return [agent]
+
+
+def cooker_agent_binary() -> Path:
+    binary = os.environ.get("NYATERM_COOKER_AGENT")
+    if not binary or not Path(binary).is_file():
+        raise ValueError("Set NYATERM_COOKER_AGENT to the cooker-agent built for the package target")
+    return Path(binary).resolve()
+
+
+def windows_cooker_files() -> dict[str, Path]:
+    source = ROOT_DIR / "vendor" / "cooker" / "windows"
+    files = [source / name for name in (
+        "libusb-1.0.dll", "LICENSES-libusb.txt", "SOURCE-libusb.txt",
+    )]
+    files.extend(path for path in sorted((source / "bootrom").rglob("*")) if path.is_file())
+    return {
+        "cooker-agent/cooker-agent.exe": cooker_agent_binary(),
+        **{f"cooker-agent/{path.relative_to(source).as_posix()}": path for path in files},
+    }
 
 
 @lru_cache(maxsize=6)
@@ -638,6 +675,11 @@ def create_windows_packages(
     run([find_makensis(), str(script)])
     if includes_windows_msi(artifact_version):
         create_windows_msi(installer_root, info, version, artifact_version)
+    if info.target == "x86_64-pc-windows-msvc" and os.environ.get("NYATERM_PACKAGE_COOKER") == "1":
+        output = DIST_DIR / f"{APP_NAME}_{artifact_version}_{info.label}_cooker-agent.zip"
+        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for relative, source in windows_cooker_files().items():
+                archive.write(source, relative)
 
 
 def create_windows_msi(
@@ -822,6 +864,7 @@ def create_linux_appimage(
     shutil.copy2(binary, app_binary)
     make_executable(app_binary)
     helpers = copy_helpers(usr_bin, info.target)
+    copy_cooker_agent(usr_bin, info.target)
     linux_appimage.bundle_openssl(appdir, [app_binary, *helpers])
     copy_release_documents(appdir / "usr" / "share" / "doc" / identity.desktop_id, version)
 
@@ -861,6 +904,7 @@ def create_linux_deb(
     shutil.copy2(binary, app_binary)
     make_executable(app_binary)
     helper_binaries = copy_helpers(app_root, info.target)
+    helper_binaries.extend(copy_cooker_agent(app_root, info.target))
     copy_release_documents(app_root, version)
     copy_release_documents(root / "usr" / "share" / "doc" / identity.desktop_id, version)
 
@@ -917,6 +961,7 @@ def create_linux_rpm(
     shutil.copy2(binary, app_binary)
     make_executable(app_binary)
     copy_helpers(app_root, info.target)
+    copy_cooker_agent(app_root, info.target)
     copy_release_documents(app_root, version)
     copy_release_documents(payload / "usr" / "share" / "doc" / identity.desktop_id, version)
     applications = payload / "usr" / "share" / "applications"
@@ -1008,6 +1053,10 @@ def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit("usage: package_native.py <rust-target>")
     info = target_info(sys.argv[1])
+    if os.environ.get("NYATERM_PACKAGE_COOKER") == "1" and info.target not in {
+        "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc",
+    }:
+        raise SystemExit("The bundled Cooker agent is available for x86-64 Linux and Windows")
     expected_version = workspace_version()
     version = validate_version(
         os.environ.get("NYATERM_VERSION", expected_version), expected_version

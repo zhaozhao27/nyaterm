@@ -304,7 +304,7 @@ macro_rules! shortcut {
     };
 }
 
-pub(crate) const SHORTCUT_REGISTRY: [ShortcutDefinition; 52] = [
+pub(crate) const SHORTCUT_REGISTRY: [ShortcutDefinition; 55] = [
     shortcut!(
         TerminalCopy,
         Terminal,

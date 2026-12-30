@@ -143,6 +143,7 @@ impl NyaTermApp {
             transfer: TransferSettingsPresentation {
                 duplicate_policy: self.transfer.duplicate_policy(),
             },
+            cooker: self.cooker_settings_view(),
             text_inputs: self.text_input_fields_snapshot(),
             number_inputs: self.number_input_fields_snapshot(),
             draft_open: self.settings.has_settings_draft(),

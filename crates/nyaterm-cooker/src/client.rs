@@ -60,8 +60,29 @@ pub struct JobStatus {
     #[serde(default)]
     pub stop_requested: bool,
     #[serde(default)]
+    pub progress: JobProgress,
+    #[serde(default)]
     pub entries: Vec<JobEntry>,
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct JobProgress {
+    pub phase: String,
+    pub downloaded: u64,
+    pub download_total: u64,
+    pub disposition: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct AgentRejection(String);
+
+impl std::fmt::Display for AgentRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AgentRejection {}
 
 impl JobStatus {
     pub fn finished(&self) -> bool {
@@ -97,6 +118,7 @@ pub struct ControlClient {
     writer: TcpStream,
     token: String,
     next_id: u64,
+    discovery: Discovery,
 }
 
 impl ControlClient {
@@ -110,11 +132,10 @@ impl ControlClient {
             discovery.proto_max,
             crate::discovery::VERSION
         );
-        let addr = format!("{}:{}", discovery.host, discovery.port);
-        let socket = addr
-            .parse()
-            .with_context(|| format!("控制地址不合法：{addr}"))?;
-        let stream = TcpStream::connect_timeout(&socket, Duration::from_secs(5))
+        let addr = discovery
+            .loopback_addr()
+            .context("cooker-agent 控制地址必须是本机回环地址")?;
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
             .with_context(|| format!("连接 cooker-agent 控制端口 {addr} 失败"))?;
         stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
@@ -123,6 +144,7 @@ impl ControlClient {
             reader: BufReader::new(stream),
             token: discovery.token.clone(),
             next_id: 1,
+            discovery: discovery.clone(),
         })
     }
 
@@ -157,10 +179,9 @@ impl ControlClient {
             let text = message["error"]
                 .as_str()
                 .unwrap_or("cooker-agent 返回未知错误");
-            match message["error_code"].as_str() {
-                Some(code) => bail!("{text}（{code}）"),
-                None => bail!("{text}"),
-            }
+            let detail = message["error_code"].as_str()
+                .map_or_else(|| text.to_string(), |code| format!("{text}（{code}）"));
+            return Err(AgentRejection(detail).into());
         }
     }
 
@@ -189,7 +210,12 @@ impl ControlClient {
     }
 
     pub fn catalog(&mut self) -> Result<Vec<Catalog>> {
-        Ok(serde_json::from_value(self.call("catalog", json!({}))?)?)
+        let op = if self.discovery.ops.iter().any(|op| op == "catalog_releases") {
+            "catalog_releases"
+        } else {
+            "catalog"
+        };
+        Ok(serde_json::from_value(self.call(op, json!({}))?)?)
     }
 
     /// 显式扫一次 bootrom/burner（会短暂占用设备接口）。
@@ -253,6 +279,46 @@ impl ControlClient {
     /// 提交烧录作业，立即返回 job id；日志与结果用 `job_events` / `job_status` 查询。
     ///
     /// `catalog` 是发布 ID，取自 [`Self::catalog`]；缺了 sidecar 会拒绝。
+    pub(crate) fn preview_flash(
+        &mut self,
+        request: &crate::runtime::FlashRequest,
+    ) -> Result<crate::runtime::FlashPreview> {
+        let mut params = json!({
+            "binding": request.binding, "expected_device": request.device,
+            "catalog": request.catalog, "allow_unverified": request.allow_unverified,
+        });
+        match &request.scope {
+            FlashScope::Keys(keys) => params["keys"] = json!(keys),
+            FlashScope::All => params["all"] = json!(true),
+        }
+        Ok(serde_json::from_value(self.call("flash_preview", params)?)?)
+    }
+
+    pub(crate) fn submission_instance(&self) -> &str {
+        &self.discovery.instance
+    }
+
+    pub(crate) fn submit_flash(
+        &mut self,
+        binding: &str,
+        expected_device: &DeviceRef,
+        scope: &FlashScope,
+        catalog: &str,
+        client_key: &str,
+        allow_unverified: bool,
+    ) -> Result<u64> {
+        let mut params = json!({
+            "binding": binding, "expected_device": expected_device, "catalog": catalog,
+            "client_key": client_key, "allow_unverified": allow_unverified,
+        });
+        match scope {
+            FlashScope::Keys(keys) => params["keys"] = json!(keys),
+            FlashScope::All => params["all"] = json!(true),
+        }
+        let data = self.call("flash", params)?;
+        data["job"].as_u64().context("sidecar 没有返回 job id")
+    }
+
     pub fn start_flash(
         &mut self,
         binding: &str,
@@ -286,6 +352,19 @@ impl ControlClient {
             "flash_file",
             json!({"binding": binding, "path": path, "client_key": client_key}),
         )?;
+        data["job"].as_u64().context("sidecar 没有返回 job id")
+    }
+
+    pub(crate) fn submit_flash_file(
+        &mut self,
+        binding: &str,
+        expected_device: &DeviceRef,
+        path: &str,
+        client_key: &str,
+    ) -> Result<u64> {
+        let data = self.call("flash_file", json!({
+            "binding": binding, "expected_device": expected_device, "path": path, "client_key": client_key,
+        }))?;
         data["job"].as_u64().context("sidecar 没有返回 job id")
     }
 

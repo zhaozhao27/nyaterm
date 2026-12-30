@@ -62,6 +62,30 @@ pub struct Binding {
     /// `chipid` 或 `weak`。
     #[serde(default)]
     pub identity: String,
+    #[serde(default)]
+    pub capabilities: Option<FlashCapabilities>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlashCapabilities {
+    pub partitions: bool,
+    pub whole_image: bool,
+    pub whole_image_disabled_reason: Option<String>,
+}
+
+impl Binding {
+    pub fn resolved_device(&self) -> Option<DeviceRef> {
+        Some(DeviceRef {
+            kind: self.mode.clone(),
+            serial: self.resolved_serial.clone()?,
+            usb_port: self.device.usb_port.clone(),
+        })
+    }
+
+    pub fn supports_whole_image(&self) -> bool {
+        self.device_state == "online" && self.capabilities.as_ref()
+            .map_or(self.device.kind == "fastboot" && self.mode == "fastboot", |value| value.whole_image)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

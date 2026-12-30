@@ -951,6 +951,15 @@ def verify_release(
         verify_windows_installer(dist / f"{prefix}-setup.exe", target, version)
         if package_native.includes_windows_msi(artifact_version):
             verify_windows_msi(dist / f"{prefix}.msi", target, version)
+        cooker_name = f"{prefix}_cooker-agent.zip"
+        if cooker_name in expected_names:
+            with zipfile.ZipFile(dist / cooker_name) as archive:
+                expected = package_native.windows_cooker_files()
+                if sorted(archive.namelist()) != sorted(expected):
+                    raise RuntimeError("Cooker agent archive file set mismatch")
+                for name, source in expected.items():
+                    if archive.read(name) != source.read_bytes():
+                        raise RuntimeError(f"Cooker agent archive content mismatch: {name}")
     elif info.os_name == "macos":
         verify_macos_archive(dist / f"{prefix}.app.tar.gz", target, version)
         verify_dmg(dist / f"{prefix}.dmg", version)

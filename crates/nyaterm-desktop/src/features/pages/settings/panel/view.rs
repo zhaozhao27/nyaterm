@@ -247,7 +247,7 @@ impl SettingsPanel {
             SettingsTab::Transfer => self.transfer_settings_section(cx).into_any_element(),
             SettingsTab::Security => self.security_settings_section(cx).into_any_element(),
             SettingsTab::SyncBackup => self.cloud_sync_settings_section(cx).into_any_element(),
-            SettingsTab::Cooker => self.cooker_settings_section(cx).into_any_element(),
+            SettingsTab::Cooker => self.cooker_settings_section(snapshot.cooker.clone(), cx),
         }
     }
 

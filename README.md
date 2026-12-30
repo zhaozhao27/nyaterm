@@ -295,6 +295,20 @@ Download the latest build for your platform from [nyaterm.app](https://nyaterm.a
 | macOS | `.dmg` |
 | Linux | `.deb` / `.AppImage` / `.rpm` |
 
+For this fork's Cooker packages, build `cooker-agent` from `zrt-vera` with
+`cargo build --release --manifest-path src/agent/Cargo.toml`. For Windows
+cross-builds from Linux, add `--target x86_64-pc-windows-gnu`. Set
+`NYATERM_PACKAGE_COOKER=1` and `NYATERM_COOKER_AGENT` to the matching executable
+when running `scripts/release/package_native.py <rust-target>`. Linux x86-64
+packages include the agent, which requires libusb and a compatible glibc. On
+Windows x86-64, extract the companion `_cooker-agent.zip` beside `NyaTerm.exe`.
+
+For a local Linux Cooker installation, run
+`scripts/deploy/nyaterm-deploy.sh --build` as your user. It builds the agent from
+the sibling `zrt-vera` checkout. Use `COOKER_SRC` to select a different checkout
+or `NYATERM_COOKER_AGENT` to supply a prebuilt Linux agent. After that succeeds,
+run `sudo scripts/deploy/nyaterm-deploy.sh` to install the verified binaries.
+
 For the Windows portable edition, extract the ZIP and run `NyaTerm.exe`; data lives in the adjacent `data/` directory. GPUI **Help → Check Updates** uses signed manifests and supports downloading and installing updates for supported installation types. Linux deb/rpm editions install signed updates through the system package manager with Polkit or sudo authorization, then offer a restart. Dependencies must already be installed. Homebrew and externally managed builds use their package manager.
 
 **Migrating from 1.x: Windows portable and old MSI installations require manual upgrades.** Quit and back up all data and keys first. Replace the complete portable program payload while preserving `data/`; for MSI, back up, uninstall the old version, and install NSIS. Replacing only the main executable is insufficient, and automatic migration is not promised for all legacy installers. See the [2.0 migration guide](https://nyaterm.app/en/docs/getting-started/migration-v2).

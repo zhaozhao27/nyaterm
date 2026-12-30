@@ -230,6 +230,10 @@ impl NyaTermApp {
         };
         let session_id = session.session_id;
         let service = session.service;
+        let cooker_device_key = session_id
+            .as_deref()
+            .and_then(|id| self.session.adb_key_for_session(id))
+            .map(str::to_owned);
 
         let duplicate_policy = self.transfer.duplicate_policy();
         let duplicate_resolver = (duplicate_policy == SftpDuplicatePolicy::Ask)
@@ -276,6 +280,7 @@ impl NyaTermApp {
                 this.apply_transfer_download_start_prompt_result(
                     remote_paths,
                     session_id,
+                    cooker_device_key,
                     service,
                     path_options,
                     result,
@@ -415,6 +420,7 @@ impl NyaTermApp {
         &mut self,
         remote_paths: Vec<RemoteFilePath>,
         session_id: Option<String>,
+        cooker_device_key: Option<String>,
         service: nyaterm_files::file_browser::FileBrowserService,
         path_options: SftpPathTransferOptions,
         result: TransferPathPromptResult,
@@ -437,8 +443,14 @@ impl NyaTermApp {
                     return;
                 };
                 let total = remote_paths.len();
-                if session_id.as_deref().is_none_or(|id| this.session.metadata(id).is_none() || this.session.is_disconnected(id))
-                    || matches!(&service, nyaterm_files::file_browser::FileBrowserService::Adb(service) if service.control.is_cancelled()) {
+                if session_id.as_deref().is_none_or(|id| {
+                    this.session.metadata(id).is_none()
+                        || this.session.adb_key_for_session(id) != cooker_device_key.as_deref()
+                        || (this.session.is_disconnected(id)
+                            && cooker_device_key.is_none())
+                })
+                    || matches!(&service, nyaterm_files::file_browser::FileBrowserService::Adb(service)
+                        if service.control.is_cancelled() || !service.runtime.is_valid()) {
                     this.report_transfer_entry_error("download", service.kind(), &FileTransferEntryError::Unavailable.into(), cx);
                     return;
                 }
@@ -1076,6 +1088,7 @@ mod tests {
             app.apply_transfer_download_start_prompt_result(
                 vec![RemoteFilePath::new("/device/file")],
                 session.session_id,
+                None,
                 session.service,
                 options,
                 TransferPathPromptResult::Selected(vec![root.path().join("downloads")]),
