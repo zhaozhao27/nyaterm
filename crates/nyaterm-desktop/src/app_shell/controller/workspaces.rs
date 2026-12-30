@@ -46,10 +46,15 @@ impl DesktopController {
         reason: super::idle_lock::ScreenLockReason,
         cx: &mut Context<Self>,
     ) {
-        if self.screen_locked == locked && !locked {
+        if self.screen_locked == locked {
             return;
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.quake.withdrawal = None;
+        }
         self.screen_locked = locked;
+        self.request_tray_refresh(cx);
         self.idle_lock.reason = reason;
         self.idle_lock.suspend();
         self.request_idle_lock_refresh(cx);
@@ -76,6 +81,34 @@ impl DesktopController {
                 });
             }
         }
+        if locked {
+            self.reconcile_lock_host(source, cx);
+            if cx.active_window().is_some() {
+                self.focus_lock_window(cx);
+            }
+        } else {
+            self.hide_quake_lock_host(cx);
+            self.privacy_lock.release(cx);
+            self.restore_if_quake_disabled(cx);
+            self.restore_tray_hidden_after_unlock(cx);
+        }
+    }
+
+    /// Bring the window that shows the lock screen to the front, so a screen
+    /// lock triggered in the background does not stay behind the windows that
+    /// are being hidden.
+    fn focus_lock_window(&self, cx: &mut Context<Self>) {
+        let Some(handle) = self.privacy_lock.lock_window() else {
+            return;
+        };
+        let _ = handle.update(cx, |_, window, _| {
+            // Not `window.is_visible`: on macOS that is an occlusion test, so a
+            // lock screen whose window another window covered would never be
+            // brought forward.
+            if crate::platform::privacy_lock::is_on_screen(window) {
+                window.activate_window();
+            }
+        });
     }
 
     pub fn open_workspace(
@@ -158,6 +191,7 @@ impl DesktopController {
         let flavor = nyaterm_core::app_identity::AppFlavor::current();
         #[cfg(target_os = "linux")]
         let window_decorations = self.effective_window_decorations(cx);
+        let defaults = crate::platform::app_icon::window_options(WindowOptions::default(), cx);
         let handle = cx.open_window_sync(
             WindowOptions {
                 native_child_surfaces: cfg!(target_os = "windows"),
@@ -172,7 +206,7 @@ impl DesktopController {
                 window_decorations: Some(window_decorations),
                 window_bounds: Some(placement.window_bounds),
                 display_id: placement.display_id,
-                ..Default::default()
+                ..defaults
             },
             move |window, cx| {
                 #[cfg(target_os = "linux")]
@@ -224,8 +258,30 @@ impl DesktopController {
         }
         if activate || self.most_recent_workspace_id.is_none() {
             self.most_recent_workspace_id = Some(workspace_id);
+            self.request_tray_refresh(cx);
         }
-        if activate {
+        // A window that opens while the lock is up carries the lock itself and
+        // never reaches the screen: the lock screen is the only thing the process
+        // may show until the user unlocks.
+        if self.screen_locked {
+            let reason = self.idle_lock.reason;
+            let app = self
+                .windows
+                .get(&workspace_id)
+                .and_then(|entry| entry.shell.update(cx, |shell, _| shell.app.clone()).ok())
+                .flatten();
+            if let Some(app) = app {
+                let _ = handle.update(cx, |_, window, cx| {
+                    app.update(cx, |app, cx| {
+                        app.apply_shared_screen_lock_for_reason(true, reason, window, cx)
+                    });
+                });
+            }
+            if !self.privacy_lock.engaged() {
+                self.reconcile_lock_host(Some(workspace_id), cx);
+            }
+            self.privacy_lock.conceal_new_window(handle.into(), cx);
+        } else if activate {
             let _ = handle.update(cx, |_, window, cx| {
                 window.activate_window();
                 cx.activate(true);
@@ -247,6 +303,12 @@ impl DesktopController {
         if request.actions.is_empty() && request.open_behavior != ActivationOpenBehavior::NewWindow
         {
             return;
+        }
+        if self.screen_locked
+            && request.open_behavior == ActivationOpenBehavior::NewWindow
+            && let Some(host) = self.privacy_lock.lock_window()
+        {
+            let _ = host.update(cx, |_, window, cx| show_window(window, cx));
         }
         if request.open_behavior == ActivationOpenBehavior::ReuseMostRecent {
             let target = self
@@ -293,7 +355,7 @@ impl DesktopController {
         });
     }
 
-    pub(super) fn activate_and_deliver(
+    pub(super) fn deliver_startup_activation(
         &mut self,
         workspace_id: Option<WorkspaceId>,
         request: ParsedActivationRequest,
@@ -316,16 +378,41 @@ impl DesktopController {
         {
             return false;
         }
-        let _ = entry.handle.update(cx, |_, window, cx| {
-            show_window(window, cx);
-        });
         self.most_recent_workspace_id = Some(workspace_id);
+        self.request_tray_refresh(cx);
         true
     }
 
-    pub fn mark_active(&mut self, workspace_id: WorkspaceId) {
+    pub(super) fn activate_and_deliver(
+        &mut self,
+        workspace_id: Option<WorkspaceId>,
+        request: ParsedActivationRequest,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(workspace_id) = workspace_id else {
+            return false;
+        };
+        if !self.deliver_startup_activation(Some(workspace_id), request, cx) {
+            return false;
+        }
+        let Some(entry) = self.windows.get(&workspace_id) else {
+            return false;
+        };
+        // Routing an activation into a locked process must not reveal the window
+        // the privacy lock took off screen.
+        let target = self.privacy_lock.lock_window().unwrap_or(entry.handle);
+        let _ = target.update(cx, |_, window, cx| show_window(window, cx));
+        true
+    }
+
+    pub fn mark_active(&mut self, workspace_id: WorkspaceId, cx: &mut Context<Self>) {
         if self.windows.contains_key(&workspace_id) {
+            if !self.screen_locked {
+                self.quake.hidden.remove(&workspace_id);
+                self.tray_hidden_workspaces.remove(&workspace_id);
+            }
             self.most_recent_workspace_id = Some(workspace_id);
+            self.request_tray_refresh(cx);
             self.device_windows.most_recent_workspace_id = Some(workspace_id);
             self.auto_sync.focused();
         }
@@ -397,6 +484,7 @@ impl DesktopController {
                 });
                 if shown {
                     self.most_recent_workspace_id = Some(owner);
+                    self.request_tray_refresh(cx);
                     // Opening a tab can call back into the controller. Leave both
                     // the controller and requesting app borrows before revealing it.
                     let controller = cx.weak_entity();
@@ -489,6 +577,8 @@ impl DesktopController {
             return false;
         }
         self.process_quitting = true;
+        #[cfg(windows)]
+        self.system_shutdown.publish(true, cx);
         self.idle_lock.suspend();
         self.auto_sync.operations.pause_and_cancel();
         true
@@ -497,6 +587,9 @@ impl DesktopController {
     pub fn cancel_process_quit(&mut self, cx: &mut Context<Self>) {
         self.restart.cancel();
         self.process_quitting = false;
+        self.restore_shutdown_windows(cx);
+        #[cfg(windows)]
+        self.system_shutdown.publish(false, cx);
         self.request_idle_lock_refresh(cx);
         self.auto_sync.operations.resume();
     }

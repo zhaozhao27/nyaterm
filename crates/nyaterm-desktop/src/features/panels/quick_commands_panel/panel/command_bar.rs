@@ -218,7 +218,7 @@ impl NyaTermApp {
             .child(
                 div()
                     .max_w(px(108.))
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .font_weight(FontWeight(500.))
                     .text_color(if category_filtered {
                         rgb(palette.link)
@@ -343,7 +343,7 @@ impl NyaTermApp {
                 } else {
                     rgba((palette.surface_elevated << 8) | 0x4d)
                 })
-                .text_size(px(11.))
+                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                 .font_weight(FontWeight(600.))
                 .text_color(if popup_open {
                     rgb(palette.link)
@@ -412,7 +412,7 @@ impl NyaTermApp {
                     .when(bar_commands.is_empty(), |strip| {
                         strip.child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                 .text_color(rgb(palette.text_dimmed))
                                 .truncate()
                                 .child(t!("quickCommands.noCommandsFound")),
@@ -456,7 +456,7 @@ impl NyaTermApp {
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(11.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .text_color(rgb(palette.text_muted))
                         .child(t!(
                             "serialSend.shellProgressCompleted",
@@ -467,7 +467,7 @@ impl NyaTermApp {
             .child(quick_command_toolbar_icon_button(
                 palette,
                 "quick-command-bar-add",
-                "icons/conn/add.svg",
+                "icons/settings/plus.svg",
                 false,
                 t!("quickCommands.addCommand"),
                 cx.listener(|this, _, window, cx| {
@@ -581,11 +581,19 @@ impl NyaTermApp {
                 .child(
                     div()
                         .min_w_0()
-                        .text_size(px(11.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .font_weight(FontWeight(500.))
                         .text_color(rgb(palette.text))
                         .truncate()
-                        .child(command.label.clone()),
+                        .child(command.label.clone())
+                        .when(command.shortcut.is_some(), |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.text_muted))
+                                    .child(command.shortcut.clone().unwrap_or_default()),
+                            )
+                        }),
                 );
 
             let hover_wrapped = NyaHoverCard::new(
@@ -870,7 +878,15 @@ impl NyaTermApp {
                         .font_weight(FontWeight(500.))
                         .text_color(rgb(palette.text))
                         .truncate()
-                        .child(command.label.clone()),
+                        .child(command.label.clone())
+                        .when(command.shortcut.is_some(), |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.text_muted))
+                                    .child(command.shortcut.clone().unwrap_or_default()),
+                            )
+                        }),
                 )
                 .when(command.pinned.unwrap_or_default(), |this| {
                     this.child(quick_command_pin_mark(palette, 10.))
@@ -1047,7 +1063,7 @@ impl NyaTermApp {
                                 .px_3()
                                 .pt(px(6.))
                                 .pb(px(2.))
-                                .text_size(px(10.))
+                                .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                                 .font_weight(FontWeight(600.))
                                 .text_color(rgb(palette.text_dimmed))
                                 .child(section_title),
@@ -1158,6 +1174,7 @@ mod tests {
             id: id.to_string(),
             label: label.to_string(),
             command: "uptime".to_string(),
+            shortcut: None,
             category_id: None,
             description: None,
             color_tag: None,

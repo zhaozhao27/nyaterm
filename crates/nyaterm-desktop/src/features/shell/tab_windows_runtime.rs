@@ -34,6 +34,12 @@ impl NyaTermApp {
         if self.settings.has_settings_draft() {
             live_ids.push(crate::models::WorkspaceTabId::settings_key());
         }
+        if self.assets_tab_is_open() {
+            live_ids.push(crate::models::WorkspaceTabId::assets_key());
+        }
+        if self.monitoring_tab_is_open() {
+            live_ids.push(crate::models::WorkspaceTabId::monitoring_key());
+        }
         live_ids.extend(
             self.plugins
                 .details
@@ -74,6 +80,12 @@ impl NyaTermApp {
         );
         if self.settings.has_settings_draft() {
             tab_ids.push(crate::models::WorkspaceTabId::settings_key());
+        }
+        if self.assets_tab_is_open() {
+            tab_ids.push(crate::models::WorkspaceTabId::assets_key());
+        }
+        if self.monitoring_tab_is_open() {
+            tab_ids.push(crate::models::WorkspaceTabId::monitoring_key());
         }
         tab_ids.extend(
             self.plugins

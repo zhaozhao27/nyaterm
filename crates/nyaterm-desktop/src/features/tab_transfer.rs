@@ -31,6 +31,7 @@ impl NyaTermApp {
     pub(crate) fn has_live_sessions(&self) -> bool {
         !self.session.ordered_sessions().is_empty()
     }
+
     pub(crate) fn live_session_count(&self) -> usize {
         self.session.ordered_sessions().len()
     }
@@ -202,6 +203,12 @@ impl NyaTermApp {
                 "Close the referencing file editors before moving this session to another window"
                     .to_string(),
             );
+        }
+        if session_ids
+            .iter()
+            .any(|id| crate::models::is_playback_session_id(id))
+        {
+            return Err(rust_i18n::t!("recording.cannotTransfer").to_string());
         }
         self.session
             .can_transfer_sessions(&session_ids)

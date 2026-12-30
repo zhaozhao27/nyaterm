@@ -6,6 +6,7 @@ use nyaterm_core::{
 };
 use nyaterm_transport::SessionInfo;
 use rust_i18n::t;
+use std::collections::HashMap;
 
 use crate::features::{
     NyaTermApp, formatting::compact_id, formatting::recent_terminal_output,
@@ -186,6 +187,7 @@ impl NyaTermApp {
             user_input: request_prompt.clone(),
             context,
             options: nyaterm_core::AiRequestOptions {
+                codex_selection: self.ai.codex_selection(),
                 skill,
                 note_references,
                 user_message_id,
@@ -210,10 +212,7 @@ impl NyaTermApp {
                 target_session_ids.clone(),
                 target_session_id.clone(),
                 request.permission_mode.clone(),
-                crate::features::capability_runtime::terminal_execution::TerminalExecutionPolicy {
-                    background: settings.agent_background_execution_enabled,
-                    max_lines: settings.terminal_output_lines,
-                },
+                crate::features::mcp::AgentToolPolicy::for_agent(&settings, &request.agent_kind),
             ) {
                 Ok(credential) => Some(credential),
                 Err(error) => {
@@ -578,6 +577,7 @@ impl NyaTermApp {
         &self,
         session_ids: &[String],
     ) -> Vec<AiTerminalTarget> {
+        let labels = self.ai_session_display_labels();
         session_ids
             .iter()
             .filter_map(|session_id| {
@@ -589,14 +589,50 @@ impl NyaTermApp {
                         .session
                         .metadata(session_id)
                         .and_then(|metadata| metadata.source_connection_id.clone()),
-                    label: self
-                        .session
-                        .display_name(session_id)
+                    label: labels
+                        .get(session_id)
+                        .cloned()
+                        .or_else(|| self.session.display_name(session_id))
                         .unwrap_or_else(|| compact_id(session_id)),
                     host: context.host,
                     username: context.username,
                     session_type: session_kind_label(info.kind).to_string(),
                 })
+            })
+            .collect()
+    }
+
+    /// Returns the labels shown for AI session targets. Duplicate names get a
+    /// stable ordinal based on the session catalog order so the picker and the
+    /// selected-target chips remain distinguishable without changing tab names.
+    pub(in crate::features) fn ai_session_display_labels(&self) -> HashMap<String, String> {
+        let sessions = self
+            .session
+            .ordered_sessions()
+            .into_iter()
+            .filter(|session| !self.session.is_disconnected(&session.id))
+            .map(|session| {
+                let label = self.session.display_name_by_info(&session);
+                (session.id, label)
+            })
+            .collect::<Vec<_>>();
+        let mut counts = HashMap::<String, usize>::new();
+        for (_, label) in &sessions {
+            *counts.entry(label.clone()).or_default() += 1;
+        }
+
+        let mut ordinals = HashMap::<String, usize>::new();
+        sessions
+            .into_iter()
+            .map(|(session_id, label)| {
+                let display = if counts.get(&label).copied().unwrap_or_default() > 1 {
+                    let ordinal = ordinals.entry(label.clone()).or_default();
+                    *ordinal += 1;
+                    format!("{ordinal}. {label}")
+                } else {
+                    label
+                };
+                (session_id, display)
             })
             .collect()
     }
@@ -637,8 +673,14 @@ impl NyaTermApp {
             self.defer_ai_panel_snapshot_flush(cx);
             return;
         };
-        let display_name = self.session.display_name_by_info(&session);
+        let display_name = self
+            .ai_session_display_labels()
+            .get(&session.id)
+            .cloned()
+            .unwrap_or_else(|| self.session.display_name_by_info(&session));
         self.ai.select_chat_mention(session.id, display_name);
+        let draft = self.ai.chat_prompt_draft().to_string();
+        self.reset_text_input("ai.chat.prompt", &draft, cx);
         self.defer_ai_panel_snapshot_flush(cx);
     }
 
@@ -705,24 +747,37 @@ impl NyaTermApp {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
+        let keystroke = &event.keystroke;
+        if keystroke.modifiers.platform || keystroke.modifiers.alt || keystroke.modifiers.control {
+            return false;
+        }
+        // The textarea already emitted Submitted. Stop the propagated Enter
+        // before text input can insert a newline over the accepted completion.
+        if keystroke.key == "enter" && !keystroke.modifiers.shift {
+            return true;
+        }
+        self.handle_ai_prompt_key(&keystroke.key, cx)
+    }
+
+    pub(in crate::features::ai) fn handle_ai_prompt_key(
+        &mut self,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.ai.chat_or_agent_is_running() || !self.ai.settings_enabled() {
             self.ai.hide_chat_mention();
             self.defer_ai_panel_snapshot_flush(cx);
             return false;
         }
-        let keystroke = &event.keystroke;
-        if keystroke.modifiers.platform || keystroke.modifiers.alt || keystroke.modifiers.control {
-            return false;
-        }
 
-        if self.note_key(&keystroke.key, cx) || self.skill_key(&keystroke.key, cx) {
+        if self.note_key(key, cx) || self.skill_key(key, cx) {
             return true;
         }
         // While the @-mention list is open it owns the keys that walk and pick;
         // the box keeps the text either way.
         if self.ai.chat_mention_is_open() {
             let candidate_count = self.ai_mention_candidates().len();
-            match keystroke.key.as_str() {
+            match key {
                 "escape" => {
                     self.ai.close_chat_mention();
                     self.defer_ai_panel_snapshot_flush(cx);
@@ -743,7 +798,7 @@ impl NyaTermApp {
         }
 
         // The input's Submitted event handles Enter after IME composition commits.
-        match keystroke.key.as_str() {
+        match key {
             "escape" => {
                 self.ai.blur_chat_prompt();
                 self.defer_ai_panel_snapshot_flush(cx);
@@ -857,6 +912,14 @@ impl NyaTermApp {
     fn apply_ai_chat_event(&mut self, event: AiChatWorkerEvent, cx: &mut Context<Self>) -> bool {
         let mut dirty = false;
         match event {
+            AiChatWorkerEvent::AcpQuestions {
+                job_id, questions, ..
+            } => {
+                dirty = self.receive_acp_questions(job_id, questions, cx);
+            }
+            AiChatWorkerEvent::AcpQuestionsClosed { job_id, id, .. } => {
+                dirty = self.ai.close_acp_questions(job_id, &id);
+            }
             AiChatWorkerEvent::AcpPermission {
                 job_id, approval, ..
             } => {

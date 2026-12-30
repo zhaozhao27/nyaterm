@@ -23,6 +23,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod batch_edit;
+mod mascot;
+mod tab;
 
 #[cfg(test)]
 pub(in crate::features) use batch_edit::field_policy::{
@@ -35,6 +37,7 @@ pub(in crate::features) use batch_edit::{
     AssetBatchEditDraft, BatchEditMode, BatchFieldKey, FieldBasis,
 };
 
+pub(in crate::features) const ASSETS_TAB_ICON: &str = "icons/assets.svg";
 pub(in crate::features) const ASSET_TABLE_ROW_HEIGHT: f32 = 56.;
 // The Tauri table uses an 88px action column. GPUI scrollbars overlay their
 // viewport, so keep another 16px clear on the right for the vertical track.
@@ -46,6 +49,7 @@ pub(in crate::features) const ASSET_CARD_ROW_HEIGHT: f32 = 198.;
 pub(in crate::features) enum AssetColumn {
     Name,
     Address,
+    Port,
     ConnectionTime,
     Cpu,
     Memory,
@@ -54,9 +58,10 @@ pub(in crate::features) enum AssetColumn {
 }
 
 impl AssetColumn {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Name,
         Self::Address,
+        Self::Port,
         Self::ConnectionTime,
         Self::Cpu,
         Self::Memory,
@@ -68,11 +73,12 @@ impl AssetColumn {
         match self {
             Self::Name => 0,
             Self::Address => 1,
-            Self::ConnectionTime => 2,
-            Self::Cpu => 3,
-            Self::Memory => 4,
-            Self::Storage => 5,
-            Self::Accelerators => 6,
+            Self::Port => 2,
+            Self::ConnectionTime => 3,
+            Self::Cpu => 4,
+            Self::Memory => 5,
+            Self::Storage => 6,
+            Self::Accelerators => 7,
         }
     }
 
@@ -80,6 +86,7 @@ impl AssetColumn {
         match self {
             Self::Name => AssetSortKey::Name,
             Self::Address => AssetSortKey::Address,
+            Self::Port => AssetSortKey::Port,
             Self::ConnectionTime => AssetSortKey::ConnectionTime,
             Self::Cpu => AssetSortKey::Cpu,
             Self::Memory => AssetSortKey::Memory,
@@ -108,7 +115,7 @@ pub(in crate::features) struct StartWorkspaceFeatureState {
     view_mode: AssetViewMode,
     context_connection_id: Option<String>,
     sort: Option<AssetSortState>,
-    column_widths: [f32; 7],
+    column_widths: [f32; AssetColumn::ALL.len()],
     column_resize: Option<AssetColumnResize>,
     table_horizontal_scroll: ScrollHandle,
     list_scroll: UniformListScrollHandle,
@@ -125,6 +132,7 @@ pub(in crate::features) struct StartWorkspaceFeatureState {
     asset_selection_anchor: Option<String>,
     asset_hovered_id: Option<String>,
     asset_batch: Box<AssetBatchEditDraft>,
+    mascot: mascot::StartupMascotState,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -196,7 +204,7 @@ impl StartWorkspaceFeatureState {
                 settings.ui_asset_sort_key.as_deref(),
                 settings.ui_asset_sort_direction.as_deref(),
             ),
-            column_widths: [280., 150., 170., 110., 110., 120., 190.],
+            column_widths: [260., 145., 88., 136., 96., 104., 112., 190.],
             column_resize: None,
             table_horizontal_scroll: ScrollHandle::new(),
             list_scroll: UniformListScrollHandle::new(),
@@ -213,7 +221,34 @@ impl StartWorkspaceFeatureState {
             asset_selection_anchor: None,
             asset_hovered_id: None,
             asset_batch: Box::default(),
+            mascot: mascot::StartupMascotState::new(cx.background_executor().now()),
         }
+    }
+
+    pub fn mascot_playback(
+        &self,
+        now: gpui::Instant,
+        reduce_motion: bool,
+    ) -> nyaterm_ui::icons::CatMascotPlayback {
+        self.mascot.playback(now, reduce_motion)
+    }
+
+    pub fn trigger_mascot(
+        &mut self,
+        now: gpui::Instant,
+        reduce_motion: bool,
+    ) -> Option<nyaterm_ui::icons::CatMascotAnimation> {
+        self.mascot.trigger(now, reduce_motion)
+    }
+
+    #[cfg(test)]
+    pub fn reseed_mascot_for_test(&mut self, seed: u64, now: gpui::Instant) {
+        self.mascot = mascot::StartupMascotState::with_seed_for_test(seed, now);
+    }
+
+    #[cfg(test)]
+    pub fn mascot_generation(&self) -> u64 {
+        self.mascot.generation()
     }
 
     pub fn mode(&self) -> StartWorkspaceMode {
@@ -256,6 +291,7 @@ impl StartWorkspaceFeatureState {
         }
     }
 
+    #[cfg(test)]
     pub fn select_asset_only(&mut self, connection_id: &str) -> bool {
         if self.asset_selection.len() == 1
             && self.asset_selection.contains(connection_id)
@@ -618,7 +654,8 @@ impl StartWorkspaceFeatureState {
         let minimum = match resize.column {
             AssetColumn::Name => 180.,
             AssetColumn::Address => 120.,
-            AssetColumn::ConnectionTime => 140.,
+            AssetColumn::Port => 68.,
+            AssetColumn::ConnectionTime => 120.,
             AssetColumn::Cpu => 80.,
             AssetColumn::Memory => 88.,
             AssetColumn::Storage => 96.,

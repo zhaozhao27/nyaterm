@@ -154,6 +154,55 @@ impl NyaTermApp {
             },
             cx,
         );
+        let shortcut_input = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+            .text_color(rgb(palette.text_muted))
+            .child(t!("settings.keybindings"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .debug_selector(|| "quick-command-shortcut-record".into())
+                            .child(QuickShortcutRecorder {
+                                focus: self.commands.quick_shortcut_recorder().clone(),
+                                shortcut: editor.shortcut.clone(),
+                            }),
+                    )
+                    .when(!editor.shortcut.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .debug_selector(|| "quick-command-shortcut-clear".into())
+                                .child(
+                                    NyaButton::new(
+                                        "quick-command-shortcut-clear",
+                                        t!("common.remove"),
+                                    )
+                                    .height(px(32.))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.apply_quick_command_editor_input(
+                                                "shortcut",
+                                                String::new(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                        )
+                    }),
+            )
+            .when_some(
+                field_error(QuickCommandEditorField::Shortcut),
+                |field, error| field.child(div().text_color(rgb(palette.danger)).child(error)),
+            );
         let command_input = quick_command_editor_script_field(
             self,
             QuickCommandEditorFieldSpec {
@@ -321,7 +370,7 @@ impl NyaTermApp {
             .id("quick-command-editor-category-trigger")
             .debug_selector(|| "quick-command-editor-category-trigger".to_string())
             .track_focus(self.commands.quick_editor_category_trigger_focus())
-            .h(px(36.))
+            .min_h(gpui::rems(2.25))
             .w_full()
             .px_3()
             .rounded_sm()
@@ -494,7 +543,7 @@ impl NyaTermApp {
                             div().flex().items_center().gap_3().px_4().pt_4().child(
                                 div()
                                     .text_sm()
-                                    .font_weight(FontWeight(800.))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.text))
                                     .child(title),
                             ),
@@ -536,7 +585,7 @@ impl NyaTermApp {
                                             .flex_1()
                                             .child(
                                                 div()
-                                                    .text_size(px(10.))
+                                                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                     .text_color(rgb(palette.text_muted))
                                                     .child(category_label_text),
                                             )
@@ -544,6 +593,7 @@ impl NyaTermApp {
                                     ),
                             )
                             .child(description_input)
+                            .child(shortcut_input)
                             .child(
                                 div()
                                     .rounded_sm()
@@ -561,7 +611,7 @@ impl NyaTermApp {
                                             .child(
                                                 div().flex().items_center().gap_2().child(
                                                     div()
-                                                        .text_size(px(10.))
+                                                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                         .text_color(rgb(palette.text_muted))
                                                         .child(color_tag_label),
                                                 ),
@@ -606,7 +656,7 @@ impl NyaTermApp {
                                             .gap_2()
                                             .child(
                                                 div()
-                                                    .text_size(px(10.))
+                                                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                     .text_color(rgb(palette.text_muted))
                                                     .child(pin_label),
                                             )
@@ -623,7 +673,7 @@ impl NyaTermApp {
                                 div()
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                             .text_color(rgb(palette.text_muted))
                                             .child(execution_mode_label),
                                     )
@@ -641,7 +691,7 @@ impl NyaTermApp {
                                                         .flex_1()
                                                         .child(
                                                             div()
-                                                                .text_size(px(10.))
+                                                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                                 .text_color(rgb(palette.text_muted))
                                                                 .child(t!("serialSend.sendMode")),
                                                         )
@@ -660,7 +710,7 @@ impl NyaTermApp {
                                                         .flex_1()
                                                         .child(
                                                             div()
-                                                                .text_size(px(10.))
+                                                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                                 .text_color(rgb(palette.text_muted))
                                                                 .child(t!("serialSend.interval")),
                                                         )
@@ -678,7 +728,7 @@ impl NyaTermApp {
                                                                 this.child(
                                                                     div()
                                                                         .mt_1()
-                                                                        .text_size(px(10.))
+                                                                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                                         .text_color(rgb(
                                                                             palette.danger,
                                                                         ))
@@ -692,7 +742,7 @@ impl NyaTermApp {
                                     .child(
                                         div()
                                             .mt_1()
-                                            .text_size(px(10.))
+                                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                             .text_color(rgb(palette.text_muted))
                                             .child(if editor.execution_mode == "segmented" {
                                                 t!("quickCommands.segmentedSendHint")
@@ -792,7 +842,7 @@ fn quick_command_category_choice(
     div()
         .id(SharedString::from(id))
         .debug_selector(move || selector.clone())
-        .h(px(36.))
+        .min_h(gpui::rems(2.25))
         .flex_none()
         .w_full()
         .px_3()
@@ -806,7 +856,7 @@ fn quick_command_category_choice(
         .items_center()
         .justify_between()
         .gap_2()
-        .text_size(px(13.))
+        .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
         .text_color(if selected || create {
             rgb(palette.link)
         } else {
@@ -817,7 +867,7 @@ fn quick_command_category_choice(
         .when(highlighted, |this| {
             this.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_muted))
                     .child("Enter ↵"),
             )
@@ -895,6 +945,37 @@ fn quick_command_icon_option(
             color_tag,
             16.,
         ))
+}
+
+#[derive(IntoElement)]
+struct QuickShortcutRecorder {
+    focus: gpui::FocusHandle,
+    shortcut: String,
+}
+
+impl gpui::RenderOnce for QuickShortcutRecorder {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let recording = self.focus.is_focused(window);
+        let label = if recording {
+            t!("settings.keybindingsAddPrompt").into_owned()
+        } else if self.shortcut.is_empty() {
+            t!("settings.keybindingsAdd").into_owned()
+        } else {
+            format!(
+                "{}  +",
+                crate::shortcuts::format_hotkey_for_display(&self.shortcut)
+            )
+        };
+        div().track_focus(&self.focus).child(
+            NyaButton::new("quick-command-shortcut", label)
+                .full_width()
+                .label_left()
+                .height(px(32.))
+                .selected(recording)
+                .tooltip(t!("settings.keybindingsAddPrompt"))
+                .on_click(move |_, window, cx| window.focus(&self.focus, cx)),
+        )
+    }
 }
 
 #[cfg(test)]

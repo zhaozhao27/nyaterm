@@ -218,12 +218,19 @@ fn draw(cx: &mut VisualTestContext) {
     });
 }
 
+fn test_context() -> TestAppContext {
+    // The shared catalog must be initialized on its dedicated worker before a
+    // GPUI test thread renders translated Docker labels.
+    nyaterm_i18n::preload().expect("catalog");
+    TestAppContext::single()
+}
+
 #[test]
 fn docker_rows_keep_two_lines_and_actions_inside_narrow_panels() {
-    let mut cx = TestAppContext::single();
+    let mut cx = test_context();
     let _cleanup = TestAppCleanup::new(&cx);
     let fixture = fixture(&mut cx, 2, Rc::default());
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(|window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     for (theme, density) in ["github-dark", "github-light"]
         .into_iter()
@@ -280,10 +287,10 @@ fn docker_rows_keep_two_lines_and_actions_inside_narrow_panels() {
 
 #[test]
 fn docker_virtual_lists_reach_the_last_row_at_the_same_height() {
-    let mut cx = TestAppContext::single();
+    let mut cx = test_context();
     let _cleanup = TestAppCleanup::new(&cx);
     let fixture = fixture(&mut cx, 100, Rc::default());
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(|window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     cx.simulate_resize(size(px(320.), px(320.)));
     for (tab, density) in TABS
@@ -316,11 +323,11 @@ fn docker_virtual_lists_reach_the_last_row_at_the_same_height() {
 
 #[test]
 fn docker_row_actions_keep_details_confirmations_and_compose_expansion_separate() {
-    let mut cx = TestAppContext::single();
+    let mut cx = test_context();
     let _cleanup = TestAppCleanup::new(&cx);
     let events = Rc::default();
     let fixture = fixture(&mut cx, 2, Rc::clone(&events));
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(|window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     cx.simulate_resize(size(px(320.), px(320.)));
     for tab in TABS {
@@ -402,11 +409,11 @@ fn docker_row_actions_keep_details_confirmations_and_compose_expansion_separate(
 
 #[test]
 fn docker_floating_menus_receive_clicks_over_following_rows() {
-    let mut cx = TestAppContext::single();
+    let mut cx = test_context();
     let _cleanup = TestAppCleanup::new(&cx);
     let events = Rc::default();
     let fixture = fixture(&mut cx, 3, Rc::clone(&events));
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(|window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     cx.simulate_resize(size(px(320.), px(480.)));
     for (tab, selector) in [

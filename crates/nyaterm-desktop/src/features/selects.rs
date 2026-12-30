@@ -7,6 +7,7 @@
 use super::NyaTermApp;
 use super::ai::AiFullAccessSetting;
 use crate::features::shell::TabMouseActionTarget;
+use crate::models::terminal::keyword_highlights::KEYWORD_REGEX_ENGINE_SELECT_ID;
 use crate::models::{ConnectionEditorSelect, HeaderStatusMode};
 use crate::send_command::{SendCommandLineEnding, SendCommandMode};
 use crate::temporary_ssh_link::TemporaryLinkProtocol;
@@ -14,14 +15,13 @@ use gpui::{
     App, AppContext, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, Styled as _, Subscription, Window, div, px,
 };
+use nyaterm_core::regex_engine::RegexEnginePolicy;
 use nyaterm_core::{
     AiAgentKind, AiPermissionMode, CodexThreadMode, ExistingFileBehavior, ExternalMcpSessionScope,
     McpTerminalDisplayMode, RecordingMode, RecordingRotationPolicy, RiskLevel,
 };
 use nyaterm_files::sftp_transfer_types::SftpDuplicatePolicy;
-use nyaterm_ui::{
-    NYA_FORM_CONTROL_HEIGHT_PX, NyaSelect, NyaSelectEvent, NyaSelectOption, NyaSelectState,
-};
+use nyaterm_ui::{NyaSelect, NyaSelectEvent, NyaSelectOption, NyaSelectState};
 use std::collections::HashMap;
 
 pub(in crate::features) const FOLLOW_UI_THEME_VALUE: &str = "__nya_follow_ui_theme__";
@@ -232,7 +232,7 @@ impl NyaTermApp {
         div()
             .id(id)
             .w_full()
-            .h(px(NYA_FORM_CONTROL_HEIGHT_PX))
+            .h(px(self.effective_ui_metrics().form_control_height()))
             .child(NyaSelect::new(&select))
     }
 
@@ -246,6 +246,10 @@ impl NyaTermApp {
             return;
         };
 
+        if let Some(field) = id.strip_prefix("trigger.") {
+            self.apply_trigger_select(field, value, cx);
+            return;
+        }
         if let Some(field) = id.strip_prefix("script.") {
             self.apply_script_select(field, value, cx);
             return;
@@ -266,6 +270,25 @@ impl NyaTermApp {
             self.networktools
                 .set_draft_bind_address(kind, value.to_string());
             cx.notify();
+            return;
+        }
+
+        // The NTP window's dropdowns are routed the same way: the id names the
+        // service, so only NTP claims these suffixes.
+        if id.ends_with(".sync-mode")
+            && let Some(rest) = id.strip_prefix("networktools.")
+            && rest.split('.').next()
+                == Some(nyaterm_transport::networktools::NetworkToolKind::Ntp.log_name())
+        {
+            self.set_ntp_sync_mode(Some(value), cx);
+            return;
+        }
+        if id.ends_with(".unsynchronized")
+            && let Some(rest) = id.strip_prefix("networktools.")
+            && rest.split('.').next()
+                == Some(nyaterm_transport::networktools::NetworkToolKind::Ntp.log_name())
+        {
+            self.set_ntp_unsynchronized(Some(value), cx);
             return;
         }
 
@@ -292,6 +315,15 @@ impl NyaTermApp {
         if id == "security-otp-algorithm" {
             self.security.set_otp_algorithm(value);
             cx.notify();
+            return;
+        }
+
+        if id == KEYWORD_REGEX_ENGINE_SELECT_ID {
+            let policy = match value {
+                "linear_only" => RegexEnginePolicy::LinearOnly,
+                _ => RegexEnginePolicy::Auto,
+            };
+            self.set_keyword_engine_policy(policy, cx);
             return;
         }
 
@@ -324,6 +356,50 @@ impl NyaTermApp {
                 .find(|kind| kind.persistence_id() == value)
             {
                 self.set_connection_editor_kind(kind, cx);
+            }
+            return;
+        }
+
+        if let Some(rest) = id.strip_prefix("connection-editor-post-login-step-") {
+            let mut parts = rest.split('-');
+            if let (Ok(step_index), Some("candidate"), Ok(candidate_index), Some(target)) = (
+                parts.next().unwrap_or_default().parse::<usize>(),
+                parts.next(),
+                parts.next().unwrap_or_default().parse::<usize>(),
+                parts.next(),
+            ) {
+                match target {
+                    "match" => {
+                        let mode = match value {
+                            "regex" => nyaterm_core::PostLoginMatchMode::Regex,
+                            "immediate" => nyaterm_core::PostLoginMatchMode::Immediate,
+                            _ => nyaterm_core::PostLoginMatchMode::Text,
+                        };
+                        self.set_connection_editor_post_login_candidate_mode(
+                            step_index,
+                            candidate_index,
+                            mode,
+                            cx,
+                        );
+                    }
+                    "kind" => {
+                        self.set_connection_editor_post_login_send_kind(
+                            step_index,
+                            candidate_index,
+                            value,
+                            cx,
+                        );
+                    }
+                    "credential" => {
+                        self.set_connection_editor_post_login_credential(
+                            step_index,
+                            candidate_index,
+                            value,
+                            cx,
+                        );
+                    }
+                    _ => {}
+                }
             }
             return;
         }
@@ -448,6 +524,7 @@ impl NyaTermApp {
                 nyaterm_core::models::settings::TerminalWrapMode::from_compat_value(value),
                 cx,
             ),
+            "settings.terminal.local-shell-preset" => self.select_default_local_shell(value, cx),
             "settings.terminal.x11-mode" => {
                 self.set_x11_mode(nyaterm_core::x11::X11Mode::parse(value), cx)
             }
@@ -496,6 +573,7 @@ impl NyaTermApp {
                 ),
             "settings.recording.default-mode" => match value {
                 "raw" => self.set_recording_default_mode(RecordingMode::Raw, cx),
+                "asciicast" => self.set_recording_default_mode(RecordingMode::Asciicast, cx),
                 _ => self.set_recording_default_mode(RecordingMode::Transcript, cx),
             },
             "settings.recording.rotation" => match value {

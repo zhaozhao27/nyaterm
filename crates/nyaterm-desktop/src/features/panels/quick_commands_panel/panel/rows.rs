@@ -116,11 +116,19 @@ impl NyaTermApp {
                         .child(
                             div()
                                 .min_w_0()
-                                .text_size(px(11.))
+                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                 .font_weight(FontWeight(500.))
                                 .text_color(rgb(palette.text))
                                 .truncate()
-                                .child(command.label.clone()),
+                                .child(command.label.clone())
+                                .when(command.shortcut.is_some(), |this| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(palette.text_muted))
+                                            .child(command.shortcut.clone().unwrap_or_default()),
+                                    )
+                                }),
                         );
                     // GPUI tooltips use a passive native overlay; interactive copy and scroll
                     // controls must live in the hover card popup instead.
@@ -172,7 +180,7 @@ impl NyaTermApp {
                                 "quick-command-compact-{command_id}"
                             )))
                             .relative()
-                            .h(px(32.))
+                            .h(px(self.effective_ui_metrics().form_control_height()))
                             .w_full()
                             .rounded_sm()
                             .px(px(6.))
@@ -224,7 +232,15 @@ impl NyaTermApp {
                                             .font_weight(FontWeight(500.))
                                             .text_color(rgb(palette.text))
                                             .truncate()
-                                            .child(command.label.clone()),
+                                            .child(command.label.clone())
+                                .when(command.shortcut.is_some(), |this| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(palette.text_muted))
+                                            .child(command.shortcut.clone().unwrap_or_default()),
+                                    )
+                                }),
                                     )
                                     .child(
                                         div()
@@ -233,7 +249,7 @@ impl NyaTermApp {
                                             .font_family(
                                                 crate::features::shell::gpui_code_font_family(),
                                             )
-                                            .text_size(px(11.))
+                                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                             .text_color(rgb(palette.text_muted))
                                             .truncate()
                                             .child(command_preview.clone()),
@@ -344,7 +360,22 @@ impl NyaTermApp {
                                                         .font_weight(FontWeight(500.))
                                                         .text_color(rgb(palette.text))
                                                         .truncate()
-                                                        .child(command.label.clone()),
+                                                        .child(command.label.clone())
+                                                        .when(command.shortcut.is_some(), |this| {
+                                                            this.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(
+                                                                        palette.text_muted
+                                                                    ))
+                                                                    .child(
+                                                                        command
+                                                                            .shortcut
+                                                                            .clone()
+                                                                            .unwrap_or_default(),
+                                                                    ),
+                                                            )
+                                                        }),
                                                 ),
                                         )
                                         .child(
@@ -353,8 +384,8 @@ impl NyaTermApp {
                                                 .font_family(
                                                     crate::features::shell::gpui_code_font_family(),
                                                 )
-                                                .text_size(px(11.))
-                                                .line_height(px(14.))
+                                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                                                .line_height(gpui::rems(0.875))
                                                 .text_color(rgb(palette.text_muted))
                                                 .truncate()
                                                 .child(command_preview.clone()),
@@ -487,6 +518,7 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) -> Vec<NyaMenuItem> {
         let edit_command_id = command_id.clone();
+        let duplicate_command_id = command_id.clone();
         let copy_command_id = command_id.clone();
         let all_command_id = command_id.clone();
         let delete_command_id = command_id;
@@ -496,6 +528,11 @@ impl NyaTermApp {
                 .icon("icons/net/edit.svg")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_edit_quick_command_editor(edit_command_id.clone(), window, cx);
+                })),
+            NyaMenuItem::action(t!("quickCommands.duplicate"))
+                .icon("icons/copy.svg")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.duplicate_quick_command(duplicate_command_id.clone(), cx);
                 })),
             NyaMenuItem::action(t!("quickCommands.copyCommand"))
                 .icon("icons/copy.svg")
@@ -519,7 +556,7 @@ impl NyaTermApp {
         items.extend([
             NyaMenuItem::separator(),
             NyaMenuItem::action(t!("common.delete"))
-                .icon("icons/net/delete.svg")
+                .icon("icons/settings/trash.svg")
                 .danger()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_delete_quick_command_confirm(delete_command_id.clone(), window, cx);
@@ -565,6 +602,7 @@ impl NyaTermApp {
             .map(ToOwned::to_owned);
 
         let edit_command_id = command_id.clone();
+        let duplicate_command_id = command_id.clone();
         let pin_command_id = command_id.clone();
         let copy_command_id = command_id.clone();
         let all_command_id = command_id.clone();
@@ -610,6 +648,11 @@ impl NyaTermApp {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_edit_quick_command_editor(edit_command_id.clone(), window, cx);
                 })),
+            NyaMenuItem::action(t!("quickCommands.duplicate"))
+                .icon("icons/copy.svg")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.duplicate_quick_command(duplicate_command_id.clone(), cx);
+                })),
             NyaMenuItem::action(if is_pinned {
                 t!("quickCommands.unpin")
             } else {
@@ -644,7 +687,7 @@ impl NyaTermApp {
                 })),
             NyaMenuItem::separator(),
             NyaMenuItem::action(t!("common.delete"))
-                .icon("icons/net/delete.svg")
+                .icon("icons/settings/trash.svg")
                 .danger()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_delete_quick_command_confirm(delete_command_id.clone(), window, cx);
@@ -688,8 +731,11 @@ mod tests {
         let mut cx = TestAppContext::single();
         let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = menu_app(&mut cx);
-        let items = cx.update_entity(&app, |app, cx| {
-            app.quick_command_row_menu_items("command-1".to_string(), cx)
+        let (items, extended) = cx.update_entity(&app, |app, cx| {
+            (
+                app.quick_command_row_menu_items("command-1".to_string(), cx),
+                app.quick_command_extended_menu_items("command-1".to_string(), cx),
+            )
         });
 
         assert_eq!(
@@ -697,9 +743,33 @@ mod tests {
                 .iter()
                 .map(|item| item.test_label())
                 .collect::<Vec<_>>(),
-            vec!["Edit", "Copy command", "Send to All", "", "Delete"]
+            vec![
+                "Edit",
+                "Duplicate",
+                "Copy command",
+                "Send to All",
+                "",
+                "Delete",
+            ]
         );
-        assert!(items[2].test_presentation().3);
+        assert!(items[3].test_presentation().3);
+        assert_eq!(
+            extended
+                .iter()
+                .map(|item| item.test_label())
+                .collect::<Vec<_>>(),
+            vec![
+                "Edit",
+                "Duplicate",
+                "Pin",
+                "Move to Category",
+                "Copy command",
+                "Send to All",
+                "",
+                "Delete",
+            ]
+        );
+        assert!(extended[5].test_presentation().3);
         assert_eq!(QUICK_COMMAND_MENU_WIDTH, 148.);
     }
 }

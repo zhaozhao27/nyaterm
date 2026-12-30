@@ -7,14 +7,17 @@ use super::child_window::ChildWindowChrome;
 use crate::theme::ThemePalette;
 use crate::window_chrome::WindowChrome;
 
-pub(in crate::features) fn logo_mark(palette: ThemePalette) -> impl IntoElement {
+pub(in crate::features) fn logo_mark(
+    palette: ThemePalette,
+    color: &nyaterm_core::themes::appearance::AppIconColor,
+) -> impl IntoElement + use<> {
     div()
         .size(px(22.))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .child(nyaterm_ui::icons::nyaterm_app_icon(palette, 22.))
+        .child(nyaterm_ui::icons::nyaterm_app_icon(palette, color, 22.))
 }
 
 pub(in crate::features) use nyaterm_ui::resize_handle::{
@@ -53,18 +56,28 @@ fn window_control_button_with_area(
 fn toggle_child_window_zoom(window: &mut Window, _cx: &mut App) {
     #[cfg(target_os = "windows")]
     if window.is_maximized()
-        && let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
-        && let raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw()
+        && let Some(hwnd) = crate::features::shell::tray::win32_window_hwnd(window)
     {
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                handle.hwnd.get() as _,
-                windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-            );
-        }
-        // The native restore can complete before GPUI's queued resize callback.
-        // Synchronize its viewport now and force a full redraw of the child window.
-        window.bounds_changed(_cx);
+        let window_handle = window.window_handle();
+        // Run ShowWindow outside the active App/Window borrow so synchronous
+        // WM_SIZE and WM_MOVE messages can update GPUI without BorrowMutError.
+        _cx.spawn(async move |cx| {
+            let is_live = cx
+                .try_read(|cx| cx.windows().contains(&window_handle))
+                .unwrap_or(false);
+            if is_live {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd as _,
+                        windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                    );
+                }
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    window.bounds_changed(cx);
+                });
+            }
+        })
+        .detach();
         return;
     }
 
@@ -275,8 +288,7 @@ mod tests {
             mouse_downs: mouse_downs.clone(),
             hover: ResizeHandleHoverState::default(),
         };
-        let (_, cx) = cx.add_window_view(|_, _| fixture);
-        let cx: &mut VisualTestContext = cx;
+        let (_, ref mut cx) = cx.add_window_view(|_, _| fixture);
         draw(cx);
 
         let left = cx.debug_bounds("resize-left-content").unwrap();
@@ -297,7 +309,7 @@ mod tests {
         assert!(!rendered_highlight.load(Ordering::SeqCst));
         assert_eq!(hover_paints.load(Ordering::SeqCst), 0);
 
-        cx.executor().advance_clock(Duration::from_millis(249));
+        cx.advance_clock(Duration::from_millis(249));
         cx.run_until_parked();
         draw(cx);
         assert_eq!(hover_paints.load(Ordering::SeqCst), 0);
@@ -307,7 +319,7 @@ mod tests {
             None,
             Modifiers::default(),
         );
-        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.advance_clock(Duration::from_millis(1));
         cx.run_until_parked();
         draw(cx);
         assert!(rendered_highlight.load(Ordering::SeqCst));
@@ -320,10 +332,10 @@ mod tests {
 
         let paints_after_exit = hover_paints.load(Ordering::SeqCst);
         cx.simulate_mouse_move(vertical.center(), None, Modifiers::default());
-        cx.executor().advance_clock(Duration::from_millis(249));
+        cx.advance_clock(Duration::from_millis(249));
         cx.run_until_parked();
         cx.simulate_mouse_move(point(px(100.), px(100.)), None, Modifiers::default());
-        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.advance_clock(Duration::from_millis(1));
         cx.run_until_parked();
         draw(cx);
         assert_eq!(hover_paints.load(Ordering::SeqCst), paints_after_exit);

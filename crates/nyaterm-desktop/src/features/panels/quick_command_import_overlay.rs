@@ -72,7 +72,7 @@ impl NyaTermApp {
                     .child(import_source_card(
                         palette,
                         "quick-command-import-json-card",
-                        "icons/file/data-object.svg",
+                        "color/brand/nyaterm-json.svg",
                         t!("quickCommands.importNyaTermJson"),
                         t!("quickCommands.importNyaTermJsonHint"),
                         cx.listener(|this, _, window, cx| {
@@ -107,8 +107,8 @@ impl NyaTermApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
-                                    .line_height(px(16.))
+                                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                                    .line_height(gpui::rems(1.0))
                                     .text_color(rgb(palette.text_muted))
                                     .child(t!("quickCommands.importMergeHint")),
                             ),

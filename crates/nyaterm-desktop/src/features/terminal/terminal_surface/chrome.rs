@@ -1,18 +1,21 @@
 use gpui::{
-    Context, IntoElement, KeyDownEvent, MouseButton, SharedString, div, prelude::*, px, rgb, rgba,
+    Context, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, SharedString, div, prelude::*,
+    px, rgb, rgba,
 };
-use nyaterm_ui::{NyaButton, NyaButtonVariant, NyaIconButton, NyaInput};
+use nyaterm_ui::{NyaButton, NyaButtonVariant, NyaIconButton, NyaInput, NyaTooltip};
 use rust_i18n::t;
 
+use crate::features::terminal::state::TerminalSearchMode;
 use crate::features::{NyaTermApp, text_inputs::TextInputSetup};
 
 use super::{
     TERMINAL_SCROLLBAR_COLUMN_WIDTH, TERMINAL_SCROLLBAR_MIN_THUMB_HEIGHT,
     TERMINAL_SCROLLBAR_TRACK_PADDING_RIGHT, TERMINAL_SCROLLBAR_TRACK_PADDING_Y,
     TerminalScrollbarInput, terminal_overview_marker_buckets, terminal_overview_marker_canvas,
-    terminal_scroll_offset_from_pointer, terminal_scrollbar_grab_offset_for_pointer,
-    terminal_scrollbar_metrics, terminal_scrollbar_thumb_element,
-    terminal_scrollbar_track_bounds_tracker, terminal_scrollbar_track_color, track_height,
+    terminal_overview_note_at_pointer, terminal_scroll_offset_from_pointer,
+    terminal_scrollbar_grab_offset_for_pointer, terminal_scrollbar_metrics,
+    terminal_scrollbar_thumb_element, terminal_scrollbar_track_bounds_tracker,
+    terminal_scrollbar_track_color, track_height,
 };
 
 impl NyaTermApp {
@@ -76,6 +79,21 @@ impl NyaTermApp {
             overview_track_height_px,
         )
         .into();
+        let note_markers = overview_markers.clone();
+        let hover_note = self
+            .terminal
+            .note_navigation
+            .hover
+            .as_ref()
+            .filter(|hover| hover.session_id == session_id)
+            .and_then(|hover| {
+                self.terminal
+                    .view
+                    .views
+                    .get(session_id)
+                    .and_then(|view| view.command_blocks.note(hover.id))
+                    .map(str::to_owned)
+            });
 
         div()
             .id(SharedString::from(format!(
@@ -98,6 +116,7 @@ impl NyaTermApp {
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, {
                         let session_id = session_id.to_string();
+                        let note_markers = note_markers.clone();
                         cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                             if !session_id.is_empty() {
                                 this.activate_workspace_pane(session_id.clone(), cx);
@@ -115,6 +134,26 @@ impl NyaTermApp {
                                 drag_session_id.as_deref(),
                                 bounds,
                             );
+                            let local_y = f32::from(event.position.y - bounds.origin.y)
+                                .max(0.0)
+                                .round() as usize;
+                            let in_thumb = local_y >= metrics.thumb_top.max(0.0).round() as usize
+                                && local_y
+                                    <= (metrics.thumb_top + metrics.thumb_height).max(0.0).round()
+                                        as usize;
+                            if !in_thumb
+                                && let Some(marker) = terminal_overview_note_at_pointer(
+                                    &note_markers,
+                                    overview_total_rows,
+                                    f32::from(bounds.size.height).round() as usize,
+                                    local_y,
+                                )
+                                && let Some(id) = marker.command_block_id
+                            {
+                                this.jump_to_terminal_note(&session_id, id, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
                             let grab_offset_y = terminal_scrollbar_grab_offset_for_pointer(
                                 f32::from(event.position.y),
                                 f32::from(bounds.origin.y),
@@ -146,6 +185,34 @@ impl NyaTermApp {
                             cx.stop_propagation();
                         })
                     })
+                    .on_mouse_move({
+                        let session_id = session_id.to_string();
+                        let note_markers = note_markers.clone();
+                        cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                            let Some(bounds) = this.terminal_scrollbar_track_bounds_for_session(
+                                (!session_id.is_empty()).then_some(session_id.as_str()),
+                            ) else {
+                                return;
+                            };
+                            let local_y = f32::from(event.position.y - bounds.origin.y)
+                                .max(0.0)
+                                .round() as usize;
+                            let marker = terminal_overview_note_at_pointer(
+                                &note_markers,
+                                overview_total_rows,
+                                f32::from(bounds.size.height).round() as usize,
+                                local_y,
+                            )
+                            .and_then(|marker| marker.command_block_id)
+                            .map(|id| (id, local_y));
+                            this.set_terminal_note_marker_hover(&session_id, marker, cx);
+                        })
+                    })
+                    .when_some(hover_note, |this, note| {
+                        this.tooltip(move |window, cx| {
+                            NyaTooltip::new(note.clone()).build(window, cx)
+                        })
+                    })
                     .child(terminal_scrollbar_track_bounds_tracker(
                         cx.entity(),
                         (!session_id.is_empty()).then_some(session_id.to_string()),
@@ -175,26 +242,39 @@ impl NyaTermApp {
     ) -> impl IntoElement {
         let palette = self.theme_palette();
         let query = self.terminal.search.query.clone();
+        let notes_mode = self.terminal.search.mode == TerminalSearchMode::Notes;
         let search_input = self.text_input(
             "terminal.search.query",
             &query,
-            TextInputSetup::placeholder(t!("terminalCtx.find")),
+            TextInputSetup::placeholder(if notes_mode {
+                t!("terminalCtx.searchNotes")
+            } else {
+                t!("terminalCtx.find")
+            }),
             cx,
         );
         let search_app = cx.entity();
         let search_focus = search_input.read(cx).focus_handle();
         let toggle_focus = search_focus.clone();
+        let notes_focus = search_focus.clone();
         let scoped = self.terminal.search.scope.is_some();
         let search_focused = search_input.read(cx).has_focus();
-        let buffer_matches = self.terminal_buffer_matches();
-        let buffer_occurrence_count = self.terminal_buffer_occurrence_ranges().len();
-        let buffer_search_complete = self.terminal_buffer_search_complete();
-        let buffer_search_truncated = self.terminal_buffer_search_truncated();
-        let status = if buffer_matches.is_err() {
+        let (search_error, occurrence_count) = if notes_mode {
+            let matches = self.terminal_note_search_matches();
+            (matches.is_err(), matches.map_or(0, |ids| ids.len()))
+        } else {
+            (
+                self.terminal_buffer_matches().is_err(),
+                self.terminal_buffer_occurrence_ranges().len(),
+            )
+        };
+        let buffer_search_complete = notes_mode || self.terminal_buffer_search_complete();
+        let buffer_search_truncated = !notes_mode && self.terminal_buffer_search_truncated();
+        let status = if search_error {
             t!("terminalCtx.findInvalidRegex").to_string()
         } else if query.is_empty() {
             String::new()
-        } else if buffer_occurrence_count == 0 {
+        } else if occurrence_count == 0 {
             if buffer_search_complete {
                 t!("terminalCtx.findNoResults")
             } else {
@@ -204,12 +284,8 @@ impl NyaTermApp {
         } else {
             format!(
                 "{}/{}{}",
-                self.terminal
-                    .search
-                    .active_index
-                    .min(buffer_occurrence_count - 1)
-                    + 1,
-                buffer_occurrence_count,
+                self.terminal.search.active_index.min(occurrence_count - 1) + 1,
+                occurrence_count,
                 if buffer_search_truncated {
                     "+"
                 } else if !buffer_search_complete {
@@ -219,7 +295,7 @@ impl NyaTermApp {
                 }
             )
         };
-        let disabled = buffer_matches.is_err() || buffer_occurrence_count == 0;
+        let disabled = search_error || occurrence_count == 0;
         div()
             .id(SharedString::from("terminal-search-bar"))
             .absolute()
@@ -317,13 +393,27 @@ impl NyaTermApp {
                                 this.terminal.search.active_index = 0;
                                 this.refresh_terminal_search_state(cx);
                             })),
+                    )
+                    .child(
+                        NyaIconButton::new("terminal-search-notes", "icons/notes.svg")
+                            .size(px(20.))
+                            .toggled(notes_mode)
+                            .tooltip(if notes_mode {
+                                t!("terminalCtx.searchTerminalOutput")
+                            } else {
+                                t!("terminalCtx.searchNotes")
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_terminal_note_search(cx);
+                                window.focus(&notes_focus, cx);
+                            })),
                     ),
             )
             .child(
                 div()
                     .flex_none()
                     .text_xs()
-                    .text_color(rgb(if buffer_matches.is_err() {
+                    .text_color(rgb(if search_error {
                         palette.danger
                     } else {
                         palette.text_muted
@@ -360,7 +450,9 @@ impl NyaTermApp {
                         )
                         .size(px(22.))
                         .toggled(scoped)
-                        .disabled(!scoped && self.available_search_selection().is_none())
+                        .disabled(
+                            notes_mode || (!scoped && self.available_search_selection().is_none()),
+                        )
                         .tooltip(t!("terminalCtx.searchInSelection"))
                         .on_click(cx.listener(
                             move |this, _, window, cx| {

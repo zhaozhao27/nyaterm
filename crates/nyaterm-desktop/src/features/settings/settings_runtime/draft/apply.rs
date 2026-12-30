@@ -7,10 +7,112 @@ use nyaterm_files::sftp_transfer_types::SftpDuplicatePolicy;
 use nyaterm_store::StoreDomain;
 use rust_i18n::t;
 
+type QuakeChange = (
+    std::rc::Rc<()>,
+    Option<crate::platform::global_shortcut::Registration>,
+);
+
 impl NyaTermApp {
     pub(in crate::features) fn apply_settings_draft(
         &mut self,
         close_after_apply: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let value = &self.settings.summary().quake_mode_hotkey;
+        if let Some(base) = self.settings.settings_draft_snapshot()
+            && base.settings.quake_mode_hotkey != *value
+            && self.pending_settings_validation_error().is_none()
+            && !self.settings.theme_designer().dirty()
+        {
+            let Some(change) = self.settings.begin_quake_change() else {
+                return;
+            };
+            let value = self.settings.summary().quake_mode_hotkey.clone();
+            if value.is_empty() {
+                self.apply_with_quake_change(close_after_apply, Some((change, None)), cx);
+                return;
+            }
+            let task = crate::platform::global_shortcut::reserve(value.clone(), cx);
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |app, cx| {
+                    if !app.settings.is_current_quake_change(&change)
+                        || app.settings.summary().quake_mode_hotkey != value
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(key) => app.apply_with_quake_change(
+                            close_after_apply,
+                            Some((change, Some(key))),
+                            cx,
+                        ),
+                        Err(error) => {
+                            app.settings.restore_quake_hotkey();
+                            app.report_quake_error(error, cx);
+                        }
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        self.apply_with_quake_change(close_after_apply, None, cx);
+    }
+
+    fn apply_with_quake_change(
+        &mut self,
+        close_after_apply: bool,
+        quake: Option<QuakeChange>,
+        cx: &mut Context<Self>,
+    ) {
+        // A login-startup change is a platform side effect. Complete it before
+        // committing the draft so a registry failure leaves both the draft and
+        // persisted preference unchanged.
+        let launch_at_login_changed = self.settings.settings_draft_snapshot().is_some_and(|base| {
+            base.settings.launch_at_login != self.settings.summary().launch_at_login
+        });
+        if launch_at_login_changed && crate::platform::launch_at_login_supported() {
+            // Preserve the normal validation and theme-designer flows before
+            // starting the platform operation.
+            let validation_blocked =
+                self.settings_draft_dirty() && self.pending_settings_validation_error().is_some();
+            if validation_blocked || self.settings.theme_designer().dirty() {
+                self.apply_settings_draft_without_launch_preflight(close_after_apply, quake, cx);
+                return;
+            }
+            let enabled = self.settings.summary().launch_at_login;
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { crate::platform::set_launch_at_login(enabled) })
+                    .await;
+                let _ = this.update(cx, |app, cx| match result {
+                    Ok(()) => app.apply_settings_draft_without_launch_preflight(
+                        close_after_apply,
+                        quake,
+                        cx,
+                    ),
+                    Err(error) => {
+                        let message =
+                            t!("settings.launchAtLoginFailed", error = error.as_str()).to_string();
+                        app.settings.update_store_status(message.clone(), false);
+                        app.shell.set_status(message);
+                        app.request_settings_panel_refresh(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        self.apply_settings_draft_without_launch_preflight(close_after_apply, quake, cx);
+    }
+
+    fn apply_settings_draft_without_launch_preflight(
+        &mut self,
+        close_after_apply: bool,
+        quake: Option<QuakeChange>,
         cx: &mut Context<Self>,
     ) {
         // Theme saves commit independently before resuming this intent. Reject an
@@ -39,6 +141,24 @@ impl NyaTermApp {
             }
             self.request_settings_panel_refresh(cx);
             return;
+        }
+        // The platform task may have outlived an edit, cancellation or a new draft.
+        let hotkey = &self.settings.summary().quake_mode_hotkey;
+        match &quake {
+            Some((change, key))
+                if !self.settings.is_current_quake_change(change)
+                    || key.as_ref().map_or("", |key| key.value.as_str()) != hotkey =>
+            {
+                return;
+            }
+            None if self
+                .settings
+                .settings_draft_snapshot()
+                .is_some_and(|base| base.settings.quake_mode_hotkey != *hotkey) =>
+            {
+                return;
+            }
+            _ => {}
         }
         self.hide_ai_provider_secret(cx);
         self.ai.invalidate_provider_jobs();
@@ -265,6 +385,16 @@ impl NyaTermApp {
                     saved_cloud_sync_state,
                     saved_ai_settings,
                 )) => {
+                    if let Some((_change, key)) = quake
+                        && let Some(controller) = this
+                            .desktop_controller
+                            .as_ref()
+                            .and_then(gpui::WeakEntity::upgrade)
+                    {
+                        controller.update(cx, |controller, cx| {
+                            controller.commit_quake_shortcut(key, cx)
+                        });
+                    }
                     // Apply owns settings, not the workspace projection. In particular,
                     // a layout debounce may still be pending (or have advanced in flight).
                     let mut live_settings = saved_settings.clone();

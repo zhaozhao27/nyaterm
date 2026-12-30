@@ -109,6 +109,7 @@ pub(in crate::features::connections::connection_runtime) fn build_saved_connecti
     let config = match editor.kind {
         ConnectionKindTab::Et | ConnectionKindTab::Mosh => unreachable!("handled above"),
         ConnectionKindTab::Ssh => ssh::build(editor)?,
+        ConnectionKindTab::Sftp => ssh::build(editor)?,
         ConnectionKindTab::Local | ConnectionKindTab::Telnet | ConnectionKindTab::Serial => {
             terminal::build(editor)?
         }
@@ -130,7 +131,8 @@ pub(in crate::features::connections::connection_runtime) fn build_saved_connecti
             | ConnectionType::Telnet { host, port, .. }
             | ConnectionType::Rdp { host, port, .. }
             | ConnectionType::Vnc { host, port, .. }
-            | ConnectionType::Ftp { host, port, .. } => {
+            | ConnectionType::Ftp { host, port, .. }
+            | ConnectionType::Sftp { host, port, .. } => {
                 format!("{host}:{port}")
             }
             ConnectionType::LocalTerminal { .. } => "Local Terminal".to_string(),
@@ -160,6 +162,7 @@ pub(in crate::features::connections::connection_runtime) fn build_saved_connecti
 
     let network = match editor.kind {
         ConnectionKindTab::Ssh
+        | ConnectionKindTab::Sftp
         | ConnectionKindTab::Telnet
         | ConnectionKindTab::Rdp
         | ConnectionKindTab::Vnc
@@ -191,37 +194,50 @@ pub(in crate::features::connections::connection_runtime) fn build_saved_connecti
         _ => None,
     };
 
-    let post_login = if editor.kind == ConnectionKindTab::Ssh
-        && (editor.post_login_enabled || !editor.post_login_command.trim().is_empty())
+    let command_active = editor.post_login_enabled && !editor.post_login_interactive_enabled;
+    let interactive_active = editor.post_login_enabled && editor.post_login_interactive_enabled;
+    let post_login = if matches!(
+        editor.kind,
+        ConnectionKindTab::Ssh | ConnectionKindTab::Local
+    ) && (command_active
+        || interactive_active
+        || editor.post_login_interpret_escapes
+        || !editor.post_login_command.trim().is_empty()
+        || !editor.post_login_steps.is_empty())
     {
+        use nyaterm_core::models::connection::validation;
+        validation::validate_post_login_command(command_active, &editor.post_login_command)?;
         let delay_ms = editor
             .post_login_delay_ms
             .trim()
             .parse::<u64>()
-            .unwrap_or(1000)
-            .min(60_000);
+            .map_err(|_| ConnectionEditorValidationError::PostLoginDelayInvalid)?;
+        validation::validate_post_login_delay(delay_ms)?;
+        validation::validate_post_login_steps(interactive_active, &editor.post_login_steps)?;
         Some(ConnectionPostLogin {
-            enabled: editor.post_login_enabled,
+            interpret_escapes: editor.post_login_interpret_escapes,
+            enabled: command_active,
             command: editor.post_login_command.clone(),
             delay_ms,
+            interactive_enabled: interactive_active,
+            steps: editor.post_login_steps.clone(),
         })
     } else {
         None
     };
-    let ssh_algorithms = if editor.kind == ConnectionKindTab::Ssh {
-        let preferences = SshAlgorithmPreferences {
-            mode: parse_ssh_algorithm_mode(&editor.ssh_algorithm_mode),
-            kex: editor.ssh_algorithm_kex.clone(),
-            ciphers: editor.ssh_algorithm_ciphers.clone(),
-            macs: editor.ssh_algorithm_macs.clone(),
-            host_keys: editor.ssh_algorithm_host_keys.clone(),
-        };
-        let preferences =
-            (preferences != SshAlgorithmPreferences::default()).then_some(preferences);
-        let transport_preferences =
-            preferences
-                .as_ref()
-                .map(|preferences| nyaterm_transport::SshAlgorithmPreferences {
+    let ssh_algorithms =
+        if editor.kind == ConnectionKindTab::Ssh || editor.kind == ConnectionKindTab::Sftp {
+            let preferences = SshAlgorithmPreferences {
+                mode: parse_ssh_algorithm_mode(&editor.ssh_algorithm_mode),
+                kex: editor.ssh_algorithm_kex.clone(),
+                ciphers: editor.ssh_algorithm_ciphers.clone(),
+                macs: editor.ssh_algorithm_macs.clone(),
+                host_keys: editor.ssh_algorithm_host_keys.clone(),
+            };
+            let preferences =
+                (preferences != SshAlgorithmPreferences::default()).then_some(preferences);
+            let transport_preferences = preferences.as_ref().map(|preferences| {
+                nyaterm_transport::SshAlgorithmPreferences {
                     mode: match preferences.mode {
                         SshAlgorithmMode::Compatible => {
                             nyaterm_transport::SshAlgorithmMode::Compatible
@@ -233,20 +249,28 @@ pub(in crate::features::connections::connection_runtime) fn build_saved_connecti
                     ciphers: preferences.ciphers.clone(),
                     macs: preferences.macs.clone(),
                     host_keys: preferences.host_keys.clone(),
-                });
-        nyaterm_transport::validate_ssh_algorithm_preferences(transport_preferences.as_ref())
-            .map_err(ConnectionEditorValidationError::SshAlgorithms)?;
-        preferences
-    } else {
-        None
-    };
-    let sftp = if editor.kind == ConnectionKindTab::Ssh {
+                }
+            });
+            nyaterm_transport::validate_ssh_algorithm_preferences(transport_preferences.as_ref())
+                .map_err(ConnectionEditorValidationError::SshAlgorithms)?;
+            preferences
+        } else {
+            None
+        };
+    let sftp = if editor.kind == ConnectionKindTab::Ssh || editor.kind == ConnectionKindTab::Sftp {
         SftpSettings {
             compatibility_mode: editor.sftp_compatibility_mode,
             pipeline_depth: editor.sftp_pipeline_depth,
             extra: editor.sftp_extra.clone(),
-            enabled: editor.sftp_enabled,
-            cwd_follow_mode: parse_sftp_cwd_follow_mode(&editor.sftp_cwd_follow_mode),
+            // The SFTP connection type is the file session itself; its shared
+            // switch cannot be off or the start policy rejects the session.
+            enabled: editor.kind == ConnectionKindTab::Sftp || editor.sftp_enabled,
+            cwd_follow_mode: if editor.kind == ConnectionKindTab::Sftp {
+                // No shell exists to follow.
+                nyaterm_core::SftpCwdFollowMode::Off
+            } else {
+                parse_sftp_cwd_follow_mode(&editor.sftp_cwd_follow_mode)
+            },
             shell_detection_timeout_ms: editor
                 .sftp_shell_detection_timeout_ms
                 .trim()
@@ -285,9 +309,11 @@ pub(in crate::features::connections::connection_runtime) fn build_saved_connecti
         // remains part of the compatibility-sensitive saved connection.
         recording: editor.recording.clone(),
         ssh_algorithms,
-        allow_short_rsa_host_keys: editor.kind == ConnectionKindTab::Ssh
+        allow_short_rsa_host_keys: (editor.kind == ConnectionKindTab::Ssh
+            || editor.kind == ConnectionKindTab::Sftp)
             && editor.allow_short_rsa_host_keys,
-        ssh_compatibility_mode: editor.kind == ConnectionKindTab::Ssh
+        ssh_compatibility_mode: (editor.kind == ConnectionKindTab::Ssh
+            || editor.kind == ConnectionKindTab::Sftp)
             && editor.ssh_compatibility_mode,
         ssh_profile: if editor.kind == ConnectionKindTab::Ssh {
             editor.ssh_profile

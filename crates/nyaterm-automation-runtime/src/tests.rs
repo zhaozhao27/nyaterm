@@ -211,6 +211,26 @@ fn timeout_consumes_nothing_and_can_be_caught() {
     assert!(result.succeeded(), "{:?}", result.error);
     assert_eq!(host.logs(), ["Timeout", "ready"]);
 }
+
+#[test]
+fn optional_prompt_handler_only_suppresses_timeout_errors() {
+    let host = MockHost::new("ready", "");
+    let result = execute(
+        r#"let s=attach("router");try {wait(s,"absent",0);} catch error {if error.kind!="Timeout" {fail(error.message);}}log("continued");"#,
+        &host,
+    );
+    assert!(result.succeeded(), "{result:?}");
+    assert_eq!(host.logs(), ["continued"]);
+
+    let host = MockHost::new("ready", "");
+    let result = execute(
+        r#"let s=attach("router");let key="invalid";try {send_key(s,key);} catch error {if error.kind!="Timeout" {fail(error.message);}}"#,
+        &host,
+    );
+    assert!(!result.succeeded());
+    assert_eq!(result.error.unwrap().kind, ErrorKind::Failed);
+}
+
 #[test]
 fn discard_pending_uses_host_barrier_before_matching_new_output() {
     let host = MockHost::new("old#", "new#");
@@ -426,6 +446,21 @@ fn discard_barrier_ahead_of_receiver_drops_queued_old_data_and_keeps_suffix() {
             .text,
         "new"
     );
+}
+
+#[test]
+fn receive_buffer_compacts_consumed_prefix_without_changing_matching_or_cursor() {
+    let mut buffer = buffer();
+    let text = "x".repeat(70 * 1024);
+    feed(&mut buffer, &text);
+    let pattern = Patterns::new(&[Pattern::Text("x".into())]).unwrap();
+    for _ in 0..(65 * 1024) {
+        assert_eq!(buffer.expect(&pattern).unwrap().unwrap().text, "x");
+    }
+    assert_eq!(buffer.pending_bytes(), 5 * 1024);
+    assert_eq!(buffer.received_cursor(), 70 * 1024);
+    assert!(buffer.discard_through(70 * 1024).unwrap());
+    assert_eq!(buffer.pending_bytes(), 0);
 }
 #[test]
 fn stream_loss_and_overflow_are_fatal_and_never_match_queued_stale_data() {

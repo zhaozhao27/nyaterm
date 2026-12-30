@@ -1,6 +1,10 @@
 use crate::features::NyaTermApp;
-use crate::features::session::session_runtime::start::config::credentials::inline_connection_password;
+use crate::features::session::session_runtime::start::config::credentials::{
+    account_auth_error_message, inline_connection_password,
+};
 use crate::models::SessionLaunchConfig;
+use crate::models::session::RdpLaunchConfig;
+use nyaterm_core::models::credentials::{AccountAuthError, ConnectionPasswordSource};
 use nyaterm_core::{ConnectionType, SavedConnection};
 use nyaterm_remote_desktop::{
     RdpClipboardConfig, RdpDisplayConfig, RdpReconnectConfig, RdpSessionConfig, VncClipboardConfig,
@@ -15,6 +19,25 @@ impl NyaTermApp {
         connection: &SavedConnection,
         relay: Option<nyaterm_core::connection_route::RelayEndpoint>,
     ) -> Result<SessionLaunchConfig, String> {
+        let auth = connection.auth.as_ref();
+        // SPICE has no interactive password prompt, and RDP/VNC restore/retry
+        // paths reach this builder without the new-start preflight check.
+        if auth.is_some_and(|auth| {
+            auth.mode == "password"
+                && auth.password_source == Some(ConnectionPasswordSource::Account)
+                && auth.saved_account_id().is_none()
+        }) {
+            return Err(account_auth_error_message(AccountAuthError::MissingAccount));
+        }
+        if matches!(connection.config, ConnectionType::Spice { .. })
+            && auth.is_some_and(|auth| {
+                auth.mode == "password" && auth.has_password && auth.saved_account_id().is_none()
+            })
+        {
+            return Err(account_auth_error_message(
+                AccountAuthError::LockedConnectionPassword,
+            ));
+        }
         match connection.config.clone() {
             ConnectionType::Spice {
                 endpoint,
@@ -56,6 +79,7 @@ impl NyaTermApp {
                 clipboard,
                 redirection,
                 reconnect,
+                swap_control_command,
             } => {
                 let backend = parse_rdp_backend(&backend).map_err(|error| error.to_string())?;
                 let mut config = RdpSessionConfig {
@@ -91,7 +115,10 @@ impl NyaTermApp {
                     redirection: (&redirection).into(),
                 };
                 config.normalize_backend_settings();
-                Ok(SessionLaunchConfig::Rdp(config))
+                Ok(SessionLaunchConfig::Rdp(RdpLaunchConfig::new(
+                    config,
+                    swap_control_command,
+                )))
             }
             ConnectionType::Vnc {
                 username,

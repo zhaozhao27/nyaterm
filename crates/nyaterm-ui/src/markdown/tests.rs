@@ -99,7 +99,7 @@ impl Render for PreviewFixture {
 fn document_preview_renders_mixed_markdown_and_copies_readable_content(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let fixture = cx.new(|cx| PreviewFixture::new(DOCUMENT, cx));
-    let (_, vcx) = cx.add_window_view(|window, cx| nya_root(fixture.clone(), window, cx));
+    let (_, ref mut vcx) = cx.add_window_view(|window, cx| nya_root(fixture.clone(), window, cx));
     vcx.run_until_parked();
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
@@ -136,7 +136,7 @@ fn document_preview_renders_mixed_markdown_and_copies_readable_content(cx: &mut 
 fn preview_unmount_and_remount_keep_state_without_reparsing(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let fixture = cx.new(|cx| PreviewFixture::new(DOCUMENT, cx));
-    let (_, vcx) = cx.add_window_view(|window, cx| nya_root(fixture.clone(), window, cx));
+    let (_, ref mut vcx) = cx.add_window_view(|window, cx| nya_root(fixture.clone(), window, cx));
     vcx.run_until_parked();
     let commits = fixture.read_with(vcx, |view, _| view.commits);
     for visible in [false, true, false, true] {
@@ -160,7 +160,10 @@ fn large_preview_replacements_parse_asynchronously_and_notify_layout(cx: &mut Te
     cx.update(gpui_kit::init);
     let fixture = cx.new(|cx| PreviewFixture::new("old document", cx));
     cx.run_until_parked();
-    for bytes in [100_000, 1_000_000] {
+    // Keep the fixture large enough to exercise the asynchronous replacement
+    // path without turning the normal UI test suite into a full-size parser
+    // benchmark. The 1 MiB workload belongs in a dedicated benchmark.
+    for bytes in [100_000, 256_000] {
         let source = format!(
             "# Document {bytes}\n\n{}",
             "paragraph 中文\n\n".repeat(bytes / 18)

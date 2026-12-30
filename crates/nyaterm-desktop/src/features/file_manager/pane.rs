@@ -71,8 +71,12 @@ pub(in crate::features) struct BrowserPaneState {
     pub loading: bool,
     pub error: Option<String>,
     pub disconnected: bool,
+    /// The backend has not reported ready yet, so no listing was requested.
+    /// The pane shows a connecting hint instead of an empty directory.
+    pub(in crate::features) waiting_for_backend: bool,
     pub search: String,
     pub search_expanded: bool,
+    pub(super) typeahead: crate::features::file_typeahead::FileTypeaheadState,
     pub(super) path_menu: Option<PanePathMenu>,
     pub(super) menu_request: u64,
     pub(super) menu_selection: usize,
@@ -126,8 +130,10 @@ impl BrowserPaneState {
             loading: false,
             error: None,
             disconnected: false,
+            waiting_for_backend: false,
             search: String::new(),
             search_expanded: false,
+            typeahead: Default::default(),
             path_menu: None,
             menu_request: 0,
             menu_selection: 0,
@@ -275,6 +281,7 @@ impl BrowserPaneState {
             .as_ref()
             .is_some_and(|previous| previous != &visibility)
         {
+            self.typeahead.clear();
             self.clear_selection();
         }
         self.visibility_filter = Some(visibility);
@@ -321,6 +328,12 @@ impl BrowserPaneState {
         self.select_after_load = None;
     }
 
+    /// A pane whose first listing never completed, and that is idle and not
+    /// being edited. Recovery and retry paths only touch panes in this state.
+    pub(in crate::features) fn needs_initial_listing(&self) -> bool {
+        !self.loading && !self.path_editing && self.last_successful_path.is_none()
+    }
+
     pub(in crate::features) fn begin_load(&mut self, path: RemoteFilePath) -> u64 {
         if let Some(cancel) = self.directory_cancellation.take() {
             cancel.cancel();
@@ -329,6 +342,7 @@ impl BrowserPaneState {
         self.generation = self.generation.wrapping_add(1);
         self.path_menu = None;
         self.path_editing = false;
+        self.typeahead.clear();
         self.completion.reset();
         // All navigation entry points share this intent, including breadcrumbs and history.
         let select_after_load = (self.endpoint.kind() == FileBrowserBackendKind::Remote
@@ -343,6 +357,7 @@ impl BrowserPaneState {
         self.select_after_load = select_after_load;
         self.path = path;
         self.loading = true;
+        self.waiting_for_backend = false;
         self.error = None;
         self.list_scroll = UniformListScrollHandle::new();
         self.horizontal_scroll = ScrollHandle::new();

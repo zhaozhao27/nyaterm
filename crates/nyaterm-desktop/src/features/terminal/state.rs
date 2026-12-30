@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui::{Entity, FocusHandle, Subscription, Task};
+use gpui::{Entity, FocusHandle, Subscription, Task, UniformListScrollHandle};
 use nyaterm_core::ResolvedKeywordHighlightRule;
 use nyaterm_terminal::{TerminalOutputDecoder, TerminalScreen};
 use nyaterm_ui::NyaDocumentEditorState;
@@ -26,6 +26,7 @@ use super::terminal_surface::TerminalScrollbarDragState;
 use super::terminal_surface_entity::TerminalSurface;
 use crate::features::{FontResolutionStatus, terminal::ResolvedAppearanceFont};
 use crate::models::recording::ExecutionRecordingEvent;
+use crate::models::terminal::command_blocks::{CommandNoteAnchor, CommandNoteDetails};
 use crate::models::{
     ActionLinkMenuState, ActionLinkTooltipState, TerminalFrameEvent, TerminalFramePipeline,
     TerminalSelection, TerminalSelectionTextError, TerminalViewState,
@@ -46,6 +47,56 @@ pub(in crate::features) struct TerminalFeatureState {
     pub(super) paint: TerminalPaintCacheState,
     pub(super) keyword_popup: KeywordHighlightPopupState,
     pub(super) local_mode: TerminalLocalModeState,
+    pub(super) note_navigation: TerminalNoteNavigationState,
+    pub(in crate::features) command_notes_panel: TerminalCommandNotesPanelState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TerminalNoteMarkerHover {
+    pub(super) session_id: String,
+    pub(super) id: nyaterm_terminal::command_blocks::CommandBlockId,
+    pub(super) y_px: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct TerminalNoteNavigationState {
+    pub(super) session_id: Option<String>,
+    pub(super) anchors: Vec<CommandNoteAnchor>,
+    pub(super) focused_index: usize,
+    pub(super) hover: Option<TerminalNoteMarkerHover>,
+}
+
+pub(in crate::features) struct TerminalCommandNotesPanelState {
+    pub(in crate::features) open: bool,
+    pub(in crate::features) session_id: Option<String>,
+    pub(in crate::features) query: String,
+    pub(in crate::features) selected_id: Option<nyaterm_terminal::command_blocks::CommandBlockId>,
+    pub(in crate::features) projection_fingerprint: u64,
+    pub(in crate::features) projection: Arc<[CommandNotePanelEntry]>,
+    pub(in crate::features) scroll: UniformListScrollHandle,
+    pub(in crate::features) focus: Option<FocusHandle>,
+}
+
+impl Default for TerminalCommandNotesPanelState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            session_id: None,
+            query: String::new(),
+            selected_id: None,
+            projection_fingerprint: 0,
+            projection: Arc::from([]),
+            scroll: UniformListScrollHandle::new(),
+            focus: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::features) struct CommandNotePanelEntry {
+    pub(in crate::features) anchor: CommandNoteAnchor,
+    pub(in crate::features) details: Option<CommandNoteDetails>,
+    pub(in crate::features) collapsed: bool,
 }
 
 /// Keyboard-driven local selection mode.
@@ -76,6 +127,13 @@ pub(in crate::features) struct TerminalFeatureFocus {
     pub terminal: FocusHandle,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum TerminalSearchMode {
+    #[default]
+    Buffer,
+    Notes,
+}
+
 /// In-terminal find bar. Inactive panes retain their query when switching tabs.
 pub(super) struct TerminalSearchState {
     pub(super) open: bool,
@@ -83,6 +141,8 @@ pub(super) struct TerminalSearchState {
     pub(super) case_sensitive: bool,
     pub(super) regex: bool,
     pub(super) whole_word: bool,
+    pub(super) mode: TerminalSearchMode,
+    pub(super) note_pattern: Result<Option<regex::Regex>, ()>,
     pub(super) scope: Option<(String, nyaterm_terminal::search::TerminalSearchSelection)>,
     pub(super) active_index: usize,
     pub(super) inactive_queries: HashMap<String, String>,
@@ -122,6 +182,10 @@ pub(super) struct TerminalInputState {
 }
 
 impl TerminalFeatureState {
+    pub(in crate::features) fn frame_pipeline(&self) -> TerminalFramePipeline {
+        self.view.frame_pipeline.clone()
+    }
+
     pub(in crate::features) fn observe_macro_output(
         &self,
         session: String,
@@ -408,6 +472,9 @@ pub(super) struct TerminalMenuState {
     pub(super) actions_focus: FocusHandle,
     pub(super) context_word: Option<TerminalContextWord>,
     pub(super) action_link_menu: Option<ActionLinkMenuState>,
+    /// Which action-link menu group currently shows its second level, if any.
+    /// Held beside the menu because the menu itself is a snapshot of one match.
+    pub(super) action_link_submenu: Option<String>,
     pub(super) action_link_menu_generation: u64,
     pub(super) action_link_tooltip: Option<ActionLinkTooltipState>,
     /// Pending action-link hover, with the generation of the timer that owns it. The
@@ -515,6 +582,8 @@ impl TerminalFeatureState {
                 case_sensitive: false,
                 regex: false,
                 whole_word: false,
+                mode: TerminalSearchMode::Buffer,
+                note_pattern: Ok(None),
                 scope: None,
                 active_index: 0,
                 inactive_queries: HashMap::new(),
@@ -590,6 +659,7 @@ impl TerminalFeatureState {
                 actions_focus: focus.actions,
                 context_word: None,
                 action_link_menu: None,
+                action_link_submenu: None,
                 action_link_menu_generation: 0,
                 action_link_tooltip: None,
                 action_link_hover_pending: None,
@@ -607,6 +677,8 @@ impl TerminalFeatureState {
                 preferred_col: 0,
                 pending_end: false,
             },
+            note_navigation: TerminalNoteNavigationState::default(),
+            command_notes_panel: TerminalCommandNotesPanelState::default(),
         }
     }
 
@@ -630,6 +702,17 @@ impl TerminalFeatureState {
 
     pub(in crate::features) fn input_focus(&self) -> &FocusHandle {
         &self.input.focus
+    }
+
+    pub(in crate::features) fn command_note_navigation_active(&self) -> bool {
+        self.note_navigation.session_id.is_some()
+    }
+
+    pub(in crate::features) fn session_command_note_count(&self, session_id: &str) -> usize {
+        self.view
+            .views
+            .get(session_id)
+            .map_or(0, |view| view.command_blocks.note_count())
     }
 
     pub(in crate::features) fn input_focus_is_active(&self) -> bool {

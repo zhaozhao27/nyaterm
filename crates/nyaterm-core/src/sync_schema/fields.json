@@ -72,10 +72,12 @@
       "flow_control": "portable:serial",
       "stop_bits": "portable:serial",
       "connect_prompt": "portable:serial",
+      "disable_raw_colors": "local",
       "backend": "local",
       "security": "local",
       "display": "local",
       "redirection": "local",
+      "swap_control_command": "local",
       "clipboard": "local",
       "reconnect": "local",
       "shared": "local",
@@ -158,6 +160,7 @@
       "is_open": "local",
       "auto_open": "portable:auto_open",
       "bind_localhost": "portable:endpoint",
+      "bind_address": "portable:endpoint",
       "group_id": "portable:group_id"
     }
   },
@@ -295,7 +298,8 @@
       "updated_at": "local",
       "created_at": "local",
       "use_count": "local",
-      "sort_order": "portable:sort_order"
+      "sort_order": "portable:sort_order",
+      "shortcut": "portable:shortcut"
     }
   },
   "QuickCommandCategory": {
@@ -328,7 +332,10 @@
     "fields": {
       "enabled": "portable:post_login",
       "command": "portable:post_login",
-      "delay_ms": "portable:post_login"
+      "delay_ms": "portable:post_login",
+      "interpret_escapes": "portable:post_login",
+      "interactive_enabled": "portable:post_login",
+      "steps": "portable:post_login"
     }
   },
   "TelnetAutoLoginConfig": {
@@ -348,6 +355,7 @@
     "source": "models/settings.rs",
     "fields": {
       "theme": "conditional:preference",
+      "app_icon_color": "local",
       "theme_mode": "conditional:preference",
       "light_theme": "conditional:preference",
       "dark_theme": "conditional:preference",
@@ -374,6 +382,8 @@
       "terminal_font_weight_bold": "conditional:preference",
       "bold_default_foreground": "local",
       "font_smoothing": "local",
+      "default_local_shell": "local",
+      "default_local_shell_args": "secret",
       "x11_display": "local",
       "x11_mode": "local",
       "x11_clipboard": "local",
@@ -424,6 +434,7 @@
       "ui_highlight_line_roles": "local",
       "ui_file_explorer_show_hidden_files": "local",
       "ui_file_explorer_view_mode": "local",
+      "ui_file_explorer_typing_mode": "local",
       "ui_file_explorer_auto_sync_cwd_connection_ids": "local",
       "ui_file_explorer_favorite_dirs_by_connection_id": "local",
       "ui_file_manager": "local",
@@ -473,6 +484,7 @@
       "interaction_default_encoding": "local",
       "host_key_policy": "local",
       "open_new_connection_after_save": "local",
+      "browser_max_live_tabs": "local",
       "connection_type_layout": "local",
       "action_layouts": "local",
       "transfer_download_path": "local",
@@ -509,6 +521,8 @@
       "startup_targets": "local",
       "startup_restore_window_layout": "local",
       "minimize_to_tray": "local",
+      "launch_at_login": "local",
+      "quake_mode_hotkey": "local",
       "confirm_on_close": "local",
       "enable_screen_lock": "local",
       "enable_startup_lock": "local",
@@ -529,6 +543,7 @@
       "redaction_enabled": "local",
       "allow_save_command": "local",
       "record_history": "local",
+      "terminal_error_detection_enabled": "local",
       "timeout_ms": "local",
       "request_user_agent": "local",
       "active_profile_id": "local",

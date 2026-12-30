@@ -416,12 +416,9 @@ impl AiPanel {
                         .when_some(lang, |element, lang| {
                             element.child(
                                 div()
-                                    .relative()
-                                    // Same optical-center nudge as the message footer.
-                                    .top(px(2.))
-                                    .text_size(px(10.))
-                                    .line_height(px(20.))
-                                    .text_color(rgb(palette.text).opacity(0.8))
+                                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                                    .line_height(nyaterm_ui::typography::UI_COMPACT_LINE)
+                                    .text_color(rgb(palette.text_muted))
                                     .child(lang),
                             )
                         })
@@ -439,9 +436,10 @@ impl AiPanel {
                                         .color(rgb(palette.text).opacity(0.8))
                                         .tooltip(t!("ai.copyCode"))
                                         .on_click(move |_, window, cx| {
-                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                code.clone(),
-                                            ));
+                                            cx.write_clipboard(
+                                                gpui::ClipboardKind::Standard,
+                                                gpui::ClipboardItem::new_string(code.clone()),
+                                            );
                                             window.notify_operation(
                                                 "copy-ai-code-block",
                                                 NyaNotificationKind::Success,
@@ -470,7 +468,9 @@ impl AiPanel {
             .min_w_0()
             .w_full()
             .when(answer, |element| {
-                element.text_size(px(14.)).line_height(px(22.))
+                element
+                    .text_size(nyaterm_ui::typography::UI_BODY_REMS)
+                    .line_height(nyaterm_ui::typography::UI_READING_LINE)
             })
             .child(content);
         let panel = cx.weak_entity();
@@ -501,7 +501,10 @@ impl AiPanel {
                     .icon("icons/copy.svg")
                     .disabled(copy.is_empty())
                     .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            gpui::ClipboardItem::new_string(copy.clone()),
+                        );
                     }),
             ]
         })

@@ -1,6 +1,7 @@
 //! Concrete layout boundaries shared by settings pages.
-use crate::ThemePalette;
-use gpui::{FontWeight, SharedString, div, prelude::*, px, rgb, rgba};
+use crate::typography::{UI_BODY_REMS, UI_CAPTION_REMS, UI_COMPACT_REMS, UI_WEIGHT_HEADING};
+use crate::{NyaTooltip, ThemePalette};
+use gpui::{FontWeight, Role, SharedString, div, prelude::*, px, rgb, rgba, svg};
 use std::borrow::Cow;
 
 pub const SETTINGS_LABEL_WIDTH_PX: f32 = 280.;
@@ -16,6 +17,35 @@ pub enum SettingsSectionStyle {
     Plain,
     Contained,
     Grouped,
+}
+
+/// Keep reference material available to screen readers as well as on hover.
+pub fn caption_with_help(
+    palette: ThemePalette,
+    id: &'static str,
+    caption: impl Into<SharedString>,
+    help: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    let caption = caption.into();
+    let help = help.into();
+    div()
+        .id(id)
+        .role(Role::Label)
+        .aria_label(caption.clone())
+        .aria_description(help.clone())
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(div().min_w_0().child(caption))
+        .child(
+            svg()
+                .flex_none()
+                .size(px(13.))
+                .path("icons/menu/info.svg")
+                .text_color(rgb(palette.text_dimmed)),
+        )
+        .tooltip(move |window, cx| NyaTooltip::new(help.clone()).build(window, cx))
 }
 
 #[inline(never)]
@@ -48,7 +78,9 @@ pub fn settings_form_row_body(
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(14.))
+                        .debug_selector(|| "settings-form-label".into())
+                        .line_height(gpui::relative(1.5))
+                        .text_size(UI_BODY_REMS)
                         .font_weight(FontWeight::NORMAL)
                         .text_color(rgb(palette.text))
                         .child(label),
@@ -56,7 +88,8 @@ pub fn settings_form_row_body(
                 .when_some(desc, |this, desc| {
                     this.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(UI_CAPTION_REMS)
+                            .line_height(crate::typography::UI_CAPTION_LINE)
                             .text_color(rgb(palette.text_muted))
                             .child(desc),
                     )
@@ -115,14 +148,15 @@ pub fn settings_preference_row_body(
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(14.))
+                        .text_size(UI_BODY_REMS)
                         .text_color(rgb(palette.text))
                         .child(label),
                 )
                 .when_some(desc, |words, desc| {
                     words.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(UI_CAPTION_REMS)
+                            .line_height(crate::typography::UI_CAPTION_LINE)
                             .text_color(rgb(palette.text_muted))
                             .child(desc),
                     )
@@ -174,7 +208,7 @@ impl gpui::RenderOnce for SettingsPreferenceRows {
                     .min_w_0()
                     .when(index > 0, |row| {
                         row.border_t_1()
-                            .border_color(rgba((self.palette.border << 8) | 0x66))
+                            .border_color(rgba(self.palette.divider_border_rgba()))
                     })
                     .child(child)
             }))
@@ -219,9 +253,9 @@ pub fn settings_section_body(
         .flex_col()
         .gap_3()
         .when(contained, |this| {
-            this.rounded(px(6.))
+            this.rounded(px(8.))
                 .border_1()
-                .border_color(rgba((palette.border << 8) | 0x80))
+                .border_color(rgba(palette.card_border_rgba()))
                 .p_3()
         })
         .when(has_header, |this| {
@@ -232,7 +266,7 @@ pub fn settings_section_body(
                         header
                             .pb_3()
                             .border_b_1()
-                            .border_color(rgba((palette.border << 8) | 0x66))
+                            .border_color(rgba(palette.divider_border_rgba()))
                     })
                     .flex()
                     .flex_wrap()
@@ -250,8 +284,8 @@ pub fn settings_section_body(
                             .when_some(title, |this, title| {
                                 this.child(
                                     div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(UI_BODY_REMS)
+                                        .font_weight(UI_WEIGHT_HEADING)
                                         .text_color(rgb(palette.text))
                                         .child(title),
                                 )
@@ -259,7 +293,8 @@ pub fn settings_section_body(
                             .when_some(desc, |this, desc| {
                                 this.child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(UI_CAPTION_REMS)
+                                        .line_height(crate::typography::UI_CAPTION_LINE)
                                         .text_color(rgb(palette.text_muted))
                                         .child(desc),
                                 )
@@ -274,9 +309,9 @@ pub fn settings_section_body(
             div()
                 .min_w_0()
                 .when(grouped, |body| {
-                    body.rounded(px(6.))
+                    body.rounded(px(8.))
                         .border_1()
-                        .border_color(rgba((palette.border << 8) | 0x80))
+                        .border_color(rgba(palette.card_border_rgba()))
                         .bg(rgb(palette.surface))
                         .px(px(SETTINGS_PREFERENCE_GROUP_INSET_PX - 1.))
                         .py(px(8.))
@@ -321,14 +356,15 @@ pub fn ai_field_body(
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(14.))
+                        .text_size(UI_BODY_REMS)
                         .font_weight(FontWeight::NORMAL)
                         .child(label),
                 )
                 .when_some(desc, |body, desc| {
                     body.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(UI_CAPTION_REMS)
+                            .line_height(crate::typography::UI_CAPTION_LINE)
                             .text_color(rgb(palette.text_muted))
                             .child(desc),
                     )
@@ -375,7 +411,7 @@ pub fn terminal_action_matcher_row_body(
 ) -> gpui::Div {
     div()
         .border_t_1()
-        .border_color(rgba((palette.border << 8) | 0x66))
+        .border_color(rgba(palette.divider_border_rgba()))
         .px_3()
         .py_2()
         .flex()
@@ -393,7 +429,7 @@ pub fn terminal_action_matcher_row_body(
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(UI_COMPACT_REMS)
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(rgb(palette.text))
                                 .child(label),
@@ -405,7 +441,7 @@ pub fn terminal_action_matcher_row_body(
                                 .rounded_sm()
                                 .bg(rgb(palette.surface_elevated))
                                 .font_family(crate::presentation::gpui_code_font_family())
-                                .text_size(px(10.))
+                                .text_size(UI_CAPTION_REMS)
                                 .text_color(rgb(palette.text_muted))
                                 .child(example),
                         ),
@@ -413,7 +449,8 @@ pub fn terminal_action_matcher_row_body(
                 .child(
                     div()
                         .mt_1()
-                        .text_size(px(11.))
+                        .text_size(UI_CAPTION_REMS)
+                        .line_height(crate::typography::UI_CAPTION_LINE)
                         .text_color(rgb(palette.text_muted))
                         .child(description),
                 ),

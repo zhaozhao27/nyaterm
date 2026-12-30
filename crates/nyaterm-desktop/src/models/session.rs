@@ -5,6 +5,10 @@ use nyaterm_transport::{
 };
 use std::borrow::Cow;
 
+pub(crate) fn is_playback_session_id(session_id: &str) -> bool {
+    session_id.starts_with("playback:")
+}
+
 #[derive(Clone)]
 pub(crate) struct SessionRuntimeMetadata {
     /// Memory-only charset override; launch configuration remains the restart baseline.
@@ -44,6 +48,11 @@ impl SessionRuntimeMetadata {
             && let Some(mode) = self.ssh_runtime_mode()
         {
             ssh.runtime_mode = mode;
+        }
+        if let SessionLaunchConfig::Sftp(sftp) = &mut config
+            && let Some(mode) = self.ssh_runtime_mode()
+        {
+            sftp.ssh.runtime_mode = mode;
         }
         config
     }
@@ -139,12 +148,48 @@ pub(crate) enum SessionLaunchConfig {
     AdbScreen(AndroidSessionConfig),
     Local(LocalSessionConfig),
     Ssh(Box<SshSessionConfig>),
+    /// An SSH transport that never asks for a shell, kept as its own variant so
+    /// the two initial directories survive restart and reconnect. Sessions it
+    /// launches still report [`SessionKind::Ssh`].
+    Sftp(Box<SftpLaunchConfig>),
     Telnet(TelnetSessionConfig),
     Serial(SerialSessionConfig),
-    Rdp(RdpSessionConfig),
+    Rdp(RdpLaunchConfig),
     Vnc(VncSessionConfig),
     Spice(SpiceLaunchConfig),
     Ftp(FtpSessionConfig),
+}
+
+/// Desktop-side RDP launch settings.
+///
+/// `RdpSessionConfig` is the payload the helper receives over IPC, so it
+/// cannot grow a desktop-only field without breaking the published helper.
+/// The macOS key exchange therefore travels beside it, the same way
+/// `SpiceLaunchConfig` carries the display name.
+#[derive(Clone)]
+pub(crate) struct RdpLaunchConfig {
+    pub(crate) session: RdpSessionConfig,
+    /// Exchange the physical Command and Control keys while the session runs.
+    pub(crate) swap_control_command: bool,
+}
+
+impl RdpLaunchConfig {
+    pub(crate) fn swaps_control_and_command(&self) -> bool {
+        cfg!(target_os = "macos") && self.swap_control_command
+    }
+
+    pub(crate) fn new(session: RdpSessionConfig, swap_control_command: bool) -> Self {
+        Self {
+            session,
+            swap_control_command,
+        }
+    }
+}
+
+impl From<RdpSessionConfig> for RdpLaunchConfig {
+    fn from(session: RdpSessionConfig) -> Self {
+        Self::new(session, false)
+    }
 }
 
 #[derive(Clone)]
@@ -180,6 +225,18 @@ pub(crate) struct FtpSessionConfig {
     pub(crate) local_initial_directory: String,
     pub(crate) config: nyaterm_files::ftp::FtpConfig,
     pub(crate) login: nyaterm_files::ftp::FtpLogin,
+}
+
+/// Launch settings for an SFTP-only session.
+///
+/// The SSH payload is the ordinary one, already forced to
+/// `SshRuntimeMode::Sftp`; the directories are where this connection opens its
+/// remote and local panes.
+#[derive(Clone)]
+pub(crate) struct SftpLaunchConfig {
+    pub(crate) ssh: Box<SshSessionConfig>,
+    pub(crate) initial_directory: String,
+    pub(crate) local_initial_directory: String,
 }
 
 #[derive(Clone)]
@@ -250,6 +307,17 @@ impl AndroidSessionConfig {
 }
 
 impl SessionLaunchConfig {
+    pub(crate) fn post_login(&self) -> Option<&nyaterm_core::ConnectionPostLogin> {
+        match self {
+            Self::Mosh(config) => config.ssh.post_login.as_ref(),
+            Self::Et(config) => config.ssh.post_login.as_ref(),
+            Self::Local(config) => config.post_login.as_ref(),
+            Self::Ssh(config) => config.post_login.as_ref(),
+            Self::Sftp(_) => None,
+            _ => None,
+        }
+    }
+
     /// Session kind produced by this launch configuration.
     pub(crate) fn session_kind(&self) -> SessionKind {
         match self {
@@ -260,6 +328,9 @@ impl SessionLaunchConfig {
             Self::AdbScreen(_) => SessionKind::AdbScreen,
             Self::Local(_) => SessionKind::LocalPty,
             Self::Ssh(_) => SessionKind::Ssh,
+            // An SFTP-only session is still an SSH transport; the confirmed
+            // runtime mode drives the file-manager-only presentation.
+            Self::Sftp(_) => SessionKind::Ssh,
             Self::Telnet(config) if config.raw_tcp => SessionKind::RawTcp,
             Self::Telnet(_) => SessionKind::Telnet,
             Self::Serial(_) => SessionKind::Serial,
@@ -295,6 +366,15 @@ impl SessionLaunchConfig {
                 },
             ) => (&old.host, old.port, &old.username) == (host, *port, username),
             (
+                Self::Sftp(old),
+                ConnectionType::Sftp {
+                    host,
+                    port,
+                    username,
+                    ..
+                },
+            ) => (&old.ssh.host, old.ssh.port, &old.ssh.username) == (host, *port, username),
+            (
                 Self::Telnet(old),
                 ConnectionType::Telnet {
                     host,
@@ -314,6 +394,7 @@ impl SessionLaunchConfig {
             Self::AdbFiles(_) | Self::AdbScreen(_) => None,
             Self::Local(config) => Some(&config.encoding),
             Self::Ssh(config) => Some(&config.encoding),
+            Self::Sftp(config) => Some(&config.ssh.encoding),
             Self::Telnet(config) => Some(&config.encoding),
             Self::Serial(config) => Some(&config.encoding),
             Self::Rdp(_) => None,
@@ -343,6 +424,8 @@ pub(crate) fn saved_protocol_matches_kind(config: &ConnectionType, kind: Session
             | (ConnectionType::Vnc { .. }, SessionKind::Vnc)
             | (ConnectionType::Spice { .. }, SessionKind::Spice)
             | (ConnectionType::Ftp { .. }, SessionKind::Ftp)
+            // An SFTP-only session is an SSH transport with no shell.
+            | (ConnectionType::Sftp { .. }, SessionKind::Ssh)
             | (
                 ConnectionType::Adb { .. },
                 SessionKind::AdbShell | SessionKind::AdbFiles | SessionKind::AdbScreen

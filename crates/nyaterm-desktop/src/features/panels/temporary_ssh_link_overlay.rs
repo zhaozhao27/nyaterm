@@ -37,7 +37,7 @@ impl NyaTermApp {
                 div()
                     .text_xs()
                     .text_color(rgb(palette.text_muted))
-                    .line_height(px(16.))
+                    .line_height(gpui::rems(1.0))
                     .child(t!("temporarySsh.description")),
             )
             .child(
@@ -105,7 +105,7 @@ impl NyaTermApp {
                                 .collect::<Vec<_>>();
                             if serial_ports.is_empty() {
                                 div()
-                                    .h(px(32.))
+                                    .h(px(self.effective_ui_metrics().form_control_height()))
                                     .w_full()
                                     .rounded_sm()
                                     .border_1()
@@ -187,7 +187,7 @@ impl NyaTermApp {
             .when_some(error_key, |this, key| {
                 this.child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .text_color(rgb(palette.danger))
                         .child(t!(key)),
                 )

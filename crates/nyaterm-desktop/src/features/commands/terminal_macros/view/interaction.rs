@@ -306,6 +306,7 @@ impl NyaTermApp {
             self.commands.automation.kind = match value {
                 "macros" => AutomationKind::Macros,
                 "scripts" => AutomationKind::Scripts,
+                "triggers" => AutomationKind::Triggers,
                 _ => AutomationKind::All,
             };
         } else if let Some(editor) = &mut self.commands.macros.editor {
@@ -355,6 +356,10 @@ impl NyaTermApp {
             match field {
                 "name" => editor.document.name = text,
                 "description" => editor.document.description = text,
+                "shortcut" => {
+                    editor.document.shortcut =
+                        (!text.trim().is_empty()).then(|| text.trim().to_string())
+                }
                 "step.number" => {
                     editor.begin_step_edit();
                     editor.number = text;

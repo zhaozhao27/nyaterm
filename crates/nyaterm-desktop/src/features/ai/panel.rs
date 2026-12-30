@@ -16,7 +16,6 @@ use nyaterm_ui::{NyaScrollable, NyaSearchInput, NyaTooltip};
 use crate::features::NyaTermApp;
 use crate::features::capability_runtime::approvals::NativeCapabilityApproval;
 use crate::features::formatting::{group_ai_sessions_by_date, short_id};
-use crate::features::text_inputs::TextInputSetup;
 use crate::features::view_widgets::tab_menu_separator;
 use crate::models::{AiDetectedErrorState, SettingsTab};
 use crate::theme::ThemePalette;
@@ -28,6 +27,7 @@ mod actions;
 mod activity;
 mod approvals;
 pub(super) mod attachments;
+mod codex;
 mod command_syntax;
 mod components;
 mod composer;
@@ -37,6 +37,7 @@ mod execution;
 pub(super) mod harness;
 pub(super) mod layout;
 mod messages;
+mod permissions;
 mod reasoning;
 mod snapshot;
 mod texts;
@@ -91,6 +92,7 @@ pub(in crate::features) struct AiPanelSnapshot {
     pub native_run: Option<super::state::harness::NativeRunView>,
     pub native_approvals: Arc<[NativeCapabilityApproval]>,
     pub acp_approvals: Arc<[nyaterm_core::ai::external_agents::AcpPermissionView]>,
+    acp_questions: Option<super::state::acp::QuestionView>,
     pub native_questionnaire: Option<Entity<nyaterm_ui::questionnaire::NyaQuestionnaireState>>,
     pub chrome: AiPanelChrome,
     pub ui_font_family: SharedString,
@@ -103,6 +105,7 @@ pub(in crate::features) struct AiPanelSnapshot {
     pub reasoning_effort: AiReasoningEffort,
     pub reasoning_choices: Arc<[AiReasoningEffort]>,
     pub external_agent: bool,
+    pub(super) codex: Option<super::state::CodexControls>,
     pub external_model_label: String,
     pub selected_model_id: Option<String>,
     pub selected_model_exists: bool,
@@ -155,7 +158,9 @@ pub(in crate::features) struct AiPanelSnapshot {
     pub history_error: Option<String>,
     pub history_actions_disabled: bool,
     pub execution_menu_open: bool,
-    pub command_execution_mode: AgentCommandExecutionMode,
+    pub command_execution_mode: Option<AgentCommandExecutionMode>,
+    pub(super) profile_policy: Option<super::state::ProfilePolicy>,
+    pub(super) permission_edit: Option<super::state::PermissionEdit>,
     pub background_execution_enabled: bool,
 }
 
@@ -167,7 +172,8 @@ pub(in crate::features) struct AiHeaderPresentation {
     pub mode_label: String,
     pub selected_model_id: Option<String>,
     pub model_label: String,
-    pub execution_mode: AgentCommandExecutionMode,
+    pub execution_mode: Option<AgentCommandExecutionMode>,
+    pub(super) profile_policy: Option<super::state::ProfilePolicy>,
 }
 
 pub(in crate::features) struct AiPanel {
@@ -192,6 +198,8 @@ pub(in crate::features) struct AiPanel {
     composer_layout: AiComposerLayout,
     prompt_observation: Option<Subscription>,
     questionnaire_observation: Option<Subscription>,
+    acp_question_observation: Option<Subscription>,
+    displayed_acp_form: Option<Entity<nyaterm_ui::questionnaire::NyaQuestionnaireState>>,
     reasoning_slider: Option<reasoning::ReasoningSlider>,
     #[cfg(test)]
     paint_count: usize,
@@ -228,11 +236,13 @@ impl AiPanel {
                 scroll.scroll_to_item(index, cx);
             });
         }
-        if let Some(questionnaire) = self
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.native_questionnaire.as_ref())
-        {
+        if let Some(questionnaire) = self.snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .acp_questions
+                .as_ref()
+                .map(|q| &q.state)
+                .or(snapshot.native_questionnaire.as_ref())
+        }) {
             questionnaire.update(cx, |state, cx| state.focus(window, cx));
         }
         cx.notify();
@@ -260,6 +270,8 @@ impl AiPanel {
             composer_layout: AiComposerLayout::default(),
             prompt_observation: None,
             questionnaire_observation: None,
+            acp_question_observation: None,
+            displayed_acp_form: None,
             reasoning_slider: None,
             #[cfg(test)]
             paint_count: 0,
@@ -299,6 +311,17 @@ impl AiPanel {
                     cx.notify();
                 })
             });
+        }
+        let form = snapshot.acp_questions.as_ref().map(|q| &q.state);
+        if self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.acp_questions.as_ref())
+            .map(|q| &q.state)
+            != form
+        {
+            self.acp_question_observation =
+                form.map(|state| cx.observe(state, |_, _, cx| cx.notify()));
         }
         self.sync_reasoning_slider(&snapshot, cx);
         snapshot.index = Arc::new(nyaterm_ai_gpui::transcript::TranscriptIndex::build(
@@ -533,6 +556,9 @@ impl AiPanel {
                             .child(self.ai_transcript_body(&snapshot, cx)),
                     ),
             )
+            .when_some(snapshot.acp_questions.as_ref(), |panel, questions| {
+                panel.child(self.acp_questions_card(&snapshot, questions))
+            })
             .child(self.ai_composer_resize_handle(&snapshot, cx))
             .child(self.ai_composer(&snapshot, window, cx))
             .child(
@@ -595,14 +621,14 @@ impl AiPanel {
                     .gap_0()
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight(700.))
+                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(0xd97706))
                             .child(t!("ai.errorDetected")),
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                             .text_color(rgb(palette.text_muted))
                             .child(format!("session {}", short_id(&detected.session_id))),
                     ),
@@ -655,7 +681,7 @@ impl AiPanel {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.link))
                     .child(t!("ai.quote")),
             )
@@ -664,7 +690,7 @@ impl AiPanel {
                     .min_w_0()
                     .flex_1()
                     .py_1()
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_muted))
                     .overflow_hidden()
                     .child(truncate_preview(quoted_text.trim(), 140)),
@@ -794,7 +820,7 @@ impl AiPanel {
                             .min_w_0()
                             .flex_1()
                             .overflow_hidden()
-                            .text_size(px(11.))
+                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                             .font_weight(FontWeight(600.))
                             .text_color(rgb(palette.text))
                             .child(truncate_preview(&candidate.label, 34)),
@@ -802,7 +828,7 @@ impl AiPanel {
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(10.))
+                            .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                             .text_color(rgb(palette.text_muted))
                             .child(candidate.kind),
                     ),
@@ -823,58 +849,53 @@ impl AiPanel {
         snapshot: &AiPanelSnapshot,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let palette = snapshot.chrome.palette;
+        let control_height = snapshot.chrome.metrics.text_height(28., 1);
+        let muted = palette.muted_text_on(palette.input_surface());
         let content = div()
             .min_w_0()
-            .flex_1()
+            .max_w_full()
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap_1()
             .child(
                 div()
                     .min_w_0()
-                    .flex_1()
-                    .text_size(px(11.))
-                    .text_ellipsis()
+                    .truncate()
                     .child(snapshot.model_label.clone()),
             )
             .child(
                 svg()
-                    .size(px(12.))
+                    .size(px(11.))
                     .flex_none()
-                    .path("icons/chevron-down.svg"),
+                    .path("icons/chevron-down.svg")
+                    .text_color(rgb(muted)),
             );
-        div().min_w_0().flex_1().relative().child(
+        div().ml_auto().min_w_0().max_w(px(240.)).child(
             div()
                 .debug_selector(|| "ai-model-control".to_string())
-                .h(px(28.))
+                .h(px(control_height))
                 .min_w_0()
-                .rounded_md()
+                .rounded(px(6.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
-                    nyaterm_ui::NyaButton::new("ai-model-selector", "")
+                    nyaterm_ui::NyaButton::new("ai-model-selector", snapshot.model_label.clone())
+                        .metrics(snapshot.chrome.metrics)
                         .variant(nyaterm_ui::NyaButtonVariant::Ghost)
                         .small()
-                        .height(px(28.))
-                        .full_width()
-                        .content(content)
+                        .height(px(control_height))
+                        .radius(px(6.))
+                        .compact()
+                        .cursor_pointer()
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.text))
+                        .rich_label(content)
                         .tooltip(snapshot.model_label.clone())
                         .on_click(cx.listener(|panel, _, window, cx| {
                             panel.with_app(cx, |app, cx| {
-                                let selected_index = app.ai_selected_model_index();
-                                if app.ai.toggle_discovery_menu(selected_index) {
-                                    app.reset_text_input("ai.model-search", "", cx);
-                                    let field = app.text_input(
-                                        "ai.model-search",
-                                        "",
-                                        TextInputSetup::placeholder(t!("ai.searchModels")),
-                                        cx,
-                                    );
-                                    if !app.ai_enabled_models().is_empty() {
-                                        window.focus(&field.read(cx).focus_handle(), cx);
-                                    }
-                                } else {
-                                    app.focus_text_input_if_present("ai.chat.prompt", window, cx);
-                                }
+                                app.toggle_ai_model_picker(window, cx);
                             });
                         })),
                 ),
@@ -893,14 +914,7 @@ impl AiPanel {
             .id("ai-model-menu")
             .debug_selector(|| "ai-model-menu".to_string())
             .occlude()
-            .absolute()
-            // Anchor to the composer shell, independently of the model label
-            // shrinking between the other toolbar controls.
-            .right(px(8.))
-            .bottom(gpui::relative(1.))
-            .mb_1()
-            .when(self.layout.is_compact(), |menu| menu.left(px(8.)))
-            .when(!self.layout.is_compact(), |menu| menu.w(px(260.)))
+            .w_full()
             .max_h(self.picker_height())
             .overflow_hidden()
             .rounded_md()
@@ -915,8 +929,8 @@ impl AiPanel {
                 if event.button == MouseButton::Left
                     && !panel
                         .composer_layout
-                        .toolbar_bounds
-                        .is_some_and(|bounds| bounds.contains(&event.position))
+                        .toolbar
+                        .is_some_and(|toolbar| toolbar.bounds().contains(&event.position))
                 {
                     // A toolbar click owns the toggle/transition; dismissing on
                     // mouse-down would reopen the same menu on the later click.
@@ -933,7 +947,7 @@ impl AiPanel {
                     div()
                         .px_2()
                         .py_2()
-                        .text_size(px(11.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .text_color(rgb(palette.text_muted))
                         .child(t!("ai.noEnabledModels")),
                 )
@@ -946,7 +960,7 @@ impl AiPanel {
                         .items_center()
                         .rounded_sm()
                         .cursor_pointer()
-                        .text_size(px(11.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .text_color(rgb(palette.link))
                         .hover(move |this| this.bg(rgb(palette.hover)))
                         .on_click(cx.listener(|panel, _, _, cx| {
@@ -978,10 +992,16 @@ impl AiPanel {
                     .child(model_search_input),
             );
         }
+        let show_reasoning = snapshot.selected_model_exists
+            && !snapshot.external_agent
+            && snapshot.reasoning_choices.len() > 1;
+        if show_reasoning {
+            menu = menu.child(self.ai_reasoning_selector(snapshot, cx));
+        }
         let mut rows = div()
             .id(SharedString::from("ai-model-choice-list"))
             .min_h_0()
-            .max_h((self.picker_height() - px(48.)).max(px(28.)))
+            .max_h((self.picker_height() - px(if show_reasoning { 76. } else { 48. })).max(px(28.)))
             .overflow_y_scroll()
             .track_scroll(&self.model_scroll)
             .flex()
@@ -992,7 +1012,7 @@ impl AiPanel {
                 div()
                     .px_2()
                     .py_2()
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_muted))
                     .child(t!("ai.noModelMatches")),
             );
@@ -1061,7 +1081,7 @@ impl AiPanel {
                             .min_w_0()
                             .flex_1()
                             .overflow_hidden()
-                            .text_size(px(11.))
+                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                             .font_weight(FontWeight(600.))
                             .text_color(rgb(palette.text))
                             .child(truncate_preview(&model.name, 32)),
@@ -1071,7 +1091,7 @@ impl AiPanel {
                             .flex_none()
                             .max_w(px(120.))
                             .overflow_hidden()
-                            .text_size(px(10.))
+                            .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                             .text_color(rgb(palette.text_muted))
                             .child(truncate_preview(&provider_label, 24)),
                     ),
@@ -1154,7 +1174,7 @@ impl AiPanel {
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .text_color(rgb(palette.text_muted))
                         .child(t!("ai.goToSettingsToEnable")),
                 )
@@ -1188,8 +1208,8 @@ impl AiPanel {
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight(700.))
+                        .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.text))
                         .child(t!("ai.setupTitle")),
                 )
@@ -1206,7 +1226,7 @@ impl AiPanel {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .text_size(px(12.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .font_weight(FontWeight(600.))
                         .text_color(rgb(palette.text_on_fill(palette.success)))
                         .cursor_pointer()
@@ -1238,7 +1258,7 @@ impl AiPanel {
             )
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_muted))
                     .child(t!("ai.empty")),
             )
@@ -1251,18 +1271,11 @@ impl AiPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = snapshot.chrome.palette;
-        // Opens upward from the composer's execution chip and stays inside the
-        // panel: a fixed width at the trailing edge, both edges when compact.
         div()
             .id(SharedString::from("ai-execution-mode-menu"))
             .debug_selector(|| "ai-execution-mode-menu".to_string())
             .occlude()
-            .absolute()
-            .bottom(gpui::relative(1.))
-            .mb_1()
-            .right(px(8.))
-            .when(self.layout.is_compact(), |menu| menu.left(px(8.)))
-            .when(!self.layout.is_compact(), |menu| menu.w(px(260.)))
+            .w_full()
             .rounded_md()
             .border_1()
             .border_color(rgb(palette.border))
@@ -1275,8 +1288,8 @@ impl AiPanel {
                 if event.button == MouseButton::Left
                     && !panel
                         .composer_layout
-                        .toolbar_bounds
-                        .is_some_and(|bounds| bounds.contains(&event.position))
+                        .toolbar
+                        .is_some_and(|toolbar| toolbar.bounds().contains(&event.position))
                 {
                     // A toolbar click owns the toggle/transition; dismissing on
                     // mouse-down would reopen the same menu on the later click.
@@ -1287,17 +1300,20 @@ impl AiPanel {
                 }
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .max_h(self.picker_height())
-                    .flex()
-                    .flex_col()
-                    .child(
+            .map(|menu| {
+                if let Some(edit) = &snapshot.permission_edit {
+                    return menu.child(self.permission_editor(edit, snapshot, cx));
+                }
+                let list = div().max_h(self.picker_height()).flex().flex_col();
+                let list = if let Some(profile) = &snapshot.profile_policy {
+                    list.child(self.profile_options(profile, snapshot, cx))
+                } else {
+                    list.child(
                         div()
                             .px_3()
                             .py_1()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight(700.))
+                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.text))
                             .child(t!("ai.agentCommandExecutionMode")),
                     )
@@ -1306,7 +1322,7 @@ impl AiPanel {
                         t!("ai.executionModeConfirmEach"),
                         t!("ai.executionModeConfirmEachDesc"),
                         AgentCommandExecutionMode::ConfirmEach,
-                        snapshot.command_execution_mode == AgentCommandExecutionMode::ConfirmEach,
+                        snapshot,
                         cx,
                     ))
                     .child(self.ai_execution_mode_item(
@@ -1314,7 +1330,7 @@ impl AiPanel {
                         t!("ai.executionModeSmart"),
                         t!("ai.executionModeSmartDesc"),
                         AgentCommandExecutionMode::Smart,
-                        snapshot.command_execution_mode == AgentCommandExecutionMode::Smart,
+                        snapshot,
                         cx,
                     ))
                     .child(self.ai_execution_mode_item(
@@ -1322,22 +1338,25 @@ impl AiPanel {
                         t!("ai.executionModeAuto"),
                         t!("ai.executionModeAutoDesc"),
                         AgentCommandExecutionMode::Auto,
-                        snapshot.command_execution_mode == AgentCommandExecutionMode::Auto,
+                        snapshot,
                         cx,
                     ))
-                    .child(tab_menu_separator(palette))
-                    .child(
-                        div()
-                            .px_3()
-                            .py_1()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight(700.))
-                            .text_color(rgb(palette.text))
-                            .child(t!("ai.executionMethod")),
-                    )
-                    .child(self.ai_background_execution_item(snapshot, cx))
-                    .overflow_y_scrollbar(),
-            )
+                };
+                menu.child(
+                    list.child(tab_menu_separator(palette))
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.text))
+                                .child(t!("ai.executionMethod")),
+                        )
+                        .child(self.ai_background_execution_item(snapshot, cx))
+                        .overflow_y_scrollbar(),
+                )
+            })
     }
 
     fn ai_background_execution_item(
@@ -1403,7 +1422,7 @@ impl AiPanel {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .text_size(px(12.))
+                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                             .font_weight(FontWeight(600.))
                             .text_color(rgb(palette.text))
                             .child(t!("ai.backgroundAgentExecution"))
@@ -1420,7 +1439,7 @@ impl AiPanel {
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                             .text_color(rgb(palette.text_muted))
                             .child(t!("ai.backgroundAgentExecutionDesc")),
                     ),
@@ -1433,14 +1452,46 @@ impl AiPanel {
         title: impl Into<SharedString>,
         detail: impl Into<SharedString>,
         mode: AgentCommandExecutionMode,
-        selected: bool,
+        snapshot: &AiPanelSnapshot,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let selected = snapshot.command_execution_mode.as_ref() == Some(&mode);
+        let kind = snapshot.agent_kind.clone();
+        self.execution_option(id, title, detail, selected)
+            .on_click(cx.listener(move |panel, _, window, cx| {
+                let mode = mode.clone();
+                let kind = kind.clone();
+                panel.with_app(cx, move |app, cx| {
+                    if app.ai.chat_agent_kind() != kind || app.ai.chat_or_agent_is_running() {
+                        return;
+                    }
+                    let Some(current) = app.ai.command_execution_mode() else {
+                        return;
+                    };
+                    if mode == AgentCommandExecutionMode::Auto && current != mode {
+                        app.open_ai_auto_execution_confirm(window, cx);
+                        return;
+                    }
+                    app.set_ai_command_mode(mode, cx);
+                    app.ai.close_execution_menu();
+                    app.focus_text_input_if_present("ai.chat.prompt", window, cx);
+                });
+            }))
+    }
+
+    fn execution_option(
+        &self,
+        id: &'static str,
+        title: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+        selected: bool,
+    ) -> gpui::Stateful<gpui::Div> {
         let title: SharedString = title.into();
         let detail: SharedString = detail.into();
         let palette = self.palette();
         div()
             .id(SharedString::from(id))
+            .debug_selector(move || id.to_string())
             .px_3()
             .py_2()
             .flex()
@@ -1448,32 +1499,7 @@ impl AiPanel {
             .gap_2()
             .cursor_pointer()
             .hover(move |this| this.bg(rgb(palette.surface_elevated)))
-            .on_click(cx.listener(move |panel, _, window, cx| {
-                let mode = mode.clone();
-                panel.with_app(cx, move |app, cx| {
-                    if mode == AgentCommandExecutionMode::Auto
-                        && app.ai.settings_config().agent_command_execution_mode
-                            != AgentCommandExecutionMode::Auto
-                    {
-                        app.open_ai_auto_execution_confirm(window, cx);
-                        return;
-                    }
-                    app.set_ai_command_mode(mode.clone(), cx);
-                    app.ai.close_execution_menu();
-                    app.focus_text_input_if_present("ai.chat.prompt", window, cx);
-                    app.ai.set_panel_status(match mode {
-                        AgentCommandExecutionMode::ConfirmEach => {
-                            t!("ai.status.agentModeConfirmEach").to_string()
-                        }
-                        AgentCommandExecutionMode::Smart => {
-                            t!("ai.status.agentModeSmart").to_string()
-                        }
-                        AgentCommandExecutionMode::Auto => {
-                            t!("ai.status.agentModeAuto").to_string()
-                        }
-                    });
-                });
-            }))
+            .flex_none()
             .child(
                 div()
                     .min_w_0()
@@ -1483,7 +1509,7 @@ impl AiPanel {
                     .gap_0()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                             .font_weight(FontWeight(600.))
                             .text_color(if selected {
                                 rgb(palette.link)
@@ -1494,7 +1520,7 @@ impl AiPanel {
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                             .text_color(rgb(palette.text_muted))
                             .child(detail),
                     ),
@@ -1585,7 +1611,7 @@ impl AiPanel {
                         .items_center()
                         .justify_center()
                         .rounded_sm()
-                        .text_size(px(10.))
+                        .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                         .text_color(rgb(palette.text_muted))
                         .cursor_pointer()
                         .hover(move |this| {
@@ -1614,7 +1640,7 @@ impl AiPanel {
                 div()
                     .py_4()
                     .text_center()
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_dimmed))
                     .child(if snapshot.history_pending {
                         t!("ai.historyLoading")
@@ -1633,8 +1659,8 @@ impl AiPanel {
                     div()
                         .px_2()
                         .py_1()
-                        .text_size(px(10.))
-                        .font_weight(FontWeight(700.))
+                        .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.text_dimmed))
                         .child(group),
                 );
@@ -1642,7 +1668,7 @@ impl AiPanel {
                     rows = rows.child(
                         div()
                             .px_2()
-                            .text_size(px(9.))
+                            .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                             .text_color(rgb(palette.text_dimmed))
                             .child(t!(date.label_key())),
                     );
@@ -1684,7 +1710,7 @@ impl AiPanel {
                                         )))
                                         .min_w_0()
                                         .flex_1()
-                                        .text_size(px(12.))
+                                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                         .text_color(rgb(palette.text))
                                         .overflow_hidden()
                                         .when(!open_disabled, |this| this.cursor_pointer())
@@ -1702,7 +1728,7 @@ impl AiPanel {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(9.))
+                                        .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                                         .text_color(rgb(palette.text_dimmed))
                                         .child(format!(
                                             "{}{}",
@@ -1795,8 +1821,8 @@ impl AiPanel {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight(700.))
+                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.text))
                             .child(if snapshot.history_pending {
                                 t!("ai.historyLoading")
@@ -1812,7 +1838,7 @@ impl AiPanel {
                             .rounded_sm()
                             .flex()
                             .items_center()
-                            .text_size(px(11.))
+                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                             .text_color(if snapshot.history_actions_disabled {
                                 rgb(palette.border)
                             } else {
@@ -1868,7 +1894,7 @@ impl AiPanel {
                         .overflow_hidden()
                         .px_2()
                         .py_1()
-                        .text_size(px(11.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .text_color(rgb(palette.danger))
                         .child(format!("{}: {error}", t!("ai.historyLoadFailed"))),
                 )
@@ -1921,6 +1947,26 @@ impl gpui::Render for AiPanel {
             if search_focused && let Some(focus) = focus {
                 window.focus(&focus, cx);
             }
+        }
+        // An incoming background question must not interrupt typing. Only
+        // move focus if it was inside a form that has just been dismissed.
+        let current = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.acp_questions.as_ref())
+            .map(|q| q.state.clone());
+        if self.displayed_acp_form != current {
+            if let Some(previous) = self.displayed_acp_form.take() {
+                let focused = previous
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_some_and(|handle| handle.contains_focused(window, cx));
+                previous.update(cx, |state, cx| state.deactivate(window, cx));
+                if focused && let Some(snapshot) = &self.snapshot {
+                    window.focus(&snapshot.prompt_input.read(cx).focus_handle(), cx);
+                }
+            }
+            self.displayed_acp_form = current;
         }
         if let Some((_, _, previous)) = &self.focused_question
             && self
@@ -2012,7 +2058,7 @@ fn ai_agent_status_badge(snapshot: &AiPanelSnapshot) -> impl IntoElement {
         .flex()
         .items_center()
         .rounded_md()
-        .text_size(px(11.))
+        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
         .text_color(rgb(palette.text_muted))
         .child(
             div()
@@ -2029,7 +2075,7 @@ fn ai_menu_heading(palette: ThemePalette, label: impl Into<SharedString>) -> imp
         .px_2()
         .flex()
         .items_center()
-        .text_size(px(10.))
+        .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
         .text_color(rgb(palette.text_muted))
         .child(label.into())
 }
@@ -2064,7 +2110,7 @@ fn ai_model_provider_badge(
         .items_center()
         .justify_center()
         .when(kind == Some(&AiProviderKind::Cohere), |this| {
-            this.text_size(px(10.))
+            this.text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                 .text_color(rgb(palette.accent))
                 .child("C")
         })

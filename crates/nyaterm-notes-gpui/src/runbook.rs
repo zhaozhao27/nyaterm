@@ -147,7 +147,7 @@ pub fn target_selector(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.))
+                    .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                     .text_color(rgb(color))
                     .child(label.clone()),
             )
@@ -220,7 +220,7 @@ pub fn controls(
         .gap_2()
         .px_3()
         .py_2()
-        .text_size(px(12.))
+        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
         .text_color(rgb(palette.text_muted));
     if let Some(review) = &view.pending {
         let target_details = review.target_details.clone();
@@ -451,33 +451,6 @@ fn run_menu(
     items
 }
 
-fn run_tooltip(view: &RunbookView, language: &str) -> String {
-    if let Some(error) = &view.selected_error {
-        return error.clone();
-    }
-    let Some(target) = view
-        .selected_details
-        .as_ref()
-        .or(view.selected_label.as_ref())
-    else {
-        return t!("notes.runChooseTarget").to_string();
-    };
-    let interpreter = ScriptLanguage::parse(language)
-        .map(|language| match view.selected_environment {
-            Some(environment) => language.interpreter(environment).to_string(),
-            None if language == ScriptLanguage::Python => t!("notes.runPythonUnknown").to_string(),
-            None => language.interpreter(ScriptEnvironment::Posix).to_string(),
-        })
-        .unwrap_or_else(|| language.to_string());
-    format!(
-        "{}: {target}\n{}: {interpreter}\n{}\n{}",
-        t!("notes.runTarget"),
-        t!("notes.runInterpreter"),
-        t!("notes.runChildShell"),
-        t!("notes.runSendHint"),
-    )
-}
-
 fn code_actions(
     view: RunbookView,
     handler: RunbookHandler,
@@ -507,7 +480,7 @@ fn code_actions(
             .border_color(rgb(palette.border).opacity(0.5))
             .min_h(px(28.))
             .font_family(window.text_style().font_family.clone())
-            .text_size(px(11.))
+            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
             .text_color(rgb(palette.text_muted))
             .child(
                 div()
@@ -532,10 +505,9 @@ fn code_actions(
                                     .compact()
                                     .height(px(22.))
                                     .radius(px(3.))
-                                    .text_size(px(11.))
+                                    .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                                     .text_color(rgb(palette.text_muted))
                                     .disabled(!view.selected_available || view.pending.is_some())
-                                    .tooltip(run_tooltip(&view, &language))
                                     .on_click(move |_, w, cx| {
                                         run(
                                             RunbookAction::Run {
@@ -576,7 +548,10 @@ fn code_actions(
                 .color(rgb(palette.text_muted))
                 .tooltip(t!("menu.copy"))
                 .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()))
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        gpui::ClipboardItem::new_string(code.clone()),
+                    )
                 }),
         )
         .into_any_element()
@@ -616,7 +591,6 @@ pub fn code_presentation(
                 let run = handler.clone();
                 let language = language.to_string();
                 let target = view.selected_key.clone();
-                let tooltip = run_tooltip(&view, &language);
                 NyaCodeBlockDecoration::new(
                     range.clone(),
                     div()
@@ -662,7 +636,6 @@ pub fn code_presentation(
                                             }),
                                     )
                                     .disabled(!enabled)
-                                    .tooltip(tooltip)
                                     .on_click(
                                         move |_, w, cx| {
                                             run(

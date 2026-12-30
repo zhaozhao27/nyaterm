@@ -140,7 +140,7 @@ fn same_saved_remote_desktop_hands_each_route_to_its_own_tab_without_stealing_se
                 .filter_map(|session| {
                     let metadata = app.session.metadata(&session.id)?;
                     let relay = match &metadata.launch_config {
-                        SessionLaunchConfig::Rdp(config) => config.relay.as_ref(),
+                        SessionLaunchConfig::Rdp(config) => config.session.relay.as_ref(),
                         SessionLaunchConfig::Vnc(config) => config.relay.as_ref(),
                         _ => None,
                     }?;
@@ -316,4 +316,81 @@ fn queued_route_failure_keeps_its_tab_after_a_same_host_preparation_is_closed() 
             assert!(app.remote_desktop.routes.is_empty());
         });
     }
+}
+
+#[test]
+fn remote_desktop_restore_rejects_account_auth_without_an_account_id() {
+    let fixtures = [
+        serde_json::json!({
+            "id": "rdp-fixture", "name": "rdp", "type": "rdp",
+            "host": "127.0.0.1", "port": 3389, "username": "user",
+            "auth": {"mode": "password", "password_source": "account"},
+        }),
+        serde_json::json!({
+            "id": "vnc-fixture", "name": "vnc", "type": "vnc",
+            "host": "127.0.0.1", "port": 5900, "username": "user",
+            "auth": {"mode": "password", "password_source": "account"},
+        }),
+        serde_json::json!({
+            "id": "spice-fixture", "name": "spice", "type": "spice",
+            "endpoint": {"host": "127.0.0.1", "port": 5930},
+            "username": "user",
+            "auth": {"mode": "password", "password_source": "account"},
+        }),
+    ];
+    for fixture in fixtures {
+        let root = TestConfigDir::new("nyaterm-remote-missing-account");
+        let mut cx = TestAppContext::single();
+        let _cleanup = TestAppCleanup::new(&cx);
+        let app = app_with_visible_local_session(&mut cx, root.path(), "existing");
+        let connection: SavedConnection = serde_json::from_value(fixture).unwrap();
+        let result = app.update(&mut cx, |app, _| {
+            app.saved_remote_desktop_launch_config(&connection, None)
+        });
+        let error = match result {
+            Ok(_) => panic!("account auth without an id must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            rust_i18n::t!("passwordManager.missingAccount").to_string()
+        );
+    }
+}
+
+#[test]
+fn spice_launch_and_start_reject_locked_password_without_a_saved_reference() {
+    let root = TestConfigDir::new("nyaterm-spice-locked-password");
+    let mut cx = TestAppContext::single();
+    let _cleanup = TestAppCleanup::new(&cx);
+    let app = app_with_visible_local_session(&mut cx, root.path(), "existing");
+    let connection: SavedConnection = serde_json::from_value(serde_json::json!({
+        "id": "spice-locked",
+        "name": "spice",
+        "type": "spice",
+        "endpoint": {"host": "127.0.0.1", "port": 5930},
+        "username": "user",
+        "auth": {
+            "mode": "password",
+            "password_source": "connection",
+            "password": "locked-ciphertext",
+            "has_password": true,
+        },
+    }))
+    .unwrap();
+    let expected = rust_i18n::t!("passwordManager.lockedConnectionPassword").to_string();
+    assert_eq!(
+        app.update(&mut cx, |app, _| app
+            .saved_remote_desktop_launch_config(&connection, None))
+            .err()
+            .expect("locked password without a reference"),
+        expected
+    );
+    app.update(&mut cx, |app, cx| {
+        app.continue_saved_connection_start(connection, Default::default(), cx);
+        assert!(!app.session.start.has_pending());
+        assert_eq!(app.session.session_order(), &["existing"]);
+        assert!(!app.remote_desktop.has_sessions());
+        assert_eq!(app.shell.status(), expected);
+    });
 }

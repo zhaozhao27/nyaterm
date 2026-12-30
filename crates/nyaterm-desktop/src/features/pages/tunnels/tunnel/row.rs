@@ -52,14 +52,10 @@ pub(in crate::features::pages::tunnels) fn tunnel_network_row(
         None if supported => (t!("network.tunnelClosed"), palette.link),
         None => (Cow::Borrowed("porting"), palette.warning),
     };
-    let bind = if tunnel.bind_localhost {
-        "127.0.0.1"
-    } else {
-        "0.0.0.0"
-    };
+    let bind = format_bind_endpoint(&tunnel.effective_bind_address());
     let listen = snapshot
         .filter(|_| is_open)
-        .map(|(info, _)| format!("{}:{}", info.bind_host, info.listen_port))
+        .map(|(info, _)| format_bind_endpoint_with_port(&info.bind_host, info.listen_port))
         .unwrap_or_else(|| format!("{bind}:{}", tunnel.listen_port));
     // Tauri TunnelRow: 3-line left stack, StatusBadge, Switch, overflow actions.
     let toggle = if pending {
@@ -109,7 +105,7 @@ pub(in crate::features::pages::tunnels) fn tunnel_network_row(
                             div()
                                 .min_w_0()
                                 .flex_1()
-                                .text_size(px(14.))
+                                .text_size(nyaterm_ui::typography::UI_BODY_REMS)
                                 .font_weight(FontWeight(600.))
                                 .text_color(rgb(palette.text))
                                 .truncate()
@@ -124,7 +120,7 @@ pub(in crate::features::pages::tunnels) fn tunnel_network_row(
                             this.child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(10.))
+                                    .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                                     .text_color(rgb(palette.success))
                                     .child("auto"),
                             )
@@ -133,7 +129,7 @@ pub(in crate::features::pages::tunnels) fn tunnel_network_row(
                 .child(
                     div()
                         .mt(px(1.))
-                        .text_size(px(12.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .text_color(rgb(palette.text_muted))
                         .truncate()
                         .child(format!(
@@ -146,7 +142,7 @@ pub(in crate::features::pages::tunnels) fn tunnel_network_row(
                     div()
                         .mt(px(1.))
                         .font_family(crate::features::shell::gpui_code_font_family())
-                        .text_size(px(11.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .text_color(rgb(palette.text_dimmed))
                         .truncate()
                         .child(truncate_preview(&tunnel_endpoint(tunnel, &listen), 88)),
@@ -161,6 +157,23 @@ pub(in crate::features::pages::tunnels) fn tunnel_network_row(
                 .child(toggle)
                 .child(network_item_overflow_menu(menu, on_edit, on_delete)),
         )
+}
+
+fn format_bind_endpoint(address: &str) -> String {
+    if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]")
+    } else {
+        address.to_string()
+    }
+}
+
+fn format_bind_endpoint_with_port(address: &str, port: u16) -> String {
+    let address = if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]")
+    } else {
+        address.to_string()
+    };
+    format!("{address}:{port}")
 }
 
 fn network_switch_button(

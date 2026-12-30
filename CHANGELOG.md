@@ -1,7 +1,7 @@
 # Changelog
 
 Notable changes are grouped by release tag. Unreleased entries, when present,
-cover changes after the latest tag, v2.1.3. Dates follow tagged commits;
+cover changes after the latest published tag. Dates follow tagged commits;
 a tag may exist before its GitHub Release is published.
 
 Version 2.x is the native GPUI desktop application. Version 1.x entries describe
@@ -9,8 +9,307 @@ the earlier Tauri/WebView application, including its historical web beta. The
 1.x stable line and 2.0.0 previews were developed in parallel. Earlier entries
 are preserved from the original changelog and may retain historical release dates.
 
-The documentation site publishes the same releases in English and Simplified Chinese
-in `docs-site/src/data/changelogData.ts`; update both locations when preparing a release.
+The documentation site builds its changelog page from this file. The Simplified
+Chinese edition is `docs-site/i18n/CHANGELOG.zh-CN.md`; update both files when
+preparing a release and keep their releases and sections in step.
+
+## [2.2.1] - 2026-12-29
+
+### Added
+
+- **Terminal:** Add command-output notes with searchable navigation, passive terminal-output triggers, and connection actions for `host:port` and bare IPv4 links. Recognized endpoints can open saved connections or prefilled editors, while network tools are available from the address menu.
+- **Desktop:** Add Temporary Connection to the File menu and a global `openChat` shortcut for opening the AI assistant panel.
+- **Import and browser:** Import `.nya` backups directly from the import wizard and keep browser pages visible while overlays are open.
+- **Connections and settings:** Refresh the connection configuration page and expose richer action-link, network-tool and connection-editor flows.
+- **Translation and assets:** Allow selecting text in translation dialogs and add NyaTerm backup and JSON brand icons.
+
+### Fixed
+
+- **SSH and automation:** Replace stale startup prompts after shell integration injection, restore interactive post-login rule execution, handle optional trigger prompt timeouts, and fix terminal-trigger formatting. Xshell sessions imported without a group now retain their connections.
+- **Terminal and desktop:** Keep command-note markers and search jumps aligned, prevent Windows native-window reentry during app borrows, and notify preview windows when loading completes.
+- **Files and transfers:** Stage SFTP replacements before publishing, improve SFTP/FTP browse and upload handling, and keep file navigation and transfer state consistent after retries.
+- **Browser and remote desktop:** Preserve browser helper surfaces across overlays and restarts, and extend remote-desktop import dialog handling.
+- **Monitoring and connections:** Improve available-memory detection on older Linux kernels, remove misleading VNC password limits, and remove obsolete connection-section indicators.
+
+### Performance and stability
+
+- **Terminal and SFTP:** Reduce work in terminal search and frame processing, and use bounded SFTP endpoint lanes and upload state to make browsing and retries more predictable.
+- **Release pipeline:** Streamline native packaging and skip the redundant release test matrix while retaining the dedicated validation jobs.
+
+### UI and interaction
+
+- Improve command-note panel layout, connection editor forms, host and address action menus, import overlays, file navigation, and application icons.
+
+### Documentation and localization
+
+- Refresh localization catalogs and documentation imagery, and add translation-dialog selection support.
+
+### Contributors
+
+- @fonaix: Improve browser overlays and add backup import and address actions (PR #1692, PR #1682).
+- @symowl: Add Temporary Connection and fix SSH prompts and post-login rule scripts (PR #1694, PR #1683, PR #1676).
+- @victor-studios: Fix available-memory detection on older Linux kernels (PR #1684).
+- @yuxino: Fix preview-window notifications after loading completes (PR #1674).
+- @ahad-hossin: Fix importing Xshell sessions without a group (PR #1678).
+
+## [2.2.0] - 2026-12-27
+
+### Overview
+
+- This release adds resource-monitoring dashboards, terminal history and recording tools, richer AI agent workflows, and faster handling of high-volume terminal output.
+
+### Added
+
+- **Monitoring:** Add explicit resource-monitoring dashboards with workspace tabs, drag-and-drop management and improved dashboard navigation.
+- **Terminal:** Add command history search, command-output notes with search navigation, and asciicast recording and playback.
+- **AI:** Discover Codex models and choose effort per conversation, answer Codex questions in the chat panel, and manage NyaTerm tool permissions per agent profile.
+- **Connections and sessions:** Add interactive post-login rules, per-connection serial-color control, custom tunnel bind addresses, compact remote-desktop tab actions, and configurable panel-header actions.
+- **Files and browser:** Add SFTP owner and group identity pickers, file-browser typeahead selection, and connection-based browser login form filling.
+- **Desktop:** Add a global Quake Mode shortcut and browser credential-filling prompts on the lock screen.
+- **Localization:** Add Russian localization and complete the Russian integration.
+
+### Fixed
+
+- **Terminal:** Preserve output ordering across flood paths, route Alt right-clicks to mouse-reporting applications, and make right-click Paste win over terminal mouse reporting.
+- **AI and ACP:** Keep visible AI commands in transcripts while filtering secrets, show background SSH jobs safely, preserve Markdown boundaries and streamed MCP output, restore Codex tools, and fix Windows Unicode paths and ACP launcher handling.
+- **Browser and desktop:** Keep login filling working across helper restarts, use modal macOS file panels, preserve the macOS Dock icon, recover GPUI windows after resume, and support Wayland tray concealment during shutdown.
+- **Storage and sync:** Restore writable backup verification handles, persist all supported terminal encodings, and recover damaged cloud-sync pointers safely.
+- **Files and transfers:** Correct file-browser search layout and directory navigation, unify remote-file open actions, and preserve saved connection icon colors.
+- **Security and runtime:** Harden resource limits and bounded runtimes, and keep lock-screen input and browser credential prompts consistent.
+
+### Performance and stability
+
+- **Terminal and transport:** Keep plain-text floods on a direct path, classify ASCII in larger batches, reduce parser and snapshot work, bound scrollback memory, and remove idle SSH cancellation polling.
+- **Recording and automation:** Reduce terminal log-capture overhead and optimize NyaScript runtime and batch execution.
+- **Desktop and file browser:** Reduce redraws and improve task cleanup during shutdown, cancellation and repeated starts.
+
+### UI and interaction
+
+- Improve monitoring dashboard tabs, file-browser search, transfer identity filtering, RDP compact menus, Quake Mode, and panel-header controls.
+
+### Documentation and localization
+
+- Update translation service endpoints, refresh localization strings, and add Russian README documentation.
+
+### Contributors
+
+- @fonaix: Improve terminal flood throughput and add browser login filling (PR #1664, PR #1653).
+- @Maokaman1: Restore Windows Codex support and improve agent integration (PR #1660).
+- @JayChauhan2: Fix right-click paste with terminal mouse reporting (PR #1654).
+- @qud0: Add Russian localization (PR #1635).
+
+## [2.1.9] - 2026-12-25
+
+### Added
+
+- The five-step import wizard lets you search by connection type, merge, skip or replace duplicate sessions, and review accounts and SSH keys. MobaXterm imports now match passwords by endpoint.
+- Select proxies and jump hosts by group when editing connections individually or in bulk (#1598).
+
+### Fixed
+
+- Batch tab actions now include pending and failed SSH attempts. Right-click a failed connection to close interrupted sessions, including disconnected remote desktops (#1622).
+- Standalone SFTP connections now list remote files on opening. The path field keeps focus while you select and edit text (#1633).
+- Non-FTP connections now use the selected saved account consistently for tests and connections. Remote desktop editors preserve account references.
+- Revealing a credential password no longer copies it to the clipboard.
+- Terminal line numbers restart at 1 when a command such as `clear` clears scrollback (#1582).
+- MCP tool input schemas now work with clients that reject root-level `anyOf` or `not` (#1625).
+
+### Performance and stability
+
+- Import stops before writing if the saved connections or credentials have changed since review.
+- Plugin management refreshes items in parallel and reports individual batch results.
+
+### UI and interaction
+
+- AI dropdown menus use a more compact layout that fits their contents.
+
+### Contributors
+
+- @fonaix contributed the import wizard, SFTP fixes and password display fix (PR #1636).
+- @symowl fixed batch closing of connection attempts (PR #1643).
+- @Zerek-Cheng added grouped proxy and jump host selectors (PR #1639).
+- @cpf23333 fixed saved account handling (PR #1629).
+- @vinilpolepalli fixed terminal line numbering (PR #1620).
+- @missall999 improved MCP schema compatibility (PR #1626).
+
+## [2.1.8] - 2026-12-23
+
+### Added
+
+- **Standalone SFTP connections:** Create file-transfer-only connections without starting a remote shell, with local and remote startup directories, default-session settings and batch editing.
+- **Network tools:** Add SSH, interactive Telnet shell and SNTP services. SSH shell and SFTP can be enabled independently; SNTP can use the local clock or validated upstream time without changing the system clock (PR #1607).
+- **Local terminal:** Configure post-login commands to run once the session is ready.
+
+### Fixed
+
+- **Privacy lock:** Hide other application windows while locked, protect newly opened windows and embedded native content, and improve startup locking, lock-window handoff, dialog interaction and window-state restoration (#1389, PR #1614).
+- **Terminal:** Fix keyword highlighting hangs or crashes when scrolling very long wrapped lines.
+- **File transfers:** Improve retries after SFTP channel-open and upload failures, reusing upload state only when the remote target is verified safe; show clipboard file-upload progress in the transfer panel.
+- **Connection settings:** Fix saving local-terminal default-session settings (#1597) and handling saved-account references while editing connections (#1601).
+- **Assets:** Prevent checkbox clicks from also triggering row-selection actions.
+
+### Performance and stability
+
+- **SFTP:** Reuse authenticated SSH connections and dedicated channels, bound and cache optional user/group-name lookups, and fall back promptly when the server refuses command execution to reduce directory-browsing delays.
+- **Terminal:** Update layout-cache eviction order and bound prefetch time to reduce repeated shaping while scrolling.
+- **Network tools:** Improve task cleanup on cancellation, stopping and repeated starts, bound final PTY writes, and enforce the built-in SFTP server's shared-root and overwrite policies.
+
+### UI and interaction
+
+- **Connections:** Rename connections inline; improve group drag insertion hints, edge scrolling and move actions, including moving groups through their menus (#1608).
+- **Appearance:** Add a Black Gold app-icon color and animated logo interactions on the start page and empty workspace.
+- **Activity bar:** Use shorter labels to improve compact-layout presentation.
+
+### Documentation and localization
+
+- **Localization:** Add translations for new connection, network-tool and appearance options, and standardize terminology for temporary SSH connections.
+- **Guides:** Update keyboard-shortcut, quick-command and SSH connection documentation.
+
+### Contributors
+
+- @fonaix: Contributed network services, SFTP improvements and privacy-lock fixes, among other changes (PR #1607, PR #1614).
+
+### Upgrade notes
+
+- **OSC 52 clipboard writes:** New configurations and older configurations without this option now allow terminal programs to write to the system clipboard through OSC 52 by default. Explicitly disabled settings are preserved; the option remains configurable in interaction settings.
+- **Command send panel:** With escape parsing enabled, line mode now waits only between actual editor lines. Replace escaped `\r` or `\n` with an actual line break wherever you need the configured delay.
+
+## [2.1.7] - 2026-12-21
+
+### Added
+
+- **App icons:** Customize app icon colors in appearance settings, following the theme or choosing a preset, with native icon updates where supported.
+- **Quick commands:** Duplicate commands while retaining their configuration without copying shortcuts; record shortcuts and alternative bindings directly in the editor.
+- **Assets:** Add a separate port column with numeric sorting and search, and refine card address display.
+
+### Fixed
+
+- **SSH terminal:** Upload pasted local files through SFTP and insert remote paths; insert local paths directly in local terminals and improve clipboard image and file detection.
+- **Windows:** Correct NSIS updater installation path handling and modal dialog cursor flicker; improve app icon and shortcut management.
+- **Connections:** Correct duplicate-connection menu labels.
+
+### Performance and stability
+
+- **Terminal keyword highlighting:** Tighten live enhanced-regex backtracking limits and improve cooperative highlighting scans to reduce the impact of complex rules on responsiveness.
+
+### Documentation and localization
+
+- **Website:** Reorganize plugin component categories, search and offline package presentation, and update testimonials.
+- **Localization:** Improve shortcut conflict messages and labels for icon colors and asset ports.
+
+## [2.1.6] - 2026-12-20
+
+### Added
+
+- **Quick commands and terminal macros:** Assign individual keyboard shortcuts with conflict checks against built-in shortcuts and other commands; add a confirmed Clear All action to the quick commands panel.
+- **Local terminal:** Configure the default shell, executable path and startup arguments, and select a shell using the `--shell` command-line option.
+- **Windows:** Add launch at login and system shutdown protection for active terminal or remote desktop sessions, with improved session cleanup during shutdown.
+- **Assets:** Add a shortcut to the assets workspace.
+- **AI:** Add a toggle to disable automatic terminal error detection.
+- **Themes:** Add the built-in Nya Dark and Nya Light themes.
+
+### Fixed
+
+- **SSH:** Improve authentication failure feedback and password-change handling for clearer login interactions.
+- **SPICE:** Improve state synchronization and input handling during capability transitions.
+- **AI:** Convert clipboard bitmaps to PNG before checking attachment size to avoid incorrectly rejecting images.
+- **Android:** Improve device directory hints and validation.
+- **Workspace:** Keep tab widths stable when switching tabs.
+
+### Performance and stability
+
+- **Terminal:** Reduce snapshot, keyword highlighting, search and input processing overhead.
+- **Remote desktop:** Avoid unnecessary tile scans for individual display updates and acknowledgments.
+- **Desktop and network tools:** Reduce idle scheduling, polling and redundant redraws.
+- **Dependencies:** Synchronize GPUI, GPUI Kit, SSH and native protocol component revisions.
+
+### UI and interaction
+
+- **AI:** Unify composer controls, keep execution permissions visible, and improve model selection, popup anchoring and header button spacing.
+- **Terminal and global UI:** Improve scrollbar contrast, layout scaling, theme contrast and quick command icons; simplify settings and connection descriptions.
+
+### Documentation and localization
+
+- **Website:** Refresh the home page and navigation, add download and plugin pages, and improve testimonials.
+- **Changelog:** Build the documentation site's changelog directly from English and Chinese Markdown files to keep release histories synchronized.
+- **Documentation and translations:** Expand SSH authentication documentation and improve embedded browser error messages and localized UI text.
+
+## [2.1.5] - 2026-12-19
+
+### Added
+
+- **Network tools:** Add Ping sweep, network discovery and single-host port scan for connectivity and service status checks on authorized networks.
+- **Terminal:** Support unlimited scrollback via terminal settings.
+- **Terminal keyword highlighting:** Add automatic enhanced-regex fallback for look-around and backreferences, with a linear-only option (#1406).
+- **Command sending:** Add optional escape parsing for text sending and SSH, Mosh and ET post-login commands, including control characters and pauses; off by default, saved per tab or connection.
+- **RDP:** Add a per-connection Command/Control swap option on macOS (#1549).
+- **Security settings:** Add collapsible search in security tabs.
+
+### Fixed
+
+- **Embedded browser:** Fix page visibility in unfocused split panes, window visibility changes, overlays and tab drag previews; improve macOS keyboard focus and shortcuts, rejecting stale tab actions.
+- **Embedded browser:** Improve certificate failure feedback and handling of certificate exceptions after helper recreation.
+- **SSH:** Prefer keyboard-interactive for password authentication when offered and retain an unused saved password after OTP, improving multifactor login compatibility.
+- **SFTP:** Preserve symbolic links when editing remote files through them, verify regular-file replacement targets, and trim surrounding whitespace from typed browser paths.
+- **RDP:** Honor the backend specified by the session configuration and distinguish native Windows RDP logoff and disconnect messages.
+- **AI:** Restore keyboard navigation in prompt pickers.
+- **Settings and terminal:** Fix reentrant keyword-rule saves and stale asynchronous settings callbacks after edits or retries.
+
+### Performance
+
+- **Network tools:** Read neighbor tables natively on Windows, macOS and Linux, reducing subprocess use; improve hostname resolution, timing, cancellation and shutdown cleanup.
+- **Keyword highlighting:** Move regex compilation off the render path, prefer the linear engine and bound enhanced matching work.
+
+### Changed
+
+- **Desktop UI:** Make more text, forms, menus and layouts follow the configured UI font size; refresh activity, settings, menu and connection icons, including a Windows icon.
+- **Command history:** Introduce tabbed filters and compact rows with an AI execution indicator and tooltip.
+- **Inputs and rename:** Refine single-line cursor behavior and rename dialog selection.
+- **Security and transfers:** Identify requested actions in master-password prompts; clarify upload menu scopes and screen-reader hints, and localize upload cancellation.
+
+### Internationalization
+
+- Update terminal regex and command escape documentation and seven locales for services, network tools, transfers and RDP.
+
+### Contributors
+
+- @fonaix: Add network diagnostic tools, enhanced keyword regex and RDP key options; improve embedded browser visibility and keyboard interaction (PR #1563, PR #1584).
+- @lumpenop: Preserve SFTP editor symbolic links and trim typed browser paths (PR #1583, PR #1588).
+- @cpf23333: Improve upload menu hints and localize native Windows RDP disconnect reasons (PR #1555, PR #1567).
+- @Roger-Wang04: Improve SSH keyboard-interactive password compatibility (PR #1562).
+
+### Compatibility
+
+- Unlimited scrollback increases memory usage with continuous output; retain a finite limit for long-running, noisy sessions.
+- Escape parsing in command sending and post-login commands is off by default; review existing backslashes before enabling it.
+
+## [2.1.4] - 2026-12-16
+
+### Added
+
+- **Resource monitor:** Switch between Overview and Trend views, with historical CPU, memory, disk usage and network throughput charts; select disk mount points and network interfaces.
+- **Resource monitor:** Adjust the history window automatically to the sampling interval, with a minimum of 60 seconds.
+
+### Fixed
+
+- **SSH:** Avoid Dropbear disconnects during resource monitoring by sending the collection script over standard input.
+- **macOS terminal:** Honor Caps Lock in terminal input and Kitty keyboard reporting.
+- **macOS terminal:** Respect Option-as-Meta settings and distinguish Meta shortcuts from native Option character composition.
+- **Backup:** Keep inline errors, dialog, input focus and the selected import file when submitting an empty password by Enter or clicking the action; clear the error when editing resumes.
+- **Resource monitor:** Distinguish unavailable memory and disk readings from zero usage and leave gaps in charts for missing samples.
+
+### Changed
+
+- **Connection editor:** Show a pointer cursor over navigation buttons.
+- **Resource monitor:** Refine resource cards and chart alignment; remember the selected view mode in the workspace layout.
+
+### Internationalization
+
+- Update resource-monitor and encrypted backup password labels in seven locale files.
+
+### Contributors
+
+- @cpf23333: Show inline errors for empty snapshot passwords (PR #1550).
 
 ## [2.1.3] - 2026-12-15
 
@@ -1736,13 +2035,115 @@ in `docs-site/src/data/changelogData.ts`; update both locations when preparing a
 
 ## [1.0.0] - 2026-05-06
 
+### Added
+
+- **terminal-ai:** Add AI output capture in XTerminal with marker-based command execution capture.
+- **connections:** Enhance connection management with recent connection tracking and matching localization strings.
+- **downloads:** Enhance download platform management with architecture support and dynamic release asset fetching.
+- **release:** Add Cloudflare R2 publishing and GitHub Actions workflows for release asset publishing.
+- **branding:** Update the NyaTerm logo SVG with a new gradient and eye cutout mask.
+
+### Changed
+
+- **shell:** Remove PowerShell support from ShellKind and related shell handling logic.
+- **branding:** Replace Dragonfly references with NyaTerm across documentation and the codebase.
+- **updater:** Update the Tauri updater endpoint for improved version fetching.
+- **deps:** Add strip-ansi-escapes and vte dependencies for more reliable terminal output handling.
+- **ci:** Clean up obsolete debug publishing workflows.
+
+### Fixed
+
+- **workflow:** Download GitHub Release assets during the publishing workflow.
+- **workflow:** Add the TAG environment variable to the build-release workflow.
+
+### Documentation
+
+- **homepage:** Update home page images for dark and light themes.
+
 ## [0.9.0] - 2026-04-30
+
+### Added
+
+- **ai-assistant:** Integrate the AI Assistant into the application, including terminal and file explorer actions, session history search, grouped sessions, copy selection, and session deletion.
+- **agent:** Add agent mode with command execution, max step and timeout settings, command risk assessment, critical chmod/chown patterns, and a syntax-highlighted step view.
+- **ai-chat:** Enhance AI chat streaming with session handling, cleanup, reasoning content, markdown support, structured output parsing, and improved logging.
+- **storage:** Implement redb-based user data storage with JSON document updates, legacy migration improvements, and remote file reading.
+- **macos:** Add macOS configuration and platform-specific header, child window, and layout adjustments.
+- **update-dialog:** Render release notes as Markdown in the update dialog.
+
+### Changed
+
+- **app-layout:** Restructure the App component, introduce layout components, and streamline AppPanelContent panel rendering.
+- **ai-settings:** Expand AI model listing and settings, simplify file-size settings, sort grouped models, and add AI localization updates.
+- **ssh-form:** Refactor SshForm into tabs for proxy, jump host, and two-factor authentication settings.
+- **ui:** Improve AIAssistantPanel, ModelCombobox, QuickCommands, action tooltips, and thinking text styling.
+- **deps:** Add react-markdown, remark-gfm, react-syntax-highlighter, browserslist, lightningcss, and related dependency updates.
+- **codebase:** Clean up formatting, import ordering, and function signatures across multiple modules.
+
+### Fixed
+
+- **dialogs:** Add cleanup handling for dialog and alert dialog overlays.
+- **ai-assistant:** Improve truncate_preview string truncation and remove the toast notification for text selection.
+- **macos:** Correct titleBarStyle casing in the macOS configuration file.
+- **ssh-form:** Adjust SshForm formatting and dialog import ordering.
+
+### Documentation
+
+- Update configuration storage documentation for the redb-backed data model.
+- Expand documentation to include AI Assistant features and updates.
 
 ## [0.8.5] - 2026-04-28
 
+### Added
+
+- **session-sync:** Implement session synchronization support.
+- **quick-commands:** Add support for sending commands to all users from QuickCommands.
+- **release:** Add workflows to repair latest.json and release updater assets.
+
+### Changed
+
+- **ci:** Update the build-release workflow, repair asset download scripts, and release asset publishing flow.
+- **docs:** Update the homepage URL and add a documentation page link to the header menu.
+- **i18n:** Add synchronization group features and menu option strings in English and Chinese.
+
+### Fixed
+
+- **ci:** Enhance build-release workflow cache cleanup, add libudev-dev to build dependencies, and fix GITHUB_TOKEN indentation.
+- **updater:** Add Tauri updater signing key preparation and improve updater manifest generation.
+
 ## [0.8.4] - 2026-04-27
 
+### Added
+
+- **ssh:** Implement HostKeyVerifyManager for host key verification and known_hosts management.
+- **ssh:** Enhance host key verification logging and add a timeout for verification.
+
+### Changed
+
+- **i18n:** Add SSH host key verification messages in English and Chinese locales.
+
+### Fixed
+
+- **host-key-verification:** Add HostKeyVerifyDialog and integrate host key verification handling in the app.
+
+### Documentation
+
+- Update Docusaurus configuration to handle broken anchors.
+
 ## [0.8.3] - 2026-04-27
+
+### Added
+
+- **terminal:** Implement command suggestion visibility based on shell integration state and terminal mode.
+- **file-explorer:** Add a parent directory entry and update context menu behavior for smoother navigation.
+
+### Changed
+
+- **resource-monitor:** Enhance the resource monitor UI and improve performance metric formatting.
+
+### Documentation
+
+- Add CHANGELOG.md to document notable changes for version 0.8.2.
 
 ## [0.8.2] - 2026-04-23
 

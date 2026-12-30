@@ -24,6 +24,7 @@ pub(crate) struct UploadRuntime {
 struct UploadState {
     selected: HashMap<SftpDuplicateCacheKey, Option<String>>,
     entries: HashMap<Vec<u8>, UploadEntry>,
+    staged_paths: HashMap<Vec<u8>, Vec<u8>>,
     blocked: bool,
 }
 
@@ -31,12 +32,14 @@ struct UploadState {
 struct UploadEntry {
     existed: bool,
     original_handle: Option<FileAttributes>,
+    original_attributes: Option<FileAttributes>,
     directory: bool,
     planned: bool,
     // Directory size and mtime may change as this task adds children. Keep the
     // pre-attempt identity separately until all workers have stopped.
     directory_identity: Option<RemoteSnapshot>,
     checkpoint: Option<RemoteSnapshot>,
+    published: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -68,6 +71,10 @@ pub(super) struct RemoteSnapshot {
 }
 
 impl RemoteSnapshot {
+    pub(super) fn is_symlink(&self) -> bool {
+        self.link.is_some()
+    }
+
     fn matches(&self, other: &Self) -> bool {
         Fingerprint::from(&self.attrs) == Fingerprint::from(&other.attrs) && self.link == other.link
     }
@@ -117,6 +124,61 @@ impl RemoteSnapshot {
 }
 
 impl UploadRuntime {
+    pub(super) fn staged_path(&self, target: &[u8]) -> Option<Vec<u8>> {
+        self.state
+            .lock()
+            .expect("upload state lock")
+            .staged_paths
+            .get(target)
+            .cloned()
+    }
+
+    pub(super) fn remember_staged_path(&self, target: &[u8], staged: Vec<u8>) {
+        self.state
+            .lock()
+            .expect("upload state lock")
+            .staged_paths
+            .insert(target.to_vec(), staged);
+    }
+
+    pub(super) fn forget_staged_path(&self, target: &[u8]) {
+        self.state
+            .lock()
+            .expect("upload state lock")
+            .staged_paths
+            .remove(target);
+    }
+
+    pub(super) fn mark_published(&self, target: &[u8]) {
+        if let Some(entry) = self
+            .state
+            .lock()
+            .expect("upload state lock")
+            .entries
+            .get_mut(target)
+        {
+            entry.published = true;
+            entry.checkpoint = None;
+        }
+    }
+
+    pub(super) fn original_attributes(&self, target: &[u8]) -> Option<FileAttributes> {
+        self.state
+            .lock()
+            .expect("upload state lock")
+            .entries
+            .get(target)
+            .and_then(|entry| entry.original_attributes.clone())
+    }
+
+    pub(super) fn replaces_existing_target(&self, target: &[u8]) -> bool {
+        self.state
+            .lock()
+            .expect("upload state lock")
+            .entries
+            .get(target)
+            .is_some_and(|entry| entry.existed)
+    }
     pub(super) async fn require_new_file(
         &self,
         session: &SftpSession,
@@ -130,10 +192,12 @@ impl UploadRuntime {
         state.entries.entry(path.to_vec()).or_insert(UploadEntry {
             existed: false,
             original_handle: None,
+            original_attributes: None,
             directory: false,
             planned: true,
             directory_identity: None,
             checkpoint: None,
+            published: false,
         });
         Ok(())
     }
@@ -165,7 +229,7 @@ impl UploadRuntime {
             && state
                 .entries
                 .values()
-                .all(|entry| entry.planned || entry.checkpoint.is_some())
+                .all(|entry| entry.published || entry.planned || entry.checkpoint.is_some())
     }
 
     /// Validate the entire previous attempt before resolving paths or mutating
@@ -182,11 +246,12 @@ impl UploadRuntime {
         };
         let result = async {
             for (path, entry) in entries {
+                if entry.published {
+                    continue;
+                }
                 if entry.planned && entry.checkpoint.is_none() {
-                    anyhow::ensure!(
-                        read_snapshot(session, &path, control).await?.is_none(),
-                        UploadRetryUnsafe
-                    );
+                    let current = read_snapshot(session, &path, control).await?;
+                    anyhow::ensure!(current.is_none(), UploadRetryUnsafe);
                     continue;
                 }
                 let expected = entry.checkpoint.ok_or(UploadRetryUnsafe)?;
@@ -200,8 +265,13 @@ impl UploadRuntime {
         }
         .await;
         if let Err(error) = result {
-            self.block();
-            return Err(error.context(UploadRetryUnsafe));
+            // A failed read is retryable: no mutation happened during this
+            // validation pass. Only a verified mismatch or incomplete
+            // checkpoint proves that ownership is no longer safe.
+            if error.is::<UploadRetryUnsafe>() {
+                self.block();
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -226,10 +296,12 @@ impl UploadRuntime {
         state.entries.entry(path).or_insert_with(|| UploadEntry {
             existed: current.is_some() && !directory,
             original_handle: None,
+            original_attributes: current.as_ref().map(|snapshot| snapshot.attrs.clone()),
             directory,
             planned: true,
             directory_identity: directory.then(|| current.clone()).flatten(),
             checkpoint: current,
+            published: false,
         });
         Ok(())
     }
@@ -275,10 +347,12 @@ impl UploadRuntime {
             .or_insert_with(|| UploadEntry {
                 existed: current.is_some(),
                 original_handle: None,
+                original_attributes: current.as_ref().map(|snapshot| snapshot.attrs.clone()),
                 directory: false,
                 planned: true,
                 directory_identity: None,
                 checkpoint: current.clone(),
+                published: false,
             });
         anyhow::ensure!(!entry.directory, UploadRetryUnsafe);
         if let Some(expected) = &entry.checkpoint {
@@ -296,7 +370,19 @@ impl UploadRuntime {
         }
         entry.checkpoint = None;
         entry.planned = false;
+        if entry.original_attributes.is_none() {
+            entry.original_attributes = current.as_ref().map(|snapshot| snapshot.attrs.clone());
+        }
         Ok(current)
+    }
+
+    /// Only a definite OPEN rejection can restore the pre-request checkpoint.
+    /// The next attempt must still revalidate it before opening the same target.
+    pub(super) fn rejected_open(&self, path: &[u8], before: Option<&RemoteSnapshot>) {
+        let mut state = self.state.lock().expect("upload state lock");
+        let entry = state.entries.get_mut(path).expect("planned upload entry");
+        entry.checkpoint = before.cloned();
+        entry.planned = before.is_none();
     }
 
     pub(super) async fn verify_handle(
@@ -337,6 +423,23 @@ impl UploadRuntime {
             entry.original_handle = Some(handle);
         }
         Ok((current, entry.original_handle.clone()))
+    }
+
+    pub(super) async fn validate_existing_target(
+        &self,
+        session: &SftpSession,
+        path: &[u8],
+        expected: &RemoteSnapshot,
+        control: &SftpTransferControl,
+    ) -> anyhow::Result<()> {
+        let current = read_snapshot(session, path, control)
+            .await?
+            .ok_or(UploadRetryUnsafe)?;
+        if !expected.matches(&current) {
+            self.block();
+            return Err(UploadRetryUnsafe.into());
+        }
+        Ok(())
     }
 
     pub(super) async fn file_checkpoint(
@@ -411,10 +514,14 @@ impl UploadRuntime {
                     UploadEntry {
                         existed: false,
                         original_handle: None,
+                        original_attributes: current
+                            .as_ref()
+                            .map(|snapshot| snapshot.attrs.clone()),
                         directory: true,
                         planned: false,
                         directory_identity: current.clone(),
                         checkpoint: None,
+                        published: false,
                     },
                 );
             }

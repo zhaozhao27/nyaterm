@@ -131,8 +131,7 @@ pub fn note_row(
             16.,
         );
         if row.expanded {
-            chevron =
-                chevron.with_transformation(gpui::Transformation::rotate(gpui::percentage(0.25)));
+            chevron = chevron.with_transformation(gpui::Transformation::rotate(gpui::turns(0.25)));
         }
         div()
             .id(SharedString::from(format!("notes-toggle-{}", row.id)))
@@ -254,7 +253,7 @@ pub fn note_row(
                 .min_w_0()
                 .flex_1()
                 .truncate()
-                .text_size(px(12.))
+                .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                 .child(row.name),
         );
     base.into_any_element()

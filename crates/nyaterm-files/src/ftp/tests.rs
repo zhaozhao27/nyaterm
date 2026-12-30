@@ -422,6 +422,77 @@ fn custom_windows_1252_decodes_western_names() {
 }
 
 #[test]
+fn a_utf8_feat_that_lies_about_the_names_is_decoded_and_adopted() {
+    // The server advertises UTF-8 in FEAT but sends the host code page, which is
+    // what a legacy Windows or NAS FTP service does.
+    let server = FakeServer::start(
+        true,
+        true,
+        FakeLogin::PasswordRequired,
+        CharacterEncoding::Gbk,
+    );
+    let service = FtpFileService::connect_with_local_encoding(
+        server.config(FtpFilenameEncodingMode::Auto),
+        FtpLogin::anonymous(""),
+        CharacterEncoding::Utf8,
+    )
+    .expect("connect to fake FTP server");
+
+    assert_eq!(
+        service.encoding(),
+        CharacterEncoding::Utf8,
+        "FEAT still decides the first guess"
+    );
+    let entries = service.list_dir("/").expect("list root despite the guess");
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sub", "café.txt"]
+    );
+    assert_eq!(
+        service.encoding(),
+        CharacterEncoding::Gbk,
+        "the listing proves the real encoding and it governs commands afterwards"
+    );
+    assert!(
+        server
+            .commands()
+            .iter()
+            .any(|command| command.eq_ignore_ascii_case("OPTS UTF8 OFF")),
+        "the connection is told to stop sending UTF-8: {:?}",
+        server.commands()
+    );
+}
+
+#[test]
+fn a_forced_encoding_is_never_second_guessed() {
+    let server = FakeServer::start(
+        false,
+        true,
+        FakeLogin::PasswordRequired,
+        CharacterEncoding::Gbk,
+    );
+    let mut config = server.config(FtpFilenameEncodingMode::Custom);
+    config.filename_encoding = "UTF-8".to_string();
+    let service = FtpFileService::connect_with_local_encoding(
+        config,
+        FtpLogin::anonymous(""),
+        CharacterEncoding::Utf8,
+    )
+    .expect("connect to fake FTP server");
+
+    assert_eq!(service.encoding(), CharacterEncoding::Utf8);
+    assert_eq!(
+        service.list_dir("/").unwrap_err(),
+        FtpError::UnsupportedEncoding,
+        "an explicit choice has to keep failing loudly"
+    );
+    assert_eq!(service.encoding(), CharacterEncoding::Utf8);
+}
+
+#[test]
 fn list_falls_back_when_mlsd_is_rejected() {
     let server = FakeServer::start(
         false,
@@ -1616,6 +1687,17 @@ fn rejected_private_staging_permissions_prevent_reading_remote_contents() {
             .any(|command| command.starts_with("RETR "))
     );
     assert_eq!(adb.device.lock().unwrap().sends, 0);
+}
+
+#[test]
+fn ftp_probe_returns_only_the_prefix_and_preserves_the_total_size() {
+    let ftp = TreeServer::start(vec![("/file", FakeNode::File(vec![42; 32000]))]);
+    let browser = FileBrowserService::Ftp(Arc::new(connect_tree(&ftp)));
+    let sample = browser
+        .read_file_prefix_path(&RemoteFilePath::new("/file"), &SftpTransferControl::new())
+        .unwrap();
+    assert_eq!(sample.size, 32000);
+    assert_eq!(sample.prefix, vec![42; 8192]);
 }
 
 #[test]

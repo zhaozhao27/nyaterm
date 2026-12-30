@@ -1,6 +1,7 @@
 use crate::sftp::{
-    RemoteBinaryFile, RemoteFilePath, SftpAttributeUpdate, SftpFileEntry, SftpFileProperties,
-    SftpFileType, SftpRemoteTextFile, SftpService, SftpTransferControl, SftpWriteTextResult,
+    RemoteBinaryFile, RemoteFilePath, RemoteFilePrefix, SftpAttributeUpdate, SftpFileEntry,
+    SftpFileProperties, SftpFileType, SftpRemoteTextFile, SftpService, SftpTransferControl,
+    SftpWriteTextResult,
 };
 use crate::sftp_transfer_types::{
     SftpDuplicateDecision, SftpDuplicatePolicy, SftpDuplicateRequest, SftpPathTransferOptions,
@@ -145,9 +146,66 @@ pub trait RemoteFileBackendPreferenceStore: Send + Sync {
 pub struct RemoteFileService {
     config: SshSessionConfig,
     multiplex: Option<SshMultiplexHandle>,
-    sftp_service: SftpService,
+    sftp: Arc<Mutex<SftpRoute>>,
     preference_store: Option<Arc<dyn RemoteFileBackendPreferenceStore>>,
     selected: Arc<Mutex<Option<RemoteFileBackendKind>>>,
+}
+
+/// Where this session's SFTP channels come from.
+///
+/// A cheap network device answers `host key` … `SSH_MSG_CHANNEL_OPEN_FAILURE
+/// (administratively prohibited)` to every channel opened on an existing
+/// connection, so an SSH tab that is already running a shell cannot also host a
+/// file browser. Such a device still lets a *separate* connection open the SFTP
+/// subsystem — that is how WinSCP and FileZilla reach it while NyaTerm holds the
+/// terminal session. When the probe sees that refusal, the browser moves to a
+/// connection of its own instead of reporting that the device has no files.
+struct SftpRoute {
+    /// Service bound to the session's own SSH connection.
+    primary: SftpService,
+    /// The service the file browser currently uses.
+    active: SftpService,
+    /// Dedicated connection opened because the session's own connection refuses
+    /// further channels. Created on demand and kept for the session's lifetime.
+    companion: Option<SftpService>,
+    /// Set once the companion could not serve files either, so a device that
+    /// refuses SFTP outright is not dialed again on every probe.
+    companion_failed: bool,
+}
+
+impl SftpRoute {
+    fn new(service: SftpService) -> Self {
+        Self {
+            primary: service.clone(),
+            active: service,
+            companion: None,
+            companion_failed: false,
+        }
+    }
+}
+
+/// Whether a channel open failed because the server forbids more channels on
+/// that connection, which is the one case a separate connection can fix.
+fn channel_open_refused(error: &anyhow::Error) -> bool {
+    let text = error.to_string();
+    // russh renders the disconnect reason in `Debug` form, hence the exact name.
+    text.contains("AdministrativelyProhibited") || text.contains("administratively prohibited")
+}
+
+/// Why a second connection cannot be authenticated without asking the user, if
+/// it cannot.
+fn companion_auth_blocker(config: &SshSessionConfig) -> Option<&'static str> {
+    if config.runtime_mode == nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp {
+        return Some("the session itself is the file connection");
+    }
+    if config.auto_fill_otp || config.otp_id.is_some() {
+        return Some("a second connection would need another one-time code");
+    }
+    let reusable_auth = config.password.is_some() || config.key_auth.is_some() || config.agent_auth;
+    if !reusable_auth {
+        return Some("no credential can authenticate a second connection");
+    }
+    None
 }
 
 impl std::fmt::Debug for RemoteFileService {
@@ -164,7 +222,7 @@ impl RemoteFileService {
     #[cfg(test)]
     pub(crate) fn with_test_sftp(sftp_service: SftpService) -> Self {
         Self {
-            sftp_service,
+            sftp: Arc::new(Mutex::new(SftpRoute::new(sftp_service))),
             selected: Arc::new(Mutex::new(Some(RemoteFileBackendKind::Sftp))),
             ..Self::new(SshSessionConfig::default())
         }
@@ -177,14 +235,29 @@ impl RemoteFileService {
     ) -> anyhow::Result<Self> {
         let sftp_service = SftpService::with_sudo(config.clone(), multiplex.clone(), lease)?;
         let mut service = Self::from_parts(config, Some(multiplex), None);
-        service.sftp_service = sftp_service;
+        service.sftp = Arc::new(Mutex::new(SftpRoute::new(sftp_service)));
         *service.selected.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(RemoteFileBackendKind::Sftp);
         Ok(service)
     }
 
+    /// The SFTP service in use, which is the companion connection once the
+    /// session's own connection has refused to host a channel.
+    fn sftp(&self) -> SftpService {
+        self.sftp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active
+            .clone()
+    }
+
+    /// A clone of the sudo authorization the current service works under.
+    fn sudo_lease(&self) -> Option<crate::sftp::sudo::SftpSudoLease> {
+        self.sftp().sudo_lease().cloned()
+    }
+
     pub fn access_mode(&self) -> crate::sftp::sudo::FileAccessMode {
-        if self.sftp_service.sudo_lease().is_some() {
+        if self.sudo_lease().is_some() {
             crate::sftp::sudo::FileAccessMode::SudoRoot
         } else {
             crate::sftp::sudo::FileAccessMode::LoginUser
@@ -192,17 +265,12 @@ impl RemoteFileService {
     }
 
     pub fn authorization_is_valid(&self) -> bool {
-        self.sftp_service
-            .sudo_lease()
-            .is_none_or(|lease| !lease.is_revoked())
+        self.sudo_lease().is_none_or(|lease| !lease.is_revoked())
     }
 
     pub fn same_execution_identity(&self, other: &Self) -> bool {
-        match (
-            self.sftp_service.sudo_lease(),
-            other.sftp_service.sudo_lease(),
-        ) {
-            (Some(left), Some(right)) => left.same_authorization(right),
+        match (self.sudo_lease(), other.sudo_lease()) {
+            (Some(left), Some(right)) => left.same_authorization(&right),
             (None, None) => self.endpoint_key() == other.endpoint_key(),
             _ => false,
         }
@@ -293,7 +361,7 @@ impl RemoteFileService {
         mode: Option<u32>,
     ) -> anyhow::Result<()> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.create_dir_remote_path(path, mode),
+            RemoteFileBackendKind::Sftp => self.sftp().create_dir_remote_path(path, mode),
             _ => {
                 self.require_display_path(path)?;
                 self.create_dir_path(&path.display_path, mode)
@@ -307,7 +375,7 @@ impl RemoteFileService {
         mode: Option<u32>,
     ) -> anyhow::Result<()> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.create_file_remote_path(path, mode),
+            RemoteFileBackendKind::Sftp => self.sftp().create_file_remote_path(path, mode),
             kind => {
                 self.require_display_path(path)?;
                 let path = shell_quote_path(&path.display_path);
@@ -355,7 +423,7 @@ impl RemoteFileService {
         Self {
             config,
             multiplex,
-            sftp_service,
+            sftp: Arc::new(Mutex::new(SftpRoute::new(sftp_service))),
             preference_store,
             selected: Arc::new(Mutex::new(None)),
         }
@@ -376,7 +444,7 @@ impl RemoteFileService {
     }
 
     fn backend(&self) -> anyhow::Result<RemoteFileBackendKind> {
-        if let Some(lease) = self.sftp_service.sudo_lease() {
+        if let Some(lease) = self.sudo_lease() {
             lease.check()?;
             return Ok(RemoteFileBackendKind::Sftp);
         }
@@ -386,6 +454,14 @@ impl RemoteFileService {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(backend) = *selected {
             return Ok(backend);
+        }
+        // A file-only SSH session has no shell at all: probing a shell backend
+        // would surface the restricted account's rejection in place of the file
+        // manager, so the SFTP subsystem is the only candidate.
+        if self.config.runtime_mode == nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp {
+            self.probe(RemoteFileBackendKind::Sftp)?;
+            *selected = Some(RemoteFileBackendKind::Sftp);
+            return Ok(RemoteFileBackendKind::Sftp);
         }
 
         let endpoint_key = self.endpoint_key();
@@ -458,25 +534,109 @@ impl RemoteFileService {
 
     fn probe(&self, backend: RemoteFileBackendKind) -> anyhow::Result<()> {
         match backend {
-            RemoteFileBackendKind::Sftp => self.sftp()?.list_dir(".").map(|_| ()),
+            RemoteFileBackendKind::Sftp => self.probe_sftp(),
             kind => self.shell(kind).probe(),
         }
+    }
+
+    /// List the login directory, moving to a companion connection when this
+    /// session's own SSH connection refuses to host another channel.
+    fn probe_sftp(&self) -> anyhow::Result<()> {
+        match self.sftp().list_dir(".") {
+            Ok(_) => Ok(()),
+            Err(refused) => {
+                let Some(companion) = self.companion_for(&refused) else {
+                    return Err(refused);
+                };
+                match companion.list_dir(".") {
+                    Ok(_) => Ok(()),
+                    Err(error) => {
+                        // The companion is not the answer either: go back to the
+                        // session's own service and stop dialing it.
+                        self.abandon_companion();
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The companion service to probe next, when the refusal is one a separate
+    /// connection can fix.
+    ///
+    /// Everything that would need the user is excluded here, because nothing on
+    /// this path can ask them.
+    fn companion_for(&self, refused: &anyhow::Error) -> Option<SftpService> {
+        let endpoint = self.endpoint_key();
+        if !channel_open_refused(refused) {
+            return None;
+        }
+        if let Some(reason) = self.companion_blocker() {
+            tracing::warn!(
+                endpoint = %endpoint,
+                stage = "sftp_companion_blocked",
+                reason,
+                "a dedicated file connection is not possible for this session"
+            );
+            return None;
+        }
+        let mut route = self
+            .sftp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if route.companion_failed {
+            return None;
+        }
+        if route.companion.is_none() {
+            tracing::info!(
+                endpoint = %endpoint,
+                stage = "sftp_companion",
+                error = %refused,
+                "this connection refuses an extra channel; files move to a dedicated one"
+            );
+            route.companion = Some(SftpService::for_companion_connection(self.config.clone()));
+        }
+        // The companion is the only service left to try, so make it the active
+        // one before probing it.
+        let companion = route
+            .companion
+            .as_ref()
+            .expect("companion created above")
+            .clone();
+        route.active = companion.clone();
+        Some(companion)
+    }
+
+    /// Drop the companion for the rest of the session, so a device that refuses
+    /// SFTP outright is not dialed again and the reported error stays its own.
+    fn abandon_companion(&self) {
+        let mut route = self
+            .sftp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        route.companion_failed = true;
+        route.active = route.primary.clone();
+    }
+
+    /// Why a companion connection cannot be opened without asking the user, if it
+    /// cannot.
+    fn companion_blocker(&self) -> Option<&'static str> {
+        if self.multiplex.is_none() {
+            return Some("files already use a connection of their own");
+        }
+        companion_auth_blocker(&self.config)
     }
 
     #[cfg(test)]
     pub(crate) fn with_test_export_service(sftp_service: SftpService) -> Self {
         let mut service = Self::new(SshSessionConfig::default());
-        service.sftp_service = sftp_service;
+        service.sftp = Arc::new(Mutex::new(SftpRoute::new(sftp_service)));
         *service.selected.lock().unwrap() = Some(RemoteFileBackendKind::Sftp);
         service
     }
 
     pub(crate) fn export_sftp_service(&self) -> SftpService {
-        self.sftp_service.clone()
-    }
-
-    fn sftp(&self) -> anyhow::Result<SftpService> {
-        Ok(self.sftp_service.clone())
+        self.sftp()
     }
 
     fn shell(&self, kind: RemoteFileBackendKind) -> ShellRemote {
@@ -501,7 +661,7 @@ impl RemoteFileService {
             .ok_or_else(|| anyhow::anyhow!("file source unavailable"))?;
         if kind == RemoteFileBackendKind::Sftp {
             return self
-                .sftp_service
+                .sftp()
                 .list_completion_directory(path, limits, control, deadline);
         }
         self.require_display_path(path)?;
@@ -575,7 +735,7 @@ impl RemoteFileService {
             .ok_or_else(|| anyhow::anyhow!("file source unavailable"))?;
         if kind == RemoteFileBackendKind::Sftp {
             return self
-                .sftp_service
+                .sftp()
                 .completion_target_is_directory(path, control, deadline);
         }
         self.require_display_path(path)?;
@@ -603,7 +763,7 @@ impl RemoteFileService {
                 .is_none_or(|kind| kind == RemoteFileBackendKind::Sftp),
             "lightweight listing requires SFTP"
         );
-        self.sftp_service
+        self.sftp()
             .list_directory_lightweight(path, limits, control, deadline)
     }
 
@@ -618,14 +778,32 @@ impl RemoteFileService {
                 .is_none_or(|kind| kind == RemoteFileBackendKind::Sftp),
             "directory target probing requires SFTP"
         );
-        self.sftp_service
+        self.sftp()
             .probe_directory_targets(paths, control, deadline)
     }
 
     pub fn home_dir(&self) -> anyhow::Result<String> {
         let backend = self.backend()?;
-        let output = self.shell(backend).exec_ok("printf '%s' \"$HOME\"", None)?;
-        Ok(String::from_utf8(output)?.trim().to_string())
+        if backend == RemoteFileBackendKind::Sftp {
+            // SFTP-only accounts frequently run a restricted shell that fails
+            // every command with its own message, so the login directory comes
+            // from the server's REALPATH instead of `$HOME`.
+            return match self.sftp().canonicalize_path(".") {
+                Ok(dir) if !dir.trim().is_empty() => Ok(dir),
+                Ok(_) => Ok("/".to_string()),
+                Err(error) => {
+                    tracing::warn!(%error, "SFTP home directory is unknown; starting at /");
+                    Ok("/".to_string())
+                }
+            };
+        }
+        match self.shell(backend).exec_ok("printf '%s' \"$HOME\"", None) {
+            Ok(output) => Ok(String::from_utf8(output)?.trim().to_string()),
+            // A server without a command channel (file-only SSH server) still
+            // has a root, and its SFTP root is the only start we can know.
+            Err(error) if error.is::<shell::CommandChannelRefused>() => Ok("/".to_string()),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn list_dir(&self, path: impl AsRef<str>) -> anyhow::Result<Vec<SftpFileEntry>> {
@@ -641,7 +819,7 @@ impl RemoteFileService {
         use crate::file_browser::browse::BrowseEvent;
         control.check_cancelled()?;
         if self.backend()? == RemoteFileBackendKind::Sftp {
-            return self.sftp()?.browse_directory(path, control, sink);
+            return self.sftp().browse_directory(path, control, sink);
         }
         let entries = self.list_dir_path(path)?;
         control.check_cancelled()?;
@@ -666,7 +844,7 @@ impl RemoteFileService {
 
     pub fn list_dir_path(&self, path: &RemoteFilePath) -> anyhow::Result<Vec<SftpFileEntry>> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.list_dir_path(path),
+            RemoteFileBackendKind::Sftp => self.sftp().list_dir_path(path),
             kind => {
                 self.require_display_path(path)?;
                 list_shell_dir(&self.shell(kind), path, kind)
@@ -683,7 +861,7 @@ impl RemoteFileService {
         path: &RemoteFilePath,
     ) -> anyhow::Result<SftpFileProperties> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.remote_file_properties(path),
+            RemoteFileBackendKind::Sftp => self.sftp().remote_file_properties(path),
             kind => {
                 let shell = self.shell(kind);
                 self.require_display_path(path)?;
@@ -702,9 +880,20 @@ impl RemoteFileService {
         }
     }
 
+    pub fn list_sftp_identities(
+        &self,
+        database: &'static str,
+    ) -> anyhow::Result<Vec<crate::sftp::SftpRemoteIdentity>> {
+        anyhow::ensure!(
+            self.backend()? == RemoteFileBackendKind::Sftp,
+            "remote identity catalogs require SFTP"
+        );
+        self.sftp().list_remote_identities(database)
+    }
+
     pub fn create_dir_path(&self, path: impl AsRef<str>, mode: Option<u32>) -> anyhow::Result<()> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.create_dir_path(path, mode),
+            RemoteFileBackendKind::Sftp => self.sftp().create_dir_path(path, mode),
             kind => {
                 let path = shell_quote_path(path.as_ref());
                 let mode = mode.map_or(String::new(), |mode| format!(" && chmod {mode:o} {path}"));
@@ -717,7 +906,7 @@ impl RemoteFileService {
 
     pub fn create_file_path(&self, path: impl AsRef<str>, mode: Option<u32>) -> anyhow::Result<()> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.create_file_path(path, mode),
+            RemoteFileBackendKind::Sftp => self.sftp().create_file_path(path, mode),
             kind => {
                 let path = shell_quote_path(path.as_ref());
                 let mode = mode.map_or(String::new(), |mode| format!(" && chmod {mode:o} {path}"));
@@ -734,7 +923,7 @@ impl RemoteFileService {
         target_path: impl AsRef<str>,
     ) -> anyhow::Result<()> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.create_symlink_path(link_path, target_path),
+            RemoteFileBackendKind::Sftp => self.sftp().create_symlink_path(link_path, target_path),
             kind => {
                 self.shell(kind).exec_ok(
                     format!(
@@ -756,7 +945,7 @@ impl RemoteFileService {
     pub fn delete_remote_path(&self, path: &RemoteFilePath) -> anyhow::Result<()> {
         ensure_safe_delete_target(&path.display_path)?;
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.delete_remote_path(path),
+            RemoteFileBackendKind::Sftp => self.sftp().delete_remote_path(path),
             kind => {
                 self.shell(kind).exec_ok(
                     {
@@ -787,7 +976,7 @@ impl RemoteFileService {
         new_path: &RemoteFilePath,
     ) -> anyhow::Result<()> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.rename_remote_paths(old_path, new_path),
+            RemoteFileBackendKind::Sftp => self.sftp().rename_remote_paths(old_path, new_path),
             kind => {
                 self.require_display_path(old_path)?;
                 self.require_display_path(new_path)?;
@@ -812,7 +1001,7 @@ impl RemoteFileService {
         match self.backend()? {
             // SFTP v3 RENAME must fail when newpath exists. Do not use the
             // posix-rename extension, which permits replacement.
-            RemoteFileBackendKind::Sftp => self.sftp()?.rename_remote_paths(source, destination),
+            RemoteFileBackendKind::Sftp => self.sftp().rename_remote_paths(source, destination),
             kind => {
                 self.require_display_path(source)?;
                 self.require_display_path(destination)?;
@@ -830,7 +1019,7 @@ impl RemoteFileService {
         modified: u32,
     ) -> anyhow::Result<()> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.set_modified_remote_path(path, modified),
+            RemoteFileBackendKind::Sftp => self.sftp().set_modified_remote_path(path, modified),
             kind => {
                 self.require_display_path(path)?;
                 self.shell(kind).exec_ok(
@@ -863,7 +1052,7 @@ impl RemoteFileService {
         update: SftpAttributeUpdate,
     ) -> anyhow::Result<()> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.update_remote_path_attributes(path, update),
+            RemoteFileBackendKind::Sftp => self.sftp().update_remote_path_attributes(path, update),
             kind => {
                 let shell = self.shell(kind);
                 if let Some(target) = update.symlink_target.as_deref() {
@@ -906,7 +1095,7 @@ impl RemoteFileService {
         max_bytes: u64,
     ) -> anyhow::Result<SftpRemoteTextFile> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.read_text_file_path(path, max_bytes),
+            RemoteFileBackendKind::Sftp => self.sftp().read_text_file_path(path, max_bytes),
             kind => {
                 let properties = shell_properties(&self.shell(kind), path)?;
                 if properties.is_directory() {
@@ -938,7 +1127,7 @@ impl RemoteFileService {
         max_bytes: u64,
     ) -> anyhow::Result<RemoteTextDocument> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.read_text_document_path(path, max_bytes),
+            RemoteFileBackendKind::Sftp => self.sftp().read_text_document_path(path, max_bytes),
             kind => read_shell_text_document(&self.shell(kind), path, max_bytes),
         }
     }
@@ -949,7 +1138,7 @@ impl RemoteFileService {
         max_bytes: u64,
     ) -> anyhow::Result<crate::text_document::ByteDocument> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.read_document_bytes(path, max_bytes),
+            RemoteFileBackendKind::Sftp => self.sftp().read_document_bytes(path, max_bytes),
             kind => read_shell_document_bytes(&self.shell(kind), path, max_bytes),
         }
     }
@@ -972,7 +1161,7 @@ impl RemoteFileService {
         if self.backend()? != RemoteFileBackendKind::Sftp {
             anyhow::bail!("Binary chunk access requires SFTP");
         }
-        self.sftp()?.read_chunk(path, offset, length, cancelled)
+        self.sftp().read_chunk(path, offset, length, cancelled)
     }
 
     pub fn write_chunk(
@@ -985,7 +1174,7 @@ impl RemoteFileService {
         if self.backend()? != RemoteFileBackendKind::Sftp {
             anyhow::bail!("Binary chunk access requires SFTP");
         }
-        self.sftp()?.write_chunk(path, offset, bytes, cancelled)
+        self.sftp().write_chunk(path, offset, bytes, cancelled)
     }
 
     pub fn read_file_bytes_path(
@@ -994,7 +1183,7 @@ impl RemoteFileService {
         max_bytes: u64,
     ) -> anyhow::Result<RemoteBinaryFile> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.read_file_bytes_path(path, max_bytes),
+            RemoteFileBackendKind::Sftp => self.sftp().read_file_bytes_path(path, max_bytes),
             kind => {
                 let properties = shell_properties(&self.shell(kind), path)?;
                 if properties.is_directory() {
@@ -1011,6 +1200,48 @@ impl RemoteFileService {
                     size: content_bytes.len() as u64,
                     content_bytes,
                     modified_at: u64::from(properties.modified_at.unwrap_or(0)),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn read_file_prefix_path(
+        &self,
+        path: &RemoteFilePath,
+        max_bytes: u64,
+        control: &SftpTransferControl,
+    ) -> anyhow::Result<RemoteFilePrefix> {
+        match self.backend()? {
+            RemoteFileBackendKind::Sftp => {
+                self.sftp()
+                    .read_file_prefix_path(path, max_bytes, control.clone())
+            }
+            kind => {
+                let shell = self.shell(kind);
+                let properties = shell_properties_with_follow(&shell, path, true)?;
+                anyhow::ensure!(
+                    properties.file_type == SftpFileType::File,
+                    "not a regular file"
+                );
+                let size = properties
+                    .size
+                    .ok_or_else(|| anyhow::anyhow!("missing file size"))?;
+                // Limit both the POSIX read and the channel output (including dd diagnostics).
+                let (output, complete) = shell.exec_completion(
+                    shell::download_command(&path.display_path, Some(max_bytes)),
+                    max_bytes as usize + 1024,
+                    None,
+                    control.clone(),
+                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                )?;
+                anyhow::ensure!(
+                    complete && output.exit_status == Some(0),
+                    "file probe failed"
+                );
+                Ok(RemoteFilePrefix {
+                    prefix: output.stdout,
+                    size,
+                    modified_at: properties.modified_at.map(u64::from),
                 })
             }
         }
@@ -1037,7 +1268,7 @@ impl RemoteFileService {
         force: bool,
     ) -> anyhow::Result<SftpWriteTextResult> {
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.write_text_file_path(
+            RemoteFileBackendKind::Sftp => self.sftp().write_text_file_path(
                 path,
                 content,
                 expected_modified_at,
@@ -1078,7 +1309,7 @@ impl RemoteFileService {
         let expected_revision = if force { None } else { expected_revision };
         match self.backend()? {
             RemoteFileBackendKind::Sftp => {
-                self.sftp()?
+                self.sftp()
                     .write_document_bytes(path, content, expected_revision.cloned(), force)
             }
             kind => write_shell_document_bytes(
@@ -1096,37 +1327,17 @@ impl RemoteFileService {
         remote_path: impl AsRef<str>,
         local_path: impl Into<PathBuf>,
     ) -> anyhow::Result<SftpTransferSummary> {
-        let remote_path = remote_path.as_ref().to_string();
-        let local_path = local_path.into();
-        match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.download_file(&remote_path, local_path),
-            kind => {
-                let download_root = crate::download_path::root_for_target(&local_path);
-                let properties = shell_download_properties(
-                    &self.shell(kind),
-                    &RemoteFilePath::new(&remote_path),
-                    None,
-                )?;
-                ensure_supported_download_source(properties.file_type)?;
-                let bytes = self
-                    .shell(kind)
-                    .exec_ok(shell::download_command(&remote_path, properties.size), None)?;
-                anyhow::ensure!(
-                    properties
-                        .size
-                        .is_none_or(|size| size == bytes.len() as u64),
-                    crate::file_browser::FileTransferEntryError::SourceChanged
-                );
-                crate::download_path::TransferDownload::write(download_root, &local_path, &bytes)?;
-                Ok(SftpTransferSummary {
-                    retained_backups: Vec::new(),
-                    remote_path,
-                    local_path,
-                    bytes: bytes.len() as u64,
-                    skipped: false,
-                })
-            }
-        }
+        // Use the streaming path for shell backends as well as SFTP. The old
+        // implementation collected the entire remote file in a `Vec<u8>`
+        // before writing it, which made a perfectly valid large download an
+        // avoidable memory spike.
+        self.download_remote_file_with_progress_and_control_options(
+            &RemoteFilePath::new(remote_path.as_ref()),
+            local_path,
+            SftpTransferControl::new(),
+            SftpTransferOptions::default(),
+            |_| {},
+        )
     }
 
     pub fn download_file_with_progress_and_control_options<F>(
@@ -1164,7 +1375,7 @@ impl RemoteFileService {
         let local_path = local_path.into();
         match self.backend()? {
             RemoteFileBackendKind::Sftp => self
-                .sftp()?
+                .sftp()
                 .download_remote_file_with_progress_and_control_options(
                     &remote_path,
                     local_path,
@@ -1190,6 +1401,7 @@ impl RemoteFileService {
                     progress,
                     download_root,
                     &options,
+                    Some(properties),
                 )?;
                 Ok(SftpTransferSummary {
                     retained_backups: Vec::new(),
@@ -1237,7 +1449,7 @@ impl RemoteFileService {
         let local_path = local_path.into();
         match self.backend()? {
             RemoteFileBackendKind::Sftp => self
-                .sftp()?
+                .sftp()
                 .download_remote_path_with_progress_and_path_options(
                     &remote_path,
                     local_path,
@@ -1277,6 +1489,7 @@ impl RemoteFileService {
                     progress,
                     download_root,
                     options.transfer_options(),
+                    Some(properties),
                 )?;
                 Ok(SftpTransferSummary {
                     retained_backups: Vec::new(),
@@ -1302,8 +1515,31 @@ impl RemoteFileService {
         F: FnMut(SftpTransferProgress) + Send + 'static,
     {
         control.check_cancelled()?;
-        self.sftp()?
+        self.sftp()
             .download_to_destination(remote_path, destination, control, options, progress)
+    }
+
+    /// Upload one regular file over SFTP, returning the selected non-conflicting path.
+    pub fn upload_sftp_file_renaming_duplicates<F>(
+        &self,
+        local_path: PathBuf,
+        remote_path: &str,
+        control: SftpTransferControl,
+        options: SftpTransferOptions,
+        progress: F,
+    ) -> anyhow::Result<SftpTransferSummary>
+    where
+        F: FnMut(SftpTransferProgress) + Send + 'static,
+    {
+        control.check_cancelled()?;
+        self.sftp().upload_path_impl(
+            local_path,
+            remote_path,
+            control,
+            SftpPathTransferOptions::new(SftpDuplicatePolicy::Rename, None, options),
+            false,
+            progress,
+        )
     }
 
     /// Explicit SFTP upload; no shell fallback can weaken exclusive-creation semantics.
@@ -1322,7 +1558,7 @@ impl RemoteFileService {
         // This API explicitly requires SFTP. Backend discovery would perform
         // unrelated, non-cancellable directory/shell probes before the upload.
         control.check_cancelled()?;
-        self.sftp()?.upload_file_with_overwrite_policy(
+        self.sftp().upload_file_with_overwrite_policy(
             local_path,
             remote_path,
             control,
@@ -1346,7 +1582,7 @@ impl RemoteFileService {
         F: FnMut(SftpTransferProgress) + Send + 'static,
     {
         control.check_cancelled()?;
-        self.sftp()?.upload_source_with_overwrite_policy(
+        self.sftp().upload_source_with_overwrite_policy(
             source,
             remote_path,
             control,
@@ -1364,7 +1600,7 @@ impl RemoteFileService {
         let local_path = local_path.into();
         let remote_path = remote_path.as_ref().to_string();
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.upload_file(local_path, &remote_path),
+            RemoteFileBackendKind::Sftp => self.sftp().upload_file(local_path, &remote_path),
             kind => {
                 let bytes = self.shell(kind).upload_stream(
                     &local_path,
@@ -1399,7 +1635,7 @@ impl RemoteFileService {
         let remote_path = remote_path.as_ref().to_string();
         match self.backend()? {
             RemoteFileBackendKind::Sftp => {
-                self.sftp()?.upload_file_with_progress_and_control_options(
+                self.sftp().upload_file_with_progress_and_control_options(
                     local_path,
                     remote_path,
                     control,
@@ -1449,7 +1685,7 @@ impl RemoteFileService {
         }
         match self.backend()? {
             RemoteFileBackendKind::Sftp => self
-                .sftp()?
+                .sftp()
                 .upload_remote_file_with_progress_and_control_options(
                     local_path,
                     remote_path,
@@ -1500,7 +1736,7 @@ impl RemoteFileService {
         options.default_file_mode = None;
         match self.backend()? {
             RemoteFileBackendKind::Sftp => self
-                .sftp()?
+                .sftp()
                 .upload_remote_file_with_progress_and_control_options(
                     local_path,
                     remote_path,
@@ -1509,31 +1745,18 @@ impl RemoteFileService {
                     progress,
                 ),
             kind => {
-                control.wait_if_paused_blocking()?;
                 let shell = self.shell(kind);
-                let bytes = fs::read(&local_path)?;
-                let properties = shell_file_properties(&shell, remote_path)?;
-                anyhow::ensure!(
-                    properties.file_type == SftpFileType::File,
-                    "External edit sync requires an existing regular file"
-                );
-                let temporary = format!(
-                    "{}.nyaterm-edit-{}",
-                    remote_path.display_path,
-                    uuid::Uuid::new_v4().simple()
-                );
-                let command = shell_file_upload_command(
-                    &properties,
-                    &temporary,
+                // Use the streaming transfer path so an external edit does not
+                // duplicate the entire file in memory before sending it. The
+                // shell helper still verifies the existing regular-file target
+                // and preserves its ownership and mode during replacement.
+                let byte_count = shell.upload_stream(
+                    &local_path,
                     &remote_path.display_path,
-                    bytes.len(),
+                    control,
+                    &options,
+                    |_| {},
                 )?;
-                control.wait_if_paused_blocking()?;
-                let byte_count = bytes.len() as u64;
-                if let Err(error) = shell.exec_ok(command, Some(bytes)) {
-                    let _ = shell.exec(format!("rm -f -- {}", shell_quote(&temporary)), None);
-                    return Err(error);
-                }
                 let summary = SftpTransferSummary {
                     retained_backups: Vec::new(),
                     remote_path: remote_path.display_path.clone(),
@@ -1569,7 +1792,7 @@ impl RemoteFileService {
         let local_path = local_path.into();
         let remote_path = remote_path.as_ref().to_string();
         match self.backend()? {
-            RemoteFileBackendKind::Sftp => self.sftp()?.upload_path_with_progress_and_path_options(
+            RemoteFileBackendKind::Sftp => self.sftp().upload_path_with_progress_and_path_options(
                 local_path,
                 remote_path,
                 control,
@@ -1892,9 +2115,9 @@ impl FileCopyRequest {
                 if source.backend()? == RemoteFileBackendKind::Sftp
                     && destination.backend()? == RemoteFileBackendKind::Sftp
                 {
-                    let bytes = source.sftp()?.copy_remote_path_to(
+                    let bytes = source.sftp().copy_remote_path_to(
                         &source_path,
-                        &destination.sftp()?,
+                        &destination.sftp(),
                         &target,
                         control,
                         options.transfer_options().clone(),
@@ -2203,19 +2426,27 @@ fn download_shell_path<F>(
     progress: F,
     download_root: &Path,
     options: &SftpTransferOptions,
+    initial_properties: Option<SftpFileProperties>,
 ) -> anyhow::Result<u64>
 where
     F: FnMut(SftpTransferProgress) + Send + 'static,
 {
     let shell = service.shell(kind);
     let callback = Arc::new(Mutex::new(progress));
-    let mut pending = vec![(remote_path.to_string(), local_path.to_path_buf())];
+    let mut pending = vec![(
+        remote_path.to_string(),
+        local_path.to_path_buf(),
+        initial_properties,
+    )];
     let mut bytes = 0_u64;
     let mut completed = 0_u64;
-    while let Some((remote, local)) = pending.pop() {
+    while let Some((remote, local, initial_properties)) = pending.pop() {
         control.wait_if_paused_blocking()?;
         crate::download_path::ensure_no_symlink(download_root, &local)?;
-        let properties = shell_download_properties(&shell, &RemoteFilePath::new(&remote), None)?;
+        let properties = match initial_properties {
+            Some(properties) => properties,
+            None => shell_download_properties(&shell, &RemoteFilePath::new(&remote), None)?,
+        };
         ensure_supported_download_source(properties.file_type)?;
         if properties.is_directory() {
             fs::create_dir_all(&local)?;
@@ -2238,7 +2469,7 @@ where
                     continue;
                 }
                 ensure_unique_download_name(&mut target_keys, &entry.name)?;
-                pending.push((entry.path, local.join(entry.name)));
+                pending.push((entry.path, local.join(entry.name), None));
             }
         } else {
             if let Some(parent) = local.parent() {
@@ -3140,7 +3371,56 @@ mod tests {
     use crate::sftp_transfer_types::{
         SftpDuplicatePolicy, SftpPathTransferOptions, SftpTransferOptions,
     };
+    use nyaterm_core::models::ssh_runtime::SshRuntimeMode;
     use std::convert::Infallible;
+
+    #[test]
+    fn a_refused_channel_open_is_the_only_error_a_companion_can_fix() {
+        let refused = anyhow::anyhow!("Failed to open channel (AdministrativelyProhibited)");
+        assert!(super::channel_open_refused(&refused));
+
+        let timed_out = anyhow::anyhow!("timed out waiting for the SFTP subsystem");
+        assert!(!super::channel_open_refused(&timed_out));
+        let denied = anyhow::anyhow!("Permission denied (publickey)");
+        assert!(!super::channel_open_refused(&denied));
+    }
+
+    #[test]
+    fn a_companion_connection_needs_a_credential_the_user_does_not_repeat() {
+        let password_auth = nyaterm_transport::SshSessionConfig {
+            username: "admin".into(),
+            password: Some("secret".into()),
+            ..nyaterm_transport::SshSessionConfig::default()
+        };
+        assert_eq!(super::companion_auth_blocker(&password_auth), None);
+
+        let mut otp = password_auth.clone();
+        otp.auto_fill_otp = true;
+        assert_eq!(
+            super::companion_auth_blocker(&otp),
+            Some("a second connection would need another one-time code")
+        );
+
+        let no_credential = nyaterm_transport::SshSessionConfig {
+            username: "admin".into(),
+            ..nyaterm_transport::SshSessionConfig::default()
+        };
+        assert_eq!(
+            super::companion_auth_blocker(&no_credential),
+            Some("no credential can authenticate a second connection")
+        );
+
+        let file_only = nyaterm_transport::SshSessionConfig {
+            username: "admin".into(),
+            password: Some("secret".into()),
+            runtime_mode: SshRuntimeMode::Sftp,
+            ..nyaterm_transport::SshSessionConfig::default()
+        };
+        assert_eq!(
+            super::companion_auth_blocker(&file_only),
+            Some("the session itself is the file connection")
+        );
+    }
 
     #[test]
     fn enhanced_listing_uses_nul_delimited_records() {

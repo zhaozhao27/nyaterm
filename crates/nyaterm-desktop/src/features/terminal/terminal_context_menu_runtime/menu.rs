@@ -350,6 +350,19 @@ impl NyaTermApp {
                     })),
             ],
         );
+        let trigger_session_id = session_id.clone();
+        let trigger_summary = self.session_triggers_summary(&session_id);
+        let trigger_toggle_label = if trigger_summary.tripped {
+            t!("trigger.resumeTrippedSession").into_owned()
+        } else if trigger_summary.muted {
+            t!(
+                "trigger.resumeSession",
+                count = trigger_summary.active_rules
+            )
+            .into_owned()
+        } else {
+            t!("trigger.pauseSession", count = trigger_summary.active_rules).into_owned()
+        };
         groups.insert(
             "automation",
             vec![
@@ -360,6 +373,16 @@ impl NyaTermApp {
                             .icon("icons/record.svg")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.start_macro_recording(macro_session_id.clone(), cx)
+                            })),
+                        NyaMenuItem::action(trigger_toggle_label)
+                            .icon("icons/ai/send.svg")
+                            .disabled(
+                                trigger_summary.active_rules == 0
+                                    && !trigger_summary.muted
+                                    && !trigger_summary.tripped,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_session_triggers_muted(&trigger_session_id, cx)
                             })),
                         NyaMenuItem::action(t!("automation.library"))
                             .icon("icons/session/folder-open.svg")
@@ -538,6 +561,9 @@ impl NyaTermApp {
         recording_status: Option<RecordingStatus>,
         cx: &mut Context<Self>,
     ) -> Vec<NyaMenuItem> {
+        if crate::models::is_playback_session_id(session_id) {
+            return self.recording_panel_menu_items(session_id, None, cx);
+        }
         let mut items = if let Some(status) = recording_status {
             let stop_session_id = session_id.to_string();
             let open_path = status.file_path.clone();
@@ -572,6 +598,8 @@ impl NyaTermApp {
         } else {
             let transcript_session_id = session_id.to_string();
             let raw_session_id = session_id.to_string();
+            let asciicast_session_id = session_id.to_string();
+            let zstd_session_id = session_id.to_string();
             vec![
                 NyaMenuItem::action(t!("recording.startTranscriptLog"))
                     .icon("icons/file/description.svg")
@@ -586,6 +614,20 @@ impl NyaTermApp {
                     .icon("icons/session/record.svg")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.start_recording_for_session(&raw_session_id, RecordingMode::Raw, cx);
+                    })),
+                NyaMenuItem::action(t!("recording.startAsciicast"))
+                    .icon("icons/record.svg")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_recording_for_session(
+                            &asciicast_session_id,
+                            RecordingMode::Asciicast,
+                            cx,
+                        );
+                    })),
+                NyaMenuItem::action(t!("recording.startZstd"))
+                    .icon("icons/session/record.svg")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_compressed_cast(&zstd_session_id, cx);
                     })),
             ]
         };
@@ -983,7 +1025,14 @@ mod tests {
         let automation = item(&selected, "Macros & Scripts")
             .children()
             .expect("automation submenu");
-        assert_eq!(labels(automation), ["Record macro", "Library"]);
+        assert_eq!(
+            labels(automation),
+            [
+                "Record macro",
+                "Pause triggers for this session (0)",
+                "Library",
+            ]
+        );
 
         let recording = item(&selected, "Session Logs")
             .children()
@@ -993,6 +1042,8 @@ mod tests {
             [
                 "Start Transcript Log",
                 "Start Raw Log",
+                "Start Asciicast",
+                "Start compressed Asciicast (zstd)",
                 "",
                 "Save Text",
                 "Settings…",
@@ -1006,6 +1057,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 (Some("icons/file/description.svg".to_string()), None),
+                (Some("icons/session/record.svg".to_string()), None),
+                (Some("icons/record.svg".to_string()), None),
                 (Some("icons/session/record.svg".to_string()), None),
                 (None, None),
                 (Some("icons/file/description.svg".to_string()), None),
@@ -1037,7 +1090,7 @@ mod tests {
         // Invoke it twice: the swatch renderer registers both an inner
         // Button on_click and an outer on_action(Confirm) with the same
         // handler, so a single physical click may dispatch it more than once.
-        let vcx = session_focus_test_window(&mut cx, &app);
+        let vcx = &mut session_focus_test_window(&mut cx, &app);
         vcx.update(|window, cx| {
             handler(&ClickEvent::default(), window, cx);
             handler(&ClickEvent::default(), window, cx);
@@ -1087,7 +1140,7 @@ mod tests {
 
         // Invoke twice to prove the remove path is idempotent under the
         // renderer's double dispatch.
-        let vcx = session_focus_test_window(&mut cx, &app);
+        let vcx = &mut session_focus_test_window(&mut cx, &app);
         vcx.update(|window, cx| {
             handler(&ClickEvent::default(), window, cx);
             handler(&ClickEvent::default(), window, cx);
@@ -1151,7 +1204,7 @@ mod tests {
         assert!(checked, "custom indicator must show as checked");
         assert_eq!(color, Some(0x4c_55_60));
 
-        let vcx = session_focus_test_window(&mut cx, &app);
+        let vcx = &mut session_focus_test_window(&mut cx, &app);
         vcx.update(|window, cx| {
             handler(&ClickEvent::default(), window, cx);
             handler(&ClickEvent::default(), window, cx);
@@ -1243,7 +1296,7 @@ mod tests {
             assert!(app.terminal.selection.selection.is_none());
         });
 
-        let vcx = session_focus_test_window(&mut cx, &app);
+        let vcx = &mut session_focus_test_window(&mut cx, &app);
         vcx.update(|window, cx| {
             handler(&ClickEvent::default(), window, cx);
         });
@@ -1554,6 +1607,8 @@ mod tests {
             [
                 "Start Transcript Log",
                 "Start Raw Log",
+                "Start Asciicast",
+                "Start compressed Asciicast (zstd)",
                 "",
                 "Save Text",
                 "Settings…",

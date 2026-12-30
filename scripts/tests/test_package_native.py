@@ -142,6 +142,28 @@ class PackageNativeTests(unittest.TestCase):
                     else:
                         self.assertEqual(environment["NYATERM_COMPONENT_TARGET"], target)
 
+    def test_application_build_compiles_app_and_helpers_in_one_cargo_invocation(self) -> None:
+        target = "x86_64-apple-darwin"
+        names = ("nyaterm", *package_native.helper_bins(target))
+        binaries = {name: Path(tempfile.gettempdir()) / f"{name}-release-fixture" for name in names}
+        for path in binaries.values():
+            path.write_bytes(b"fixture")
+        self.addCleanup(lambda: [path.unlink(missing_ok=True) for path in binaries.values()])
+        with (
+            mock.patch.dict(package_native.os.environ, {"NYATERM_CARGO_TIMINGS": "1"}, clear=False),
+            mock.patch.object(package_native, "release_binary_path", side_effect=lambda _, name: binaries[name]),
+            mock.patch.object(package_native, "run") as run,
+        ):
+            result = package_native.build_application(target)
+        self.assertEqual(result, binaries["nyaterm"])
+        self.assertEqual(run.call_count, 1)
+        command = run.call_args.args[0]
+        self.assertEqual(command[:6], ["cargo", "build", "--release", "--target", target, "--locked"])
+        self.assertTrue(command[-1] == "--timings")
+        for name in names:
+            self.assertIn(("--bin", name), list(zip(command, command[1:])))
+            self.assertIn("-p", command)
+
     def test_portable_packages_match_shared_contract_for_both_architectures(self) -> None:
         for target in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
             with self.subTest(target=target), staged_package(target) as (root, binary, info):
@@ -171,6 +193,46 @@ class PackageNativeTests(unittest.TestCase):
                 (root / "dist/NyaTerm_2.0.0_windows_x64-setup.exe").stat().st_size,
                 1024,
             )
+
+    @unittest.skipUnless(sys.platform == "win32" and shutil.which("makensis"), "requires Windows NSIS")
+    def test_windows_installer_normalizes_legacy_registry_directory_and_old_updater_override(self) -> None:
+        import winreg
+
+        with staged_package("x86_64-pc-windows-msvc") as (root, binary, info):
+            package_native.create_windows_packages(binary, info, "2.0.0", "2.0.0")
+            script = (root / "work" / "nyaterm-installer.nsi").read_text()
+            init = script[script.index("Function .onInit"):].split("FunctionEnd", 1)[0]
+            # Run only the generated initializer, without installing files or changing associations.
+            key = rf"Software\NyaTermTest-{root.name}"
+            probe = root / "probe.nsi"
+            probe.write_text(
+                rf'''
+                Unicode true
+                RequestExecutionLevel user
+                OutFile "probe.exe"
+                InstallDirRegKey HKCU "{key}" "InstallDir"
+                {init}
+                FunctionEnd
+                Section
+                  WriteRegStr HKCU "{key}" "InstallDir" "$INSTDIR"
+                SectionEnd
+                ''',
+                encoding="utf-8",
+            )
+            subprocess.run(["makensis", str(probe)], cwd=root, check=True)
+            directory = root / "NyaTerm Preview"
+            directory.mkdir()
+            legacy = "\\\\?\\" + str(directory)
+            try:
+                with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key, access=winreg.KEY_READ | winreg.KEY_WRITE) as handle:
+                    for saved, override in [(legacy, ""), (str(directory), ""), (str(root), f" /D={legacy}")]:
+                        with self.subTest(saved=saved, override=override):
+                            winreg.SetValueEx(handle, "InstallDir", 0, winreg.REG_SZ, saved)
+                            subprocess.run(f'"{root / "probe.exe"}" /S{override}', check=True, timeout=30)
+                            value, _ = winreg.QueryValueEx(handle, "InstallDir")
+                            self.assertEqual(value.rstrip("\\"), str(directory))
+            finally:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
 
     def test_semver_resolves_application_identity(self) -> None:
         for version in ("2.0.0", "2.0.1", "2.1.0", "2.0.0+build-with-hyphen"):

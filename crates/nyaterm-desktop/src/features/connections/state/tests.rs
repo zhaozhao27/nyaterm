@@ -20,9 +20,9 @@ use super::{
     set_connection_editor_ssh_algorithm_tab, set_connection_group_editor_error,
     set_connection_group_hover, set_network_group_editor_error, set_network_group_editor_name,
     set_network_proxy_editor_error, set_network_proxy_editor_field, set_network_proxy_protocol,
-    set_network_tunnel_bind_localhost, set_network_tunnel_connection,
-    set_network_tunnel_editor_error, set_network_tunnel_editor_field, set_network_tunnel_group,
-    set_network_tunnel_type, sync_connection_search_expansion, toggle_connection_editor_flag,
+    set_network_tunnel_connection, set_network_tunnel_editor_error,
+    set_network_tunnel_editor_field, set_network_tunnel_group, set_network_tunnel_type,
+    sync_connection_search_expansion, toggle_connection_editor_flag,
     toggle_network_tunnel_auto_open,
 };
 use crate::entities::{OverlayStore, StartupRestoreStore, UiStoreHandles};
@@ -902,8 +902,10 @@ fn connection_editor_owner(cx: &TestAppContext) -> ConnectionEditorFeatureState 
         draft: None,
         password: Default::default(),
         fields: HashMap::new(),
+        post_login_fields: HashMap::new(),
         number_fields: HashMap::new(),
         field_subscriptions: Vec::new(),
+        post_login_field_subscriptions: Vec::new(),
         number_field_subscriptions: Vec::new(),
         forwarding_endpoint_fields: HashMap::new(),
         forwarding_endpoint_field_subscriptions: Vec::new(),
@@ -1474,6 +1476,24 @@ fn toggle_connection_editor_raw_tcp_preserves_enter_mode() {
 }
 
 #[test]
+fn toggle_connection_editor_rdp_key_exchange_leaves_the_other_rdp_settings_alone() {
+    let mut draft = Some(connection_editor_state_with_secret_draft());
+    let baseline_security = draft.as_ref().expect("draft").rdp_security.clone();
+    let baseline_display = draft.as_ref().expect("draft").rdp_display.clone();
+
+    for expected in [true, false] {
+        assert!(toggle_connection_editor_flag(
+            &mut draft,
+            ConnectionEditorToggle::RdpSwapControlCommand
+        ));
+        let editor = draft.as_ref().expect("editor remains open");
+        assert_eq!(editor.rdp_swap_control_command, expected);
+        assert_eq!(editor.rdp_security, baseline_security);
+        assert_eq!(editor.rdp_display, baseline_display);
+    }
+}
+
+#[test]
 fn toggle_connection_editor_administrative_session_leaves_nla_alone() {
     let mut draft = Some(connection_editor_state_with_secret_draft());
     let baseline_nla = draft.as_ref().expect("draft").rdp_security.use_nla;
@@ -1676,6 +1696,35 @@ fn connection_password_input_replaces_or_removes_the_existing_secret_without_tri
             );
             assert_eq!(draft.existing_password.as_deref(), Some("existing-secret"));
         }
+    }
+}
+
+#[test]
+fn working_directory_placeholder_tracks_connection_kind_and_mtp_mode() {
+    use super::editor_logic::ConnectionEditorPlaceholder::{I18n, Literal};
+    use super::editor_logic::editor_field_seeds;
+
+    let mut draft = connection_editor_state_with_secret_draft();
+    for (kind, mtp, expected) in [
+        (
+            ConnectionKindTab::Adb,
+            false,
+            I18n("android.directoryPlaceholder"),
+        ),
+        (ConnectionKindTab::Adb, true, Literal("/")),
+        (
+            ConnectionKindTab::Local,
+            true,
+            I18n("dialog.workingDirPlaceholder"),
+        ),
+    ] {
+        draft.kind = kind;
+        draft.android_mtp = mtp;
+        let (_, _, _, placeholder) = editor_field_seeds(&draft)
+            .into_iter()
+            .find(|(field, ..)| *field == ConnectionEditorField::WorkingDir)
+            .unwrap();
+        assert_eq!(placeholder, expected);
     }
 }
 
@@ -1970,7 +2019,7 @@ fn connection_path_pickers_update_existing_inputs_and_preserve_them_on_cancel() 
         let selected = PathBuf::from("C:\\selected path");
         for response in [Some(vec![selected.clone()]), None] {
             cx.update_entity(&app, prompt);
-            cx.simulate_path_prompt_response(|options| {
+            cx.platform().simulate_path_prompt_response(|options| {
                 assert_eq!(options.directories, directories);
                 assert_eq!(options.files, !directories);
                 assert!(!options.multiple);
@@ -2102,7 +2151,7 @@ fn network_tunnel_selects_connection_group_and_flags() {
         connection_id: Some("conn-a".to_string()),
         group_id: None,
         auto_open: false,
-        bind_localhost: false,
+        bind_address: "0.0.0.0".to_string(),
         error: Some("stale validation".to_string()),
         ..network_tunnel_editor("tunnel-a")
     });
@@ -2115,7 +2164,11 @@ fn network_tunnel_selects_connection_group_and_flags() {
         &mut tunnel_editor,
         Some("group-a".to_string()),
     ));
-    assert!(set_network_tunnel_bind_localhost(&mut tunnel_editor, true));
+    assert!(set_network_tunnel_editor_field(
+        &mut tunnel_editor,
+        NetworkTunnelEditorField::BindAddress,
+        "192.168.1.20".to_string(),
+    ));
     assert_eq!(
         toggle_network_tunnel_auto_open(&mut tunnel_editor),
         Some(true)
@@ -2124,7 +2177,7 @@ fn network_tunnel_selects_connection_group_and_flags() {
     let editor = tunnel_editor.expect("tunnel editor remains open");
     assert_eq!(editor.connection_id.as_deref(), Some("conn-b"));
     assert_eq!(editor.group_id.as_deref(), Some("group-a"));
-    assert!(editor.bind_localhost);
+    assert_eq!(editor.bind_address, "192.168.1.20");
     assert!(editor.auto_open);
     assert_eq!(editor.error, None);
 }
@@ -2504,12 +2557,15 @@ fn connection_editor_state_with_secret_draft() -> ConnectionEditorState {
         ftp_security_mode: "none".to_string(),
         ftp_tls_version: "auto".to_string(),
         ftp_connect_timeout_ms: "15000".to_string(),
+        sftp_initial_directory: String::new(),
+        sftp_local_initial_directory: String::new(),
         rdp_backend: "builtin".to_string(),
         rdp_security: Default::default(),
         rdp_display: Default::default(),
         rdp_clipboard: Default::default(),
         rdp_redirection: Default::default(),
         rdp_reconnect: Default::default(),
+        rdp_swap_control_command: false,
 
         vnc_security: Default::default(),
         vnc_display: Default::default(),
@@ -2575,6 +2631,7 @@ fn connection_editor_state_with_secret_draft() -> ConnectionEditorState {
         parity: "none".to_string(),
         flow_control: Default::default(),
         stop_bits: "1".to_string(),
+        disable_raw_colors: false,
         raw_tcp_cli: false,
         telnet_enter_mode: "cr".to_string(),
         local_echo: false,
@@ -2593,8 +2650,11 @@ fn connection_editor_state_with_secret_draft() -> ConnectionEditorState {
         telnet_auto_login_failure_prompt_regex: String::new(),
         telnet_auto_login_max_retries: "0".to_string(),
         post_login_enabled: false,
+        post_login_interactive_enabled: false,
+        post_login_interpret_escapes: false,
         post_login_command: String::new(),
         post_login_delay_ms: "1000".to_string(),
+        post_login_steps: Vec::new(),
         recording: None,
 
         forwarding_tab: ConnectionEditorForwardingTab::Agent,
@@ -2618,7 +2678,7 @@ fn network_tunnel_editor(id: &str) -> NetworkTunnelEditorState {
         target_host: "127.0.0.1".to_string(),
         target_port: "80".to_string(),
         auto_open: false,
-        bind_localhost: true,
+        bind_address: "127.0.0.1".to_string(),
         group_id: None,
         focused_field: NetworkTunnelEditorField::Name,
         error: None,

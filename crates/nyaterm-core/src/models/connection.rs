@@ -680,6 +680,10 @@ pub enum ConnectionType {
         backspace_mode: String,
         #[serde(default)]
         encoding: String,
+        /// Ignore remote ANSI foreground/background colors and inverse video
+        /// while keeping the rest of the terminal control sequences active.
+        #[serde(default, skip_serializing_if = "is_false")]
+        disable_raw_colors: bool,
     },
     Rdp {
         host: String,
@@ -706,6 +710,13 @@ pub enum ConnectionType {
         redirection: RdpRedirectionSettings,
         #[serde(default)]
         reconnect: RdpReconnectSettings,
+        /// Exchange the physical Command and Control keys while an RDP session
+        /// runs on macOS, so the Command chord reaches the guest as Control.
+        ///
+        /// The flag is kept on every platform because the setting travels with
+        /// the connection through cloud sync; only macOS offers the switch.
+        #[serde(default, skip_serializing_if = "is_false")]
+        swap_control_command: bool,
     },
     Spice {
         endpoint: crate::spice::settings::SpiceEndpoint,
@@ -768,6 +779,33 @@ pub enum ConnectionType {
         ftp_tls_version: String,
         #[serde(default = "default_ftp_connect_timeout_ms")]
         connect_timeout_ms: u64,
+    },
+    /// A file-transfer-only SSH session.
+    ///
+    /// The transport is the ordinary SSH connection; the start path forces
+    /// [`crate::models::ssh_runtime::SshRuntimeMode::Sftp`] so no shell or PTY is
+    /// requested. SFTP tuning (compatibility mode, pipeline depth, filename
+    /// encoding) lives on [`crate::SavedConnection::sftp`] like every other
+    /// SSH-backed protocol, and is always enabled for this type.
+    Sftp {
+        host: String,
+        #[serde(default = "default_ssh_port")]
+        port: u16,
+        #[serde(default = "default_ssh_user")]
+        username: String,
+        /// Remote directory the file browser opens at. Empty means the login
+        /// directory reported by the server.
+        #[serde(default)]
+        initial_directory: String,
+        /// Local directory for the right pane. Empty keeps the default.
+        #[serde(default)]
+        local_initial_directory: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_agent_endpoint: Option<SshAgentEndpoint>,
+        #[serde(default, skip_serializing_if = "SshAgentAuthPolicy::is_all")]
+        auth_agent_policy: SshAgentAuthPolicy,
+        #[serde(default)]
+        encoding: String,
     },
     /// A saved web console address.
     ///
@@ -917,6 +955,114 @@ impl Default for RdpDisplaySettings {
             disable_cursor_shadow: false,
             disable_cursor_blinking: false,
         }
+    }
+}
+
+/// Visual-experience presets derived from the eight RDP visual effect flags.
+///
+/// Presets are never persisted independently: they project onto and are
+/// inferred from [`RdpDisplaySettings`], leaving display mode, resolution,
+/// color depth, and RDPEGFX untouched so server compatibility is preserved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdpDisplayPreset {
+    Performance,
+    Balanced,
+    HighQuality,
+    Custom,
+}
+
+impl RdpDisplayPreset {
+    pub fn from_settings(settings: &RdpDisplaySettings) -> Self {
+        let flags = (
+            settings.display_wallpaper,
+            settings.display_themes,
+            settings.enable_font_smoothing,
+            settings.enable_desktop_composition,
+            settings.disable_full_window_drag,
+            settings.disable_menu_animations,
+            settings.disable_cursor_shadow,
+            settings.disable_cursor_blinking,
+        );
+        match flags {
+            (false, false, false, false, true, true, true, false) => Self::Performance,
+            (true, true, true, false, true, true, false, false) => Self::Balanced,
+            (true, true, true, true, false, false, false, false) => Self::HighQuality,
+            _ => Self::Custom,
+        }
+    }
+
+    pub fn apply_to(self, settings: &mut RdpDisplaySettings) {
+        match self {
+            Self::Performance => {
+                settings.display_wallpaper = false;
+                settings.display_themes = false;
+                settings.enable_font_smoothing = false;
+                settings.enable_desktop_composition = false;
+                settings.disable_full_window_drag = true;
+                settings.disable_menu_animations = true;
+                settings.disable_cursor_shadow = true;
+                settings.disable_cursor_blinking = false;
+            }
+            Self::Balanced => {
+                settings.display_wallpaper = true;
+                settings.display_themes = true;
+                settings.enable_font_smoothing = true;
+                settings.enable_desktop_composition = false;
+                settings.disable_full_window_drag = true;
+                settings.disable_menu_animations = true;
+                settings.disable_cursor_shadow = false;
+                settings.disable_cursor_blinking = false;
+            }
+            Self::HighQuality => {
+                settings.display_wallpaper = true;
+                settings.display_themes = true;
+                settings.enable_font_smoothing = true;
+                settings.enable_desktop_composition = true;
+                settings.disable_full_window_drag = false;
+                settings.disable_menu_animations = false;
+                settings.disable_cursor_shadow = false;
+                settings.disable_cursor_blinking = false;
+            }
+            Self::Custom => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod rdp_display_preset_tests {
+    use super::{RdpDisplayPreset, RdpDisplaySettings};
+
+    #[test]
+    fn rdp_display_preset_matches_defaults_and_preserves_non_visual_fields() {
+        let mut settings = RdpDisplaySettings::default();
+        assert_eq!(
+            RdpDisplayPreset::from_settings(&settings),
+            RdpDisplayPreset::Balanced
+        );
+
+        settings.mode = "fixed".to_string();
+        settings.width = 2560;
+        settings.height = 1440;
+        settings.graphics_pipeline = true;
+
+        for preset in [
+            RdpDisplayPreset::Performance,
+            RdpDisplayPreset::Balanced,
+            RdpDisplayPreset::HighQuality,
+        ] {
+            preset.apply_to(&mut settings);
+            assert_eq!(RdpDisplayPreset::from_settings(&settings), preset);
+            assert_eq!(settings.mode, "fixed");
+            assert_eq!(settings.width, 2560);
+            assert_eq!(settings.height, 1440);
+            assert!(settings.graphics_pipeline);
+        }
+
+        settings.disable_cursor_blinking = true;
+        assert_eq!(
+            RdpDisplayPreset::from_settings(&settings),
+            RdpDisplayPreset::Custom
+        );
     }
 }
 
@@ -1092,11 +1238,43 @@ pub enum AssetDeviceType {
 
 impl ConnectionType {
     pub fn is_ssh_backed(&self) -> bool {
-        matches!(self, Self::Ssh { .. } | Self::Mosh { .. } | Self::Et { .. })
+        matches!(
+            self,
+            Self::Ssh { .. } | Self::Mosh { .. } | Self::Et { .. } | Self::Sftp { .. }
+        )
     }
 
     /// Authentication view only; never serialize this in place of the saved protocol.
     pub fn ssh_bootstrap_config(&self) -> Self {
+        if let Self::Sftp {
+            host,
+            port,
+            username,
+            auth_agent_endpoint,
+            auth_agent_policy,
+            encoding,
+            ..
+        } = self
+        {
+            // An SFTP connection is an SSH connection that never asks for a
+            // shell. Everything the SSH start path needs (identity, Agent
+            // policy, proxy, jump host, host-key policy) comes from the shared
+            // SSH fields, so the bootstrap view is a plain SSH config.
+            return Self::Ssh {
+                host: host.clone(),
+                port: *port,
+                username: username.clone(),
+                backspace_mode: default_backspace_mode_ssh(),
+                ai_execution_profile: AiExecutionProfile::Disabled,
+                auth_agent_endpoint: auth_agent_endpoint.clone(),
+                auth_agent_policy: auth_agent_policy.clone(),
+                dynamic_tab_title: false,
+                encoding: encoding.clone(),
+                x11_forwarding: false,
+                agent_forwarding_config: None,
+                legacy_agent_forwarding: None,
+            };
+        }
         if let Self::Et {
             host,
             port,
@@ -1401,6 +1579,116 @@ where
             .map(|number| number.clamp(4, 64) as u32)
             .or_else(|| value.as_u64().map(|number| number.clamp(4, 64) as u32))
     }))
+}
+
+#[cfg(test)]
+mod rdp_swap_control_command_compatibility_tests {
+    use super::ConnectionType;
+
+    fn legacy_record() -> serde_json::Value {
+        serde_json::json!({
+            "type": "rdp",
+            "host": "desktop.example.com",
+            "port": 3389,
+            "username": "operator",
+            "domain": "ACME",
+            "backend": "builtin",
+            "security": {},
+            "display": {},
+            "clipboard": {},
+            "redirection": {},
+            "reconnect": {}
+        })
+    }
+
+    #[test]
+    fn a_record_written_before_the_setting_decodes_with_the_exchange_off() {
+        let config: ConnectionType = serde_json::from_value(legacy_record()).expect("RDP record");
+        let ConnectionType::Rdp {
+            swap_control_command,
+            ..
+        } = config
+        else {
+            panic!("RDP record");
+        };
+        assert!(!swap_control_command);
+    }
+
+    #[test]
+    fn the_exchange_is_only_written_when_it_is_enabled() {
+        let mut record = legacy_record();
+        record["swap_control_command"] = serde_json::json!(true);
+        let config: ConnectionType = serde_json::from_value(record).expect("RDP record");
+        let ConnectionType::Rdp {
+            swap_control_command,
+            ..
+        } = &config
+        else {
+            panic!("RDP record");
+        };
+        assert!(*swap_control_command);
+
+        let value = serde_json::to_value(&config).expect("RDP record");
+        assert_eq!(value["swap_control_command"], serde_json::json!(true));
+
+        let mut disabled = legacy_record();
+        disabled["swap_control_command"] = serde_json::json!(false);
+        let config: ConnectionType = serde_json::from_value(disabled).expect("RDP record");
+        let value = serde_json::to_value(&config).expect("RDP record");
+        assert!(
+            value.get("swap_control_command").is_none(),
+            "the default must not be written back to disk"
+        );
+    }
+}
+
+#[cfg(test)]
+mod sftp_connection_type_tests {
+    use super::ConnectionType;
+
+    #[test]
+    fn a_record_with_only_a_host_gets_the_ssh_defaults() {
+        let config: ConnectionType = serde_json::from_value(serde_json::json!({
+            "type": "sftp",
+            "host": "files.example.com"
+        }))
+        .expect("SFTP record");
+        let ConnectionType::Sftp {
+            port,
+            username,
+            initial_directory,
+            local_initial_directory,
+            ..
+        } = config
+        else {
+            panic!("SFTP record");
+        };
+        assert_eq!(port, super::default_ssh_port());
+        assert_eq!(username, super::default_ssh_user());
+        assert!(initial_directory.is_empty());
+        assert!(local_initial_directory.is_empty());
+    }
+
+    #[test]
+    fn startup_directories_round_trip() {
+        let record = serde_json::json!({
+            "type": "sftp",
+            "host": "files.example.com",
+            "port": 2222,
+            "username": "deploy",
+            "initial_directory": "/var/www",
+            "local_initial_directory": "D:/srv"
+        });
+        let config: ConnectionType = serde_json::from_value(record.clone()).expect("SFTP record");
+        assert!(config.is_ssh_backed());
+        // `encoding` is always written, like the SSH record it shares fields with.
+        let mut expected = record;
+        expected["encoding"] = serde_json::json!("");
+        assert_eq!(
+            serde_json::to_value(&config).expect("SFTP record"),
+            expected
+        );
+    }
 }
 
 #[cfg(test)]

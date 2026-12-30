@@ -5,6 +5,7 @@ use gpui::{Pixels, ScrollHandle, ScrollStrategy};
 use nyaterm_files::sftp::{RemoteFilePath, SftpFileEntry};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::browser_logic::BrowserFilterKey;
 use super::{TransferBrowserState, TransferBrowserView, TransferFeatureState};
@@ -81,6 +82,7 @@ impl TransferFeatureState {
             sort_column: self.browser.sort_column,
             sort_direction: self.browser.sort_direction,
             column_widths: self.browser.column_widths,
+            manual_columns: &self.browser.manual_columns,
             column_resize: &self.browser.column_resize,
             selected_remote_path: &self.browser.selected_remote_path,
             selected_remote_paths: &self.browser.selected_remote_paths,
@@ -402,8 +404,10 @@ impl TransferFeatureState {
         &mut self,
         column: FileBrowserSortColumn,
         position_x: Pixels,
+        start_width: Pixels,
     ) {
-        self.browser.start_column_resize(column, position_x);
+        self.browser
+            .start_column_resize(column, position_x, start_width);
     }
 
     pub(in crate::features) fn update_browser_column_resize(&mut self, position_x: Pixels) -> bool {
@@ -420,6 +424,7 @@ impl TransferFeatureState {
 
     pub(in crate::features) fn set_browser_search(&mut self, search: String) {
         self.browser.deferred_navigation_selection = None;
+        self.browser.typeahead.clear();
         self.browser.search = search;
         self.browser
             .list_scroll
@@ -439,6 +444,7 @@ impl TransferFeatureState {
 
     pub(in crate::features) fn clear_browser_search(&mut self) {
         self.browser.deferred_navigation_selection = None;
+        self.browser.typeahead.clear();
         self.browser.search.clear();
         self.browser
             .list_scroll
@@ -452,6 +458,7 @@ impl TransferFeatureState {
         &mut self,
         column: FileBrowserSortColumn,
     ) -> String {
+        self.browser.typeahead.clear();
         if self.browser.sort_column == column {
             self.browser.sort_direction = self.browser.sort_direction.toggled();
         } else {
@@ -617,6 +624,7 @@ impl TransferFeatureState {
 
     pub(in crate::features) fn begin_browser_directory_load_path(&mut self, path: RemoteFilePath) {
         self.browser.deferred_navigation_selection = None;
+        self.browser.typeahead.clear();
         if self.browser.path != path.display_path
             || self.browser.raw_path_token != path.raw_path_token
         {
@@ -774,6 +782,18 @@ impl TransferFeatureState {
         self.browser.selected_remote_path = Some(path.clone());
         self.browser.selected_remote_paths.clear();
         self.browser.selected_remote_paths.insert(path);
+    }
+
+    pub(in crate::features) fn push_browser_typeahead(&mut self, text: &str, now: Instant) -> bool {
+        self.browser.typeahead.push(text, now)
+    }
+
+    pub(in crate::features) fn browser_typeahead_query(&self) -> &str {
+        self.browser.typeahead.query()
+    }
+
+    pub(in crate::features) fn clear_browser_typeahead(&mut self) {
+        self.browser.typeahead.clear();
     }
 
     pub(in crate::features) fn replace_browser_selection(
@@ -957,6 +977,7 @@ impl TransferFeatureState {
 /// other app state; the page-level handlers are forwarders that own the redraw.
 impl TransferBrowserState {
     fn clear_interaction(&mut self) {
+        self.typeahead.clear();
         self.pending_selection_click = None;
         self.selected_remote_path = None;
         self.selected_remote_paths.clear();
@@ -1041,11 +1062,16 @@ impl TransferBrowserState {
         self.status = "remote directory path edit cancelled".to_string();
     }
 
-    fn start_column_resize(&mut self, column: FileBrowserSortColumn, position_x: Pixels) {
+    fn start_column_resize(
+        &mut self,
+        column: FileBrowserSortColumn,
+        position_x: Pixels,
+        start_width: Pixels,
+    ) {
         self.column_resize = Some(TransferBrowserColumnResizeState {
             column,
             start_x: position_x,
-            start_width: self.column_widths.get(column),
+            start_width,
         });
         self.status = format!(
             "resizing {} column",
@@ -1059,6 +1085,12 @@ impl TransferBrowserState {
             return false;
         };
         let next_width = state.start_width + (position_x - state.start_x);
+        if !self.manual_columns.contains(&state.column) {
+            if position_x == state.start_x {
+                return false;
+            }
+            self.manual_columns.push(state.column);
+        }
         self.column_widths.set(state.column, next_width);
         let width = f32::from(self.column_widths.get(state.column)).round();
         self.status = format!(

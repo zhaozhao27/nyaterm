@@ -4,7 +4,6 @@ use std::borrow::Cow;
 
 use super::{
     TAB_ACTIONS_MENU_WIDTH, TabActionMenuGroup, TabActionPolicy, clamp_tab_actions_position,
-    tab_actions_menu_visible_height,
 };
 use crate::features::NyaTermApp;
 use crate::features::view_widgets::{tab_menu_icon, tab_menu_separator};
@@ -19,6 +18,7 @@ use nyaterm_ui::presentation::FittedMenuRows;
 use nyaterm_ui::{NyaPopover, NyaPopoverAlign, NyaPopoverPlacement, NyaScrollable};
 
 use super::super::TAB_PRESET_COLORS;
+use crate::features::layout::title_bar::session_toolbar::SessionToolbarAction;
 
 pub(super) struct CompactTabActionsMenuState {
     pub session_id: String,
@@ -26,6 +26,7 @@ pub(super) struct CompactTabActionsMenuState {
     pub active_color: Option<u32>,
     pub locked: bool,
     pub policy: TabActionPolicy,
+    pub rdp_fullscreen_active: bool,
     pub visible_for_ai: String,
     pub buffer_for_ai: String,
 }
@@ -66,6 +67,19 @@ impl SessionMenuRows<'_> {
     ) -> AnyElement {
         self.fitted
             .item(id, label, tab_menu_icon(id), enabled, on_click)
+            .into_any_element()
+    }
+
+    fn enabled_item_with_icon(
+        &mut self,
+        id: &'static str,
+        label: Cow<'static, str>,
+        icon_path: &'static str,
+        enabled: bool,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        self.fitted
+            .item(id, label, Some(icon_path), enabled, on_click)
             .into_any_element()
     }
 }
@@ -129,6 +143,7 @@ impl NyaTermApp {
             active_color,
             locked,
             policy,
+            rdp_fullscreen_active,
             visible_for_ai,
             buffer_for_ai,
         } = state;
@@ -149,7 +164,7 @@ impl NyaTermApp {
                 .iter()
                 .map(|target| (target.workspace_id, target.ordinal)),
         );
-        let menu_visible_height = tab_actions_menu_visible_height(policy, viewport_h);
+        let max_height = px((viewport_h - 16.).max(0.));
         let font = self.gpui_ui_font().font();
         let menu_rows = |min_width| SessionMenuRows {
             fitted: FittedMenuRows::new(
@@ -237,6 +252,8 @@ impl NyaTermApp {
         let split_vertical_session_id = session_id.clone();
         let reconnect_session_id = session_id.clone();
         let disconnect_session_id = session_id.clone();
+        let rdp_fullscreen_session_id = session_id.clone();
+        let rdp_refit_session_id = session_id.clone();
         let info_session_id = session_id.clone();
         let inactive_anchor = tab_root_id.clone();
         let right_anchor = tab_root_id.clone();
@@ -248,7 +265,7 @@ impl NyaTermApp {
             .map(|submenu| {
             let mut submenu_rows = menu_rows(if submenu == TabActionsSubmenu::Color { 160. } else { 240. });
             let mut panel = div()
-                .max_h(px((viewport_h - 16.).max(80.)))
+                .max_h((max_height - FittedMenuRows::BORDER * 2.).max(px(0.)))
                 .overflow_y_scrollbar()
                 .p(FittedMenuRows::PADDING)
                 .flex()
@@ -490,7 +507,7 @@ impl NyaTermApp {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .max_h(px((menu_visible_height - 8.).max(0.)))
+                            .max_h((max_height - FittedMenuRows::frame_height(window)).max(px(0.)))
                             .overflow_y_scrollbar()
                             .flex()
                             .flex_col()
@@ -563,7 +580,7 @@ impl NyaTermApp {
                                     this.copy_session_name(&copy_name_session_id, cx);
                                 }),
                             ))
-                            .child(tab_menu_separator(palette))
+                            .child(rows.fitted.separator())
                             .when(support.session_spawn, |this| {
                                 this.child(rows.enabled_item(
                                     "tab-ctx-duplicate",
@@ -674,6 +691,52 @@ impl NyaTermApp {
                                             return;
                                         }
                                         this.disconnect_session(disconnect_session_id.clone(), cx);
+                                    }),
+                                ))
+                            })
+                            .when(support.rdp_fullscreen, |this| {
+                                let label = if rdp_fullscreen_active {
+                                    t!("remoteDesktop.exitFullscreen")
+                                } else {
+                                    t!("remoteDesktop.fullscreen")
+                                };
+                                let icon = if rdp_fullscreen_active {
+                                    "icons/session/exit-fullscreen.svg"
+                                } else {
+                                    "icons/session/fullscreen.svg"
+                                };
+                                this.child(rows.enabled_item_with_icon(
+                                    "tab-ctx-rdp-fullscreen",
+                                    label,
+                                    icon,
+                                    availability.rdp_fullscreen,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.select_session(rdp_fullscreen_session_id.clone(), cx);
+                                        this.close_tab_actions(cx);
+                                        this.execute_session_toolbar_action(
+                                            &rdp_fullscreen_session_id,
+                                            SessionToolbarAction::Fullscreen,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            })
+                            .when(support.rdp_refit, |this| {
+                                this.child(rows.enabled_item_with_icon(
+                                    "tab-ctx-rdp-refit",
+                                    t!("remoteDesktop.refitWindow"),
+                                    "icons/session/refit-window.svg",
+                                    availability.rdp_refit,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.select_session(rdp_refit_session_id.clone(), cx);
+                                        this.close_tab_actions(cx);
+                                        this.execute_session_toolbar_action(
+                                            &rdp_refit_session_id,
+                                            SessionToolbarAction::RefitWindow,
+                                            window,
+                                            cx,
+                                        );
                                     }),
                                 ))
                             })
@@ -793,7 +856,7 @@ impl NyaTermApp {
                                 ))
                             })
                             .when(show_session_group, |this| {
-                                this.child(tab_menu_separator(palette))
+                                this.child(rows.fitted.separator())
                             })
                             .child(tab_actions_submenu_host(
                                 "tab-actions-move-window-submenu",
@@ -837,9 +900,7 @@ impl NyaTermApp {
                                     }),
                                 ))
                             })
-                            .when(show_split_group, |this| {
-                                this.child(tab_menu_separator(palette))
-                            })
+                            .when(show_split_group, |this| this.child(rows.fitted.separator()))
                             .when(support.split, |this| {
                                 this.child(rows.enabled_item(
                                     "tab-ctx-split-h",
@@ -905,7 +966,7 @@ impl NyaTermApp {
                                     }),
                                 ))
                             })
-                            .child(tab_menu_separator(palette))
+                            .child(rows.fitted.separator())
                             .child(rows.enabled_item(
                                 "tab-ctx-close",
                                 t!("tabCtx.close"),
@@ -921,6 +982,15 @@ impl NyaTermApp {
                                 cx.listener(|this, _, window, cx| {
                                     this.close_tab_actions(cx);
                                     this.open_close_all_sessions_confirm(window, cx);
+                                }),
+                            ))
+                            .child(rows.enabled_item(
+                                "tab-ctx-close-interrupted",
+                                t!("tabCtx.closeAllInterrupted"),
+                                availability.close_interrupted,
+                                cx.listener(|this, _, window, cx| {
+                                    this.close_tab_actions(cx);
+                                    this.close_all_interrupted_sessions(window, cx);
                                 }),
                             ))
                             .child(rows.enabled_item(
@@ -971,19 +1041,18 @@ impl NyaTermApp {
                     )
                     .map(|menu| {
                         let width = f32::from(rows.fitted.width());
-                        let (x, y) = if let Some((x, y)) = self.session.dialog_tab_actions_anchor()
-                        {
-                            clamp_tab_actions_position(
-                                x,
-                                y,
-                                width,
-                                menu_visible_height,
-                                viewport_w,
-                                viewport_h,
-                            )
-                        } else {
-                            (((viewport_w - width) * 0.5).max(8.), 74.)
-                        };
+                        let (x, y) = self
+                            .session
+                            .dialog_tab_actions_anchor()
+                            .unwrap_or(((viewport_w - width) * 0.5, 74.));
+                        let (x, y) = clamp_tab_actions_position(
+                            x,
+                            y,
+                            width,
+                            rows.fitted.height().min(max_height).into(),
+                            viewport_w,
+                            viewport_h,
+                        );
                         menu.left(px(x)).top(px(y)).w(px(width))
                     }),
             )
@@ -1017,7 +1086,7 @@ fn tab_actions_submenu_host(
         trigger
     };
     div()
-        .h(px(28.))
+        .h(FittedMenuRows::ROW_HEIGHT)
         .w_full()
         .flex_none()
         .child(hosted)
@@ -1146,7 +1215,7 @@ mod shared_row_tests {
     fn submenu_visual_sharing_preserves_disabled_hover_and_clicks(cx: &mut TestAppContext) {
         let clicks = Rc::new(Cell::new(0));
         let hovers = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, _| SubmenuFixture {
+        let (_, ref mut cx) = cx.add_window_view(|_, _| SubmenuFixture {
             clicks: clicks.clone(),
             hovers: hovers.clone(),
         });
@@ -1154,13 +1223,13 @@ mod shared_row_tests {
         cx.simulate_mouse_move(gpui::point(px(500.), px(500.)), None, Default::default());
         hovers.set(0);
         let disabled = cx.debug_bounds("submenu-disabled").unwrap();
-        assert_eq!(disabled.size.height, px(28.));
+        assert_eq!(disabled.size.height, px(30.));
         cx.simulate_mouse_move(disabled.center(), None, Default::default());
         cx.simulate_click(disabled.center(), Default::default());
         assert_eq!(clicks.get(), 0);
         assert_eq!(hovers.get(), 0);
         let enabled = cx.debug_bounds("submenu-enabled").unwrap();
-        assert_eq!(enabled.size.height, px(28.));
+        assert_eq!(enabled.size.height, px(30.));
         cx.simulate_mouse_move(enabled.center(), None, Default::default());
         cx.simulate_click(enabled.center(), Default::default());
         assert_eq!(clicks.get(), 1);

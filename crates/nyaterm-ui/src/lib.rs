@@ -41,6 +41,7 @@ pub mod text;
 mod theme;
 mod theme_bridge;
 mod tooltip;
+pub mod typography;
 mod widgets;
 pub mod window_chrome;
 
@@ -88,7 +89,7 @@ pub use input::{
 pub use markdown::NyaMarkdown;
 pub use menu::{
     NyaContextMenu, NyaDropdownMenu, NyaMenuAnchor, NyaMenuItem, nya_popup_is_active,
-    nya_popup_menu_is_active,
+    nya_popup_menu_is_active, nya_popup_obscures_native_surface,
 };
 pub use native_overlay::{
     enable_native_child_overlays, nya_modal_overlay, nya_passive_overlay, nya_region_overlay,
@@ -100,8 +101,8 @@ pub use popover::{NyaPopover, NyaPopoverAlign, NyaPopoverGroup, NyaPopoverPlacem
 pub use root::{NyaRoot, NyaWindowHandle, init_components, nya_root, set_nya_root_transparent};
 pub use selectable_text::NyaSelectableText;
 pub use selection::{
-    NyaCheckbox, NyaRadioGroup, NyaSelect, NyaSelectEvent, NyaSelectOption, NyaSelectState,
-    NyaSwitch,
+    NyaCheckbox, NyaRadioGroup, NyaSelect, NyaSelectEvent, NyaSelectGroup, NyaSelectOption,
+    NyaSelectState, NyaSwitch,
 };
 pub use settings::{NyaSettingsLayout, NyaSettingsNavGroup, NyaSettingsNavItem};
 pub use sizing::NYA_FORM_CONTROL_HEIGHT_PX;

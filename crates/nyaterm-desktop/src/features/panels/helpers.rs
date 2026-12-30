@@ -390,7 +390,7 @@ fn quick_command_editor_input(
                             this.child(
                                 div()
                                     .min_w_0()
-                                    .text_size(px(11.))
+                                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                     .text_color(rgb(palette.danger))
                                     .truncate()
                                     .child(error),
@@ -410,6 +410,7 @@ pub(in crate::features::panels) fn quick_command_editor_field_key(
     match field {
         QuickCommandEditorField::Label => "label",
         QuickCommandEditorField::Command => "command",
+        QuickCommandEditorField::Shortcut => "shortcut",
         QuickCommandEditorField::Category => "category",
         QuickCommandEditorField::Description => "description",
         QuickCommandEditorField::SegmentedInterval => "segmented-interval",

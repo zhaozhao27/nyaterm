@@ -114,6 +114,9 @@ pub(super) fn build_index(locale: &str, settings: &AppSettingsSummary) -> Vec<Se
             if def.key == "settings.windowDecorations" && !cfg!(target_os = "linux") {
                 continue;
             }
+            if def.key == "settings.launchAtLogin" && !cfg!(windows) {
+                continue;
+            }
             if matches!(def.key, "settings.fontRendering" | "settings.fontSmoothing")
                 && !cfg!(target_os = "macos")
             {
@@ -235,6 +238,14 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         tab: SettingsTab::AiGeneral,
         key: "ai.recordHistory",
         description: None,
+        parent: "__page__",
+        anchor: None,
+        aliases: "",
+    },
+    Definition {
+        tab: SettingsTab::AiGeneral,
+        key: "ai.terminalErrorDetection",
+        description: Some("ai.terminalErrorDetectionDesc"),
         parent: "__page__",
         anchor: None,
         aliases: "",
@@ -449,6 +460,30 @@ pub(super) const DEFINITIONS: &[Definition] = &[
     },
     Definition {
         tab: SettingsTab::TerminalGeneral,
+        key: "settings.defaultLocalShell",
+        description: Some("settings.defaultLocalShellDesc"),
+        parent: "settings.localTerminal",
+        anchor: None,
+        aliases: "pwsh powershell cmd bash wsl zsh fish",
+    },
+    Definition {
+        tab: SettingsTab::TerminalGeneral,
+        key: "settings.localShellPath",
+        description: Some("settings.localShellPathDesc"),
+        parent: "settings.localTerminal",
+        anchor: None,
+        aliases: "shell executable",
+    },
+    Definition {
+        tab: SettingsTab::TerminalGeneral,
+        key: "settings.localShellArgs",
+        description: Some("settings.localShellArgsDesc"),
+        parent: "settings.localTerminal",
+        anchor: None,
+        aliases: "shell arguments",
+    },
+    Definition {
+        tab: SettingsTab::TerminalGeneral,
         key: "settings.scrollbackLines",
         description: None,
         parent: "settings.sessionBehavior",
@@ -558,7 +593,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         description: Some("settings.timestampFormatDesc"),
         parent: "settings.sessionBehavior",
         anchor: None,
-        aliases: "",
+        aliases: "HH:mm:ss YYYY-MM-DD SSS",
     },
     Definition {
         tab: SettingsTab::TerminalGeneral,
@@ -614,7 +649,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         description: Some("settings.actionLinksDesc"),
         parent: "__page__",
         anchor: None,
-        aliases: "",
+        aliases: "IP MAC host:port URL 压缩包 archive",
     },
     Definition {
         tab: SettingsTab::TerminalGeneral,
@@ -638,7 +673,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         description: Some("settings.lineRoleHighlightingHint"),
         parent: "settings.keywordHighlighting",
         anchor: None,
-        aliases: "",
+        aliases: "ip addr ps aux docker ps systemctl",
     },
     Definition {
         tab: SettingsTab::TerminalGeneral,
@@ -874,6 +909,14 @@ pub(super) const DEFINITIONS: &[Definition] = &[
     },
     Definition {
         tab: SettingsTab::Transfer,
+        key: "settings.fileExplorerTypingMode",
+        description: Some("settings.fileExplorerTypingModeDesc"),
+        parent: "settings.fileTransferSettings",
+        anchor: None,
+        aliases: "typeahead locate select files 字母定位",
+    },
+    Definition {
+        tab: SettingsTab::Transfer,
         key: "settings.duplicateStrategy",
         description: None,
         parent: "settings.fileTransferSettings",
@@ -1066,8 +1109,24 @@ pub(super) const DEFINITIONS: &[Definition] = &[
     },
     Definition {
         tab: SettingsTab::General,
+        key: "settings.quakeMode",
+        description: Some("settings.quakeModeDesc"),
+        parent: "settings.windowConnectionBehavior",
+        anchor: None,
+        aliases: "quake mode global hotkey shortcut 全局快捷键",
+    },
+    Definition {
+        tab: SettingsTab::General,
         key: "settings.minimizeToTray",
         description: Some("settings.minimizeToTrayDesc"),
+        parent: "settings.windowConnectionBehavior",
+        anchor: None,
+        aliases: "",
+    },
+    Definition {
+        tab: SettingsTab::General,
+        key: "settings.launchAtLogin",
+        description: Some("settings.launchAtLoginDesc"),
         parent: "settings.windowConnectionBehavior",
         anchor: None,
         aliases: "",
@@ -1242,6 +1301,14 @@ pub(super) const DEFINITIONS: &[Definition] = &[
     },
     Definition {
         tab: SettingsTab::Appearance,
+        key: "settings.appIconColor",
+        description: None,
+        parent: "__page__",
+        anchor: None,
+        aliases: "logo icon dock tray taskbar black gold 图标 配色 托盘 黑金",
+    },
+    Definition {
+        tab: SettingsTab::Appearance,
         key: "settings.themeMode",
         description: None,
         parent: "__page__",
@@ -1359,6 +1426,14 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         parent: "settings.windowConnectionBehavior",
         anchor: None,
         aliases: "连接类型 排序 default 默认 SSH Mosh ET RDP VNC SPICE Telnet serial 串口",
+    },
+    Definition {
+        tab: SettingsTab::General,
+        key: "settings.browserLiveTabs",
+        description: Some("settings.browserLiveTabsDesc"),
+        parent: "settings.windowConnectionBehavior",
+        anchor: None,
+        aliases: "内嵌浏览器 页面 并发 预算 内存 browser tab live pages memory budget",
     },
     Definition {
         tab: SettingsTab::Security,
@@ -1591,6 +1666,14 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         parent: "__page__",
         anchor: None,
         aliases: "",
+    },
+    Definition {
+        tab: SettingsTab::TerminalGeneral,
+        key: "settings.localTerminal",
+        description: None,
+        parent: "__page__",
+        anchor: None,
+        aliases: "shell",
     },
     Definition {
         tab: SettingsTab::TerminalGeneral,

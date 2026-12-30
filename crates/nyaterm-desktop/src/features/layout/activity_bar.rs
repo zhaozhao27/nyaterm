@@ -14,7 +14,7 @@ use crate::features::view_widgets::activity_icon;
 use crate::models::{
     ActivityBarContextTarget, ActivityBarEntry, ActivityBarZone, PanelOpenMode, PanelSide,
 };
-use nyaterm_ui::NyaTooltip;
+use nyaterm_ui::{NyaScrollable, NyaTooltip};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ActivityBarMenuRow {
@@ -52,19 +52,19 @@ fn activity_bar_menu_rows(is_entry: bool) -> &'static [ActivityBarMenuRow] {
     }
 }
 
-fn activity_bar_menu_height(is_entry: bool) -> f32 {
+fn activity_bar_menu_height(is_entry: bool, row_height: f32) -> f32 {
     activity_bar_menu_rows(is_entry)
         .iter()
         .map(|row| match row {
             ActivityBarMenuRow::Separator => 7.,
-            _ => 30.,
+            _ => row_height,
         })
         .sum::<f32>()
         + 10.
 }
 
-fn activity_bar_submenu_height(row_count: usize) -> f32 {
-    row_count.max(1) as f32 * 30. + 10.
+fn activity_bar_submenu_height(row_count: usize, row_height: f32) -> f32 {
+    row_count.max(1) as f32 * row_height + 10.
 }
 
 impl NyaTermApp {
@@ -80,6 +80,7 @@ impl NyaTermApp {
 
     pub(in crate::features) fn activity_bar_context_menu_overlay(
         &mut self,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.theme_palette();
@@ -96,12 +97,28 @@ impl NyaTermApp {
             hidden_ids.len().max(1)
         };
         let (viewport_w, viewport_h) = self.shell.viewport_size();
-        let menu_w = 200.;
-        let submenu_w = 176.;
+        let metrics = self.effective_ui_metrics();
+        let row_height = metrics.menu_row_height();
         let margin = 8.;
-        let menu_h = activity_bar_menu_height(is_entry);
-        let menu_x = f32::from(menu.x).clamp(margin, (viewport_w - menu_w - margin).max(margin));
-        let menu_y = f32::from(menu.y).clamp(margin, (viewport_h - menu_h - margin).max(margin));
+        let available = (viewport_w - margin * 2.).max(1.);
+        let max_height = (viewport_h - margin * 2.).max(1.);
+        let measure = |label: &str| {
+            let run = window.text_style().to_run(label.len());
+            f32::from(
+                window
+                    .text_system()
+                    .shape_line(
+                        label.to_owned().into(),
+                        px(metrics.menu_font_size()),
+                        &[run],
+                        None,
+                    )
+                    .width,
+            )
+            .ceil()
+        };
+        let mut submenu_w = metrics.menu_default_width(176.);
+        let secondary_width = |label: &str| measure(label) + metrics.scale_px(24.) + 2.;
         let move_to_label = t!("activityBar.moveTo").to_string();
         let show_labels_label = t!("activityBar.showLabel").to_string();
         let show_hidden_label = t!("activityBar.hiddenItems").to_string();
@@ -126,6 +143,8 @@ impl NyaTermApp {
         if is_entry {
             for zone in ActivityBarZone::all() {
                 let target = zone;
+                let label = t!(zone.i18n_key()).to_string();
+                submenu_w = submenu_w.max(secondary_width(&label));
                 let id = entry_id.clone().unwrap_or_default();
                 let selected = Some(zone) == entry_zone;
                 submenu = submenu.child(
@@ -134,13 +153,15 @@ impl NyaTermApp {
                             "activity-move-{}",
                             zone.persistence_key()
                         )))
-                        .h(px(30.))
+                        .h(px(row_height))
+                        .flex_none()
+                        .truncate()
                         .mx_1()
                         .px_2()
-                        .rounded_sm()
+                        .rounded(px(5.))
                         .flex()
                         .items_center()
-                        .text_xs()
+                        .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                         .text_color(rgb(if selected {
                             palette.text_muted
                         } else {
@@ -150,7 +171,7 @@ impl NyaTermApp {
                             this.cursor_pointer()
                                 .hover(|this| this.bg(rgb(palette.hover)))
                         })
-                        .child(t!(zone.i18n_key()))
+                        .child(label)
                         .when(!selected, |this| {
                             this.on_click(cx.listener(move |this, _, _, cx| {
                                 this.move_activity_entry(id.clone(), target, None, cx);
@@ -159,15 +180,18 @@ impl NyaTermApp {
                 );
             }
         } else if hidden_ids.is_empty() {
+            submenu_w = submenu_w.max(secondary_width(&t!("activityBar.noHiddenItems")));
             submenu = submenu.child(
                 div()
-                    .h(px(30.))
+                    .h(px(row_height))
+                    .flex_none()
+                    .truncate()
                     .mx_1()
                     .px_2()
-                    .rounded_sm()
+                    .rounded(px(5.))
                     .flex()
                     .items_center()
-                    .text_xs()
+                    .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                     .text_color(rgb(palette.text_muted))
                     .child(t!("activityBar.noHiddenItems")),
             );
@@ -181,17 +205,20 @@ impl NyaTermApp {
                             .unwrap_or_else(|| entry.label().to_string())
                     })
                     .unwrap_or_else(|| hidden_id.clone());
+                submenu_w = submenu_w.max(secondary_width(&label));
                 let id = hidden_id.clone();
                 submenu = submenu.child(
                     div()
                         .id(SharedString::from(format!("activity-show-{hidden_id}")))
-                        .h(px(30.))
+                        .h(px(row_height))
+                        .flex_none()
+                        .truncate()
                         .mx_1()
                         .px_2()
-                        .rounded_sm()
+                        .rounded(px(5.))
                         .flex()
                         .items_center()
-                        .text_xs()
+                        .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                         .text_color(rgb(palette.text))
                         .cursor_pointer()
                         .hover(|this| this.bg(rgb(palette.hover)))
@@ -208,20 +235,44 @@ impl NyaTermApp {
         } else {
             show_hidden_label.clone()
         };
+        let floating_label = t!("panel.floatingMode").to_string();
+        let labels: &[&str] = if is_entry {
+            &[&submenu_label, &hide_label, &show_labels_label]
+        } else {
+            &[
+                &submenu_label,
+                &floating_label,
+                &show_labels_label,
+                &reset_label,
+            ]
+        };
+        let menu_w = labels
+            .iter()
+            .map(|label| measure(label) + metrics.scale_px(40.) + metrics.menu_icon_size() + 16.)
+            .fold(metrics.menu_default_width(200.), f32::max)
+            .min(available);
+        submenu_w = submenu_w.min(available);
+        let menu_h = activity_bar_menu_height(is_entry, row_height).min(max_height);
+        let menu_x = f32::from(menu.x).clamp(margin, (viewport_w - menu_w - margin).max(margin));
+        let menu_y = f32::from(menu.y).clamp(margin, (viewport_h - menu_h - margin).max(margin));
         let submenu_x = if menu_x + menu_w + 4. + submenu_w <= viewport_w - margin {
             menu_x + menu_w + 4.
         } else {
             (menu_x - submenu_w - 4.).max(margin)
         };
-        let submenu_h = activity_bar_submenu_height(submenu_row_count);
-        let submenu_y = menu_y.clamp(margin, (viewport_h - submenu_h - margin).max(margin));
+        let submenu_h = activity_bar_submenu_height(submenu_row_count, row_height).min(max_height);
+        let opener_y = if is_entry {
+            menu_y
+        } else {
+            menu_y + row_height + 7.
+        };
+        let submenu_y = opener_y.clamp(margin, (viewport_h - submenu_h - margin).max(margin));
 
         let submenu_enabled = is_entry || has_hidden;
         let floating = self.shell.panel_is_floating();
         let icon_slot = || {
             div()
-                .w(px(14.))
-                .h(px(14.))
+                .size(px(metrics.menu_icon_size()))
                 .flex_none()
                 .flex()
                 .items_center()
@@ -230,13 +281,13 @@ impl NyaTermApp {
         let separator = || {
             div()
                 .h(px(1.))
+                .flex_none()
                 .my(px(3.))
                 .mx_3()
-                .bg(rgb(palette.border))
-                .opacity(0.65)
+                .bg(rgba(palette.hairline_border_rgba()))
         };
 
-        let mut parent_menu = div()
+        let parent_shell = div()
             .id(SharedString::from("activity-context-menu"))
             .absolute()
             .top(px(menu_y))
@@ -247,12 +298,13 @@ impl NyaTermApp {
             .border_color(rgb(palette.border))
             .bg(self.shell_surface_color(palette.surface))
             .shadow_lg()
-            .py_1()
+            .py(px(4.))
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation());
 
+        let mut parent_menu = div().max_h(px((menu_h - 10.).max(1.))).flex().flex_col();
         for &row in activity_bar_menu_rows(is_entry) {
             parent_menu = match row {
                 ActivityBarMenuRow::Separator => parent_menu.child(separator()),
@@ -265,14 +317,16 @@ impl NyaTermApp {
                     parent_menu.child(
                         div()
                             .id(SharedString::from("activity-submenu-opener"))
-                            .h(px(30.))
+                            .h(px(row_height))
+                            .flex_none()
+                            .truncate()
                             .mx_1()
                             .px_2()
-                            .rounded_sm()
+                            .rounded(px(5.))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_xs()
+                            .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                             .text_color(rgb(label_color))
                             .when(submenu_enabled, |this| {
                                 this.cursor_pointer()
@@ -310,21 +364,23 @@ impl NyaTermApp {
                     parent_menu.child(
                         div()
                             .id(SharedString::from("activity-hide-entry"))
-                            .h(px(30.))
+                            .h(px(row_height))
+                            .flex_none()
+                            .truncate()
                             .mx_1()
                             .px_2()
-                            .rounded_sm()
+                            .rounded(px(5.))
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_xs()
+                            .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                             .text_color(rgb(palette.text))
                             .cursor_pointer()
                             .hover(|this| this.bg(rgb(palette.hover)))
                             .child(
                                 icon_slot().child(
                                     svg()
-                                        .size(px(13.))
+                                        .size(px(metrics.menu_icon_size()))
                                         .path("icons/eye.svg")
                                         .text_color(rgb(palette.text_dimmed)),
                                 ),
@@ -338,14 +394,16 @@ impl NyaTermApp {
                 ActivityBarMenuRow::Floating => parent_menu.child(
                     div()
                         .id(SharedString::from("activity-toggle-floating"))
-                        .h(px(30.))
+                        .h(px(row_height))
+                        .flex_none()
+                        .truncate()
                         .mx_1()
                         .px_2()
-                        .rounded_sm()
+                        .rounded(px(5.))
                         .flex()
                         .items_center()
                         .gap_2()
-                        .text_xs()
+                        .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                         .text_color(rgb(palette.text))
                         .cursor_pointer()
                         .hover(|this| this.bg(rgb(palette.hover)))
@@ -363,24 +421,26 @@ impl NyaTermApp {
                         .child(icon_slot().when(floating, |this| {
                             this.child(
                                 svg()
-                                    .size(px(13.))
+                                    .size(px(metrics.menu_icon_size()))
                                     .path("icons/check.svg")
                                     .text_color(rgb(palette.link)),
                             )
                         }))
-                        .child(t!("panel.floatingMode")),
+                        .child(floating_label.clone()),
                 ),
                 ActivityBarMenuRow::Labels => parent_menu.child(
                     div()
                         .id(SharedString::from("activity-toggle-labels"))
-                        .h(px(30.))
+                        .h(px(row_height))
+                        .flex_none()
+                        .truncate()
                         .mx_1()
                         .px_2()
-                        .rounded_sm()
+                        .rounded(px(5.))
                         .flex()
                         .items_center()
                         .gap_2()
-                        .text_xs()
+                        .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                         .text_color(rgb(palette.text))
                         .cursor_pointer()
                         .hover(|this| this.bg(rgb(palette.hover)))
@@ -391,7 +451,7 @@ impl NyaTermApp {
                         .child(icon_slot().when(show_labels, |this| {
                             this.child(
                                 svg()
-                                    .size(px(13.))
+                                    .size(px(metrics.menu_icon_size()))
                                     .path("icons/check.svg")
                                     .text_color(rgb(palette.link)),
                             )
@@ -401,21 +461,23 @@ impl NyaTermApp {
                 ActivityBarMenuRow::Reset => parent_menu.child(
                     div()
                         .id(SharedString::from("activity-reset-layout"))
-                        .h(px(30.))
+                        .h(px(row_height))
+                        .flex_none()
+                        .truncate()
                         .mx_1()
                         .px_2()
-                        .rounded_sm()
+                        .rounded(px(5.))
                         .flex()
                         .items_center()
                         .gap_2()
-                        .text_xs()
+                        .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                         .text_color(rgb(palette.danger))
                         .cursor_pointer()
                         .hover(|this| this.bg(rgb(palette.hover)))
                         .child(
                             icon_slot().child(
                                 svg()
-                                    .size(px(13.))
+                                    .size(px(metrics.menu_icon_size()))
                                     .path("icons/menu/reset.svg")
                                     .text_color(rgb(palette.danger)),
                             ),
@@ -436,7 +498,7 @@ impl NyaTermApp {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.close_activity_bar_context_menu(cx);
             }))
-            .child(parent_menu)
+            .child(parent_shell.child(parent_menu.overflow_y_scrollbar()))
             .when(menu.move_submenu_open && submenu_enabled, |this| {
                 this.child(
                     div()
@@ -450,10 +512,14 @@ impl NyaTermApp {
                         .border_color(rgb(palette.border))
                         .bg(self.shell_surface_color(palette.surface))
                         .shadow_lg()
-                        .py_1()
+                        .py(px(4.))
                         .flex()
                         .flex_col()
-                        .child(submenu)
+                        .child(
+                            submenu
+                                .max_h(px((submenu_h - 10.).max(1.)))
+                                .overflow_y_scrollbar(),
+                        )
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_, _, cx| cx.stop_propagation()),
                 )
@@ -518,7 +584,7 @@ impl NyaTermApp {
             .flex_none()
             .flex()
             .flex_col()
-            .border_color(rgb(palette.border))
+            .border_color(rgba(palette.hairline_border_rgba()))
             .when(side == ActivitySide::Left, |this| this.border_r_1())
             .when(side == ActivitySide::Right, |this| this.border_l_1())
             .bg(self.shell_surface_color(palette.surface))
@@ -536,8 +602,16 @@ impl NyaTermApp {
                     this.open_activity_bar_side_context_menu(panel_side, event, cx);
                 }),
             )
-            .child(top)
-            .child(bottom)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(top.flex_none())
+                    .child(bottom.flex_none())
+                    .overflow_y_scrollbar(),
+            )
     }
 
     pub(in crate::features) fn activity_zone_end_drop_target(
@@ -592,6 +666,13 @@ impl NyaTermApp {
             .map(|key| t!(key))
             .unwrap_or_else(|| Cow::Borrowed(entry.label()))
             .to_string();
+        let short_key = entry.short_label_i18n_key();
+        let translated_short = t!(short_key);
+        let rail_label = if translated_short.as_ref() == short_key {
+            entry.short_label().to_string()
+        } else {
+            translated_short.into_owned()
+        };
         let palette = self.theme_palette();
         let active_color = rgb(palette.primary);
         let icon_color = if selected {
@@ -616,13 +697,14 @@ impl NyaTermApp {
             .relative()
             .when(show_labels, |this| {
                 this.w_full()
-                    .min_h(px(48.))
-                    .px_1()
-                    .py_1()
+                    .min_h(px(self.effective_ui_metrics().activity_item_height(true)))
+                    .px(px(2.))
+                    .py(px(5.))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(2.))
+                    .justify_center()
+                    .gap(px(3.))
             })
             .when(!show_labels, |this| {
                 this.w_full()
@@ -631,9 +713,9 @@ impl NyaTermApp {
                     .items_center()
                     .justify_center()
             })
-            .rounded_sm()
+            .group("activity-button")
             .text_sm()
-            .font_weight(FontWeight(700.))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(if selected {
                 // Tauri ActivityBarButton uses primary color when active.
                 active_color
@@ -644,9 +726,16 @@ impl NyaTermApp {
             .child(
                 div()
                     .absolute()
-                    .top(px(4.))
-                    .bottom(px(4.))
-                    .w(px(2.))
+                    .inset(px(4.))
+                    .rounded(px(6.))
+                    .group_hover("activity-button", move |style| style.bg(rgb(palette.hover))),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(6.))
+                    .bottom(px(6.))
+                    .w(px(2.5))
                     .rounded_full()
                     .bg(indicator)
                     .when(side == ActivitySide::Left, |this| this.left_0())
@@ -661,16 +750,19 @@ impl NyaTermApp {
                 this.child(
                     div()
                         .w_full()
-                        .text_size(px(8.))
-                        .font_weight(FontWeight(500.))
+                        .text_size(nyaterm_ui::typography::UI_RAIL_LABEL_REMS)
+                        .line_height(nyaterm_ui::typography::UI_RAIL_LABEL_LINE)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_center()
                         .whitespace_normal()
+                        .line_clamp(2)
+                        .text_ellipsis()
                         .text_color(if selected {
                             active_color
                         } else {
                             rgb(palette.text_muted)
                         })
-                        .child(tooltip.clone()),
+                        .child(rail_label),
                 )
             })
             // Every icon represents the insertion slot immediately before it.
@@ -774,7 +866,8 @@ mod tests {
             });
             let overlay = has_menu.then(|| {
                 self.app.update(cx, |app, cx| {
-                    app.activity_bar_context_menu_overlay(cx).into_any_element()
+                    app.activity_bar_context_menu_overlay(_window, cx)
+                        .into_any_element()
                 })
             });
             let mut root = div().size_full().relative().flex().child(bar);
@@ -834,9 +927,11 @@ mod tests {
                 super::ActivityBarMenuRow::Reset,
             ]
         );
-        assert_eq!(super::activity_bar_menu_height(true), 114.);
-        assert_eq!(super::activity_bar_menu_height(false), 151.);
-        assert_eq!(super::activity_bar_submenu_height(4), 130.);
+        assert_eq!(super::activity_bar_menu_height(true, 30.), 114.);
+        assert_eq!(super::activity_bar_menu_height(false, 30.), 151.);
+        assert_eq!(super::activity_bar_submenu_height(4, 30.), 130.);
+        assert_eq!(super::activity_bar_menu_height(false, 42.), 199.);
+        assert_eq!(super::activity_bar_submenu_height(4, 42.), 178.);
     }
 
     #[test]
@@ -847,8 +942,7 @@ mod tests {
         let app = test_app(&mut cx, test_dir.path());
         cx.update_entity(&app, |app, cx| app.sync_component_theme(cx));
         let host_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |_, _| AppHost { app: host_app });
-        let cx: &mut VisualTestContext = cx;
+        let (_, ref mut cx) = cx.add_window_view(move |_, _| AppHost { app: host_app });
         draw(&app, cx);
 
         let entry_center = gpui::point(gpui::px(20.), gpui::px(22.));
@@ -897,8 +991,7 @@ mod tests {
         let app = test_app(&mut cx, test_dir.path());
         cx.update_entity(&app, |app, cx| app.sync_component_theme(cx));
         let host_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |_, _| AppHost { app: host_app });
-        let cx: &mut VisualTestContext = cx;
+        let (_, ref mut cx) = cx.add_window_view(move |_, _| AppHost { app: host_app });
         draw(&app, cx);
 
         // Optional tools start hidden, so the default layout has recovery items.
@@ -1001,7 +1094,7 @@ mod tests {
         let app = test_app(&mut cx, test_dir.path());
         app.update(&mut cx, |app, cx| app.sync_component_theme(cx));
         let host_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |_, _| AppHost { app: host_app });
+        let (_, ref mut cx) = cx.add_window_view(move |_, _| AppHost { app: host_app });
         draw(&app, cx);
         let zones = [
             ActivityBarZone::LeftTop,
@@ -1024,6 +1117,107 @@ mod tests {
                 zones.map(|zone| app.activity_entries_for_zone(zone)),
                 before
             );
+        });
+    }
+
+    #[test]
+    fn labeled_rail_widens_and_fits_short_labels_without_mid_word_breaks() {
+        nyaterm_i18n::preload().unwrap();
+        let test_dir = TestConfigDir::new("nyaterm-activity-short-labels");
+        let mut cx = TestAppContext::single();
+        let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let app = test_app(&mut cx, test_dir.path());
+        app.update(&mut cx, |app, cx| app.sync_component_theme(cx));
+        let host_app = app.clone();
+        let (_, ref mut cx) = cx.add_window_view(move |_, _| AppHost { app: host_app });
+        draw(&app, cx);
+
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.workspace_activity_bar_width(crate::features::runtime_jobs::ActivitySide::Left),
+                40.
+            );
+        });
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| app.toggle_activity_bar_labels(cx));
+        });
+        draw(&app, cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.workspace_activity_bar_width(crate::features::runtime_jobs::ActivitySide::Left),
+                56.
+            );
+        });
+
+        let entries = [
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::Transfers),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::Notes),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::Tunnels),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::SecurityAuth),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::NetworkTools),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::SyncBackupHistory),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::Plugins),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::Settings),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::Connections),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::AiAssistant),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::ActiveSessions),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::CommandHistory),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::Stats),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::GpuMonitor),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::AscendNpuMonitor),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::Processes),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::Docker),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::Ports),
+            crate::models::ActivityBarEntry::Panel(crate::models::NavItem::Services),
+            crate::models::ActivityBarEntry::QuickCommands,
+            crate::models::ActivityBarEntry::CommandSend,
+            crate::models::ActivityBarEntry::Recording,
+            crate::models::ActivityBarEntry::Lock,
+        ];
+
+        cx.update(|window, _| {
+            let font_size =
+                nyaterm_ui::typography::UI_RAIL_LABEL_REMS.to_pixels(window.rem_size());
+            // 1px rail hairline border + 2px horizontal padding on each side.
+            let standard_inner_w =
+                nyaterm_ui::sizing::UiMetrics::default().activity_bar_width(true) - 5.;
+            let compact_inner_w =
+                nyaterm_ui::sizing::UiMetrics::new(nyaterm_ui::sizing::UiDensity::Compact)
+                    .activity_bar_width(true)
+                    - 5.;
+
+            let measure = |text: &str| {
+                let mut style = window.text_style();
+                style.font_weight = gpui::FontWeight::MEDIUM;
+                let run = style.to_run(text.len());
+                f32::from(
+                    window
+                        .text_system()
+                        .shape_line(text.to_owned().into(), font_size, &[run], None)
+                        .width,
+                )
+            };
+
+            for entry in entries {
+                let key = entry.short_label_i18n_key();
+                let zh = rust_i18n::t!(key, locale = "zh-CN");
+                assert_ne!(zh.as_ref(), key);
+                assert!(
+                    measure(&zh) <= compact_inner_w,
+                    "zh-CN short label {zh:?} ({}px) should fit on one line inside compact rail ({compact_inner_w}px)",
+                    measure(&zh)
+                );
+
+                let en = rust_i18n::t!(key, locale = "en");
+                assert_ne!(en.as_ref(), key);
+                for word in en.split_whitespace() {
+                    assert!(
+                        measure(word) <= compact_inner_w && measure(word) <= standard_inner_w,
+                        "en word {word:?} in {en:?} ({}px) must not break mid-word inside compact rail ({compact_inner_w}px)",
+                        measure(word)
+                    );
+                }
+            }
         });
     }
 }

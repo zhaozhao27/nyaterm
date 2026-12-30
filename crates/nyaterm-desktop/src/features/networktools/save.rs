@@ -51,6 +51,9 @@ impl NyaTermApp {
                     NetworkToolKind::Ftp => NetworkToolDraft::Ftp(settings.ftp),
                     NetworkToolKind::Http => NetworkToolDraft::Http(settings.http),
                     NetworkToolKind::Tftp => NetworkToolDraft::Tftp(settings.tftp),
+                    NetworkToolKind::Ssh => NetworkToolDraft::Ssh(settings.ssh),
+                    NetworkToolKind::Telnet => NetworkToolDraft::Telnet(settings.telnet),
+                    NetworkToolKind::Ntp => NetworkToolDraft::Ntp(settings.ntp),
                 };
                 self.networktools.accept_saved_draft(draft, revision);
                 if was_running {
@@ -61,6 +64,8 @@ impl NyaTermApp {
                         self.networktools.take_close_on_restart(kind);
                         self.networktools.finish_operation(kind);
                         self.networktools_operation_failed(kind, message, cx);
+                    } else {
+                        self.ensure_networktools_pump(cx);
                     }
                 } else {
                     self.networktools.finish_operation(kind);

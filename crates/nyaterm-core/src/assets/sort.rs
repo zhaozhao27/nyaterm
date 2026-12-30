@@ -1,4 +1,4 @@
-//! Asset record building, filtering, and the seven-way sort.
+//! Asset record building, filtering, and the eight-way sort.
 //!
 //! Mirrors the pure logic embedded in `AssetView.tsx` and the enums in
 //! `src/components/app/start-workspace/types.ts`: it builds display records,
@@ -10,8 +10,8 @@ use std::collections::HashMap;
 
 use crate::assets::formatters::{
     AssetDisplayLabels, build_asset_search_text, compare_asset_address, format_accelerators,
-    format_asset_address, get_asset_connection_time_ms, get_disk_total_bytes, has_gpu, has_npu,
-    is_linux_asset, is_windows_asset,
+    format_asset_address, format_asset_port, get_asset_connection_time_ms, get_asset_port,
+    get_disk_total_bytes, has_gpu, has_npu, is_linux_asset, is_windows_asset,
 };
 use crate::assets::groups::{
     build_group_index, connections_for_asset_group, group_path_label_with_index,
@@ -19,13 +19,13 @@ use crate::assets::groups::{
 use crate::models::{Group, SavedConnection};
 use crate::natural_order::natural_compare;
 
-/// Which start-workspace surface opens: the classic workbench or the asset
-/// table. Matches the Tauri `StartWorkspaceMode`.
+/// Which start-workspace surface opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StartWorkspaceMode {
     #[default]
     Workbench,
     Assets,
+    Monitoring,
 }
 
 impl StartWorkspaceMode {
@@ -33,6 +33,7 @@ impl StartWorkspaceMode {
         match self {
             Self::Workbench => "workbench",
             Self::Assets => "assets",
+            Self::Monitoring => "monitoring",
         }
     }
 }
@@ -41,6 +42,7 @@ impl StartWorkspaceMode {
 pub fn parse_start_workspace_mode(value: &str) -> StartWorkspaceMode {
     match value {
         "assets" => StartWorkspaceMode::Assets,
+        "monitoring" => StartWorkspaceMode::Monitoring,
         _ => StartWorkspaceMode::Workbench,
     }
 }
@@ -71,11 +73,12 @@ pub enum AssetFilterKey {
     Tag(String),
 }
 
-/// The seven sortable columns.
+/// The eight sortable columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetSortKey {
     Name,
     Address,
+    Port,
     ConnectionTime,
     Cpu,
     Memory,
@@ -88,6 +91,7 @@ impl AssetSortKey {
         match self {
             Self::Name => "name",
             Self::Address => "address",
+            Self::Port => "port",
             Self::ConnectionTime => "connectionTime",
             Self::Cpu => "cpu",
             Self::Memory => "memory",
@@ -100,6 +104,7 @@ impl AssetSortKey {
         match value {
             "name" => Some(Self::Name),
             "address" => Some(Self::Address),
+            "port" => Some(Self::Port),
             "connectionTime" => Some(Self::ConnectionTime),
             "cpu" => Some(Self::Cpu),
             "memory" => Some(Self::Memory),
@@ -260,6 +265,14 @@ pub fn sort_asset_records(
 ) {
     records.sort_by(|left, right| match sort_state {
         None => compare_default_asset_order(left, right),
+        Some(state) if state.key == AssetSortKey::Port => {
+            let diff = compare_port(left, right, state.direction, labels);
+            if diff != Ordering::Equal {
+                diff
+            } else {
+                compare_default_asset_order(left, right)
+            }
+        }
         Some(state) if state.key == AssetSortKey::ConnectionTime => {
             let diff = compare_connection_time(left, right, state.direction);
             if diff != Ordering::Equal {
@@ -302,6 +315,7 @@ fn compare_by_sort_key(
             &format_asset_address(&left.connection, labels),
             &format_asset_address(&right.connection, labels),
         ),
+        AssetSortKey::Port => compare_port(left, right, AssetSortDirection::Asc, labels),
         AssetSortKey::ConnectionTime => {
             compare_connection_time(left, right, AssetSortDirection::Asc)
         }
@@ -365,6 +379,37 @@ fn compare_by_sort_key(
                 ),
             )
         }
+    }
+}
+
+/// Compares network ports numerically, sorting connections with a port ahead
+/// of portless ones (`LocalTerminal`, `Serial`, USB/MTP `Adb`) in both sort
+/// directions.
+fn compare_port(
+    left: &AssetRecord,
+    right: &AssetRecord,
+    direction: AssetSortDirection,
+    labels: &AssetDisplayLabels,
+) -> Ordering {
+    match (
+        get_asset_port(&left.connection),
+        get_asset_port(&right.connection),
+    ) {
+        (Some(left_port), Some(right_port)) => {
+            let base = left_port.cmp(&right_port).then_with(|| {
+                natural_compare(
+                    &format_asset_port(&left.connection, labels),
+                    &format_asset_port(&right.connection, labels),
+                )
+            });
+            match direction {
+                AssetSortDirection::Asc => base,
+                AssetSortDirection::Desc => base.reverse(),
+            }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
     }
 }
 

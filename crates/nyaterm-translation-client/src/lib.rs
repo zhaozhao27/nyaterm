@@ -1,5 +1,6 @@
 //! Native translation provider HTTP adapters. Callers own jobs and persistence.
 
+use std::io::Read as _;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,6 +17,7 @@ use nyaterm_core::translation::{
 use zed_reqwest::StatusCode;
 
 const TRANSLATION_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_TRANSLATION_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
 pub fn translate_text(
     provider: &str,
@@ -80,25 +82,13 @@ fn translate_google(
     let target = google_translate_lang(target_language);
     let client = endpoints.client()?;
     let response = client
-        .get(endpoints.url(
-            "google",
-            "https://translate.googleapis.com/translate_a/single",
-        ))
-        .query(&[
-            ("client", "gtx"),
-            ("sl", "auto"),
-            ("tl", target),
-            ("hl", target),
-            ("dt", "t"),
-            ("dt", "bd"),
-            ("dj", "1"),
-            ("source", "input"),
-            ("q", text),
-        ])
+        .post(endpoints.url("google", "https://clients5.google.com/translate_a/t"))
+        .query(&[("client", "dict-chrome-ex"), ("sl", "auto"), ("tl", target)])
+        .form(&[("q", text)])
         .send()
         .map_err(map_translation_http_error)?;
     let status = response.status();
-    let body = response.text().map_err(map_translation_http_error)?;
+    let body = read_translation_response(response)?;
     if !status.is_success() {
         return Err(format!(
             "Google translate returned {}: {}",
@@ -116,37 +106,21 @@ fn translate_microsoft(
     endpoints: &TranslationEndpoints,
 ) -> Result<TranslateResult, String> {
     let client = endpoints.client()?;
-    let auth = client
-        .get(endpoints.url(
-            "microsoft-auth",
-            "https://edge.microsoft.com/translate/auth",
-        ))
-        .send()
-        .map_err(map_translation_http_error)?;
-    let auth_status = auth.status();
-    let token = auth.text().map_err(map_translation_http_error)?;
-    if !auth_status.is_success() {
-        return Err(format!(
-            "Microsoft auth returned {}: {}",
-            status_label(auth_status),
-            token.trim()
-        ));
-    }
     let response = client
         .post(endpoints.url(
             "microsoft",
-            "https://api.cognitive.microsofttranslator.com/translate",
+            "https://edge.microsoft.com/translate/translatetext",
         ))
         .query(&[
-            ("api-version", "3.0"),
+            ("from", ""),
             ("to", microsoft_translate_lang(target_language)),
+            ("isEnterpriseClient", "false"),
         ])
-        .bearer_auth(token.trim())
-        .json(&serde_json::json!([{ "Text": text }]))
+        .json(&[text])
         .send()
         .map_err(map_translation_http_error)?;
     let status = response.status();
-    let body = response.text().map_err(map_translation_http_error)?;
+    let body = read_translation_response(response)?;
     if !status.is_success() {
         return Err(format!(
             "Microsoft translate returned {}: {}",
@@ -183,7 +157,7 @@ fn translate_deepl(
         .send()
         .map_err(map_translation_http_error)?;
     let status = response.status();
-    let body = response.text().map_err(map_translation_http_error)?;
+    let body = read_translation_response(response)?;
     if !status.is_success() {
         return Err(format!(
             "DeepL translate returned {}: {}",
@@ -223,7 +197,7 @@ fn translate_baidu(
         .send()
         .map_err(map_translation_http_error)?;
     let status = response.status();
-    let body = response.text().map_err(map_translation_http_error)?;
+    let body = read_translation_response(response)?;
     if !status.is_success() {
         return Err(format!(
             "Baidu translate returned {}: {}",
@@ -272,7 +246,7 @@ fn translate_ali(
         .send()
         .map_err(map_translation_http_error)?;
     let status = response.status();
-    let body = response.text().map_err(map_translation_http_error)?;
+    let body = read_translation_response(response)?;
     if !status.is_success() {
         return Err(format!(
             "Ali translate returned {}: {}",
@@ -316,7 +290,7 @@ fn translate_youdao(
         .send()
         .map_err(map_translation_http_error)?;
     let status = response.status();
-    let body = response.text().map_err(map_translation_http_error)?;
+    let body = read_translation_response(response)?;
     if !status.is_success() {
         return Err(format!(
             "Youdao translate returned {}: {}",
@@ -354,6 +328,27 @@ impl TranslationEndpoints {
         };
         builder.build().map_err(map_translation_http_error)
     }
+}
+
+fn read_translation_response(
+    mut response: zed_reqwest::blocking::Response,
+) -> Result<String, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_TRANSLATION_RESPONSE_BYTES)
+    {
+        return Err("translation response is too large".to_string());
+    }
+    let mut body = String::new();
+    response
+        .by_ref()
+        .take(MAX_TRANSLATION_RESPONSE_BYTES + 1)
+        .read_to_string(&mut body)
+        .map_err(|error| format!("translation response read failed: {error}"))?;
+    if body.len() as u64 > MAX_TRANSLATION_RESPONSE_BYTES {
+        return Err("translation response is too large".to_string());
+    }
+    Ok(body)
 }
 
 fn map_translation_http_error(error: zed_reqwest::Error) -> String {

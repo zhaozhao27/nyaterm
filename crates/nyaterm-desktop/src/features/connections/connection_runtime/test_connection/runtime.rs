@@ -98,6 +98,42 @@ pub(super) fn run_connection_test(
             }
             Ok(ConnectionTestSuccess::SshAuthenticated)
         }
+        // The SFTP connection type has no shell to prove; report success only
+        // after the file subsystem really answered.
+        ConnectionType::Sftp { host, port, .. } => {
+            let mut draft = connection.clone();
+            draft.id = nyaterm_core::uuid();
+            let mut config = context.build_config(&draft)?;
+            if config.proxy.is_none() && config.proxy_jump.is_none() {
+                use std::net::ToSocketAddrs as _;
+                match (host.as_str(), *port).to_socket_addrs() {
+                    Ok(addresses) => {
+                        if addresses.count() == 0 {
+                            return Err(format!("could not resolve {host}:{port}").into());
+                        }
+                    }
+                    Err(error) => {
+                        return Err(format!("could not resolve {host}:{port}: {error}").into());
+                    }
+                }
+            }
+            config.runtime_mode = nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp;
+            config.bind_attempt(attempt.clone());
+            let handle = nyaterm_transport::open_ssh_multiplex_handle(config.clone())
+                .map_err(|error| classify_ssh_failure(&format!("{error:#}")))?;
+            let probe = nyaterm_files::sftp::SftpService::with_multiplex(config, handle.clone())
+                .map_err(|error| ConnectionTestError::from(error.to_string()))
+                .and_then(|service| {
+                    service
+                        .list_dir(".")
+                        .map(|_| ())
+                        .map_err(|error| ConnectionTestError::from(error.to_string()))
+                });
+            let _ = handle.disconnect();
+            attempt.check()?;
+            probe?;
+            Ok(ConnectionTestSuccess::SftpAuthenticated)
+        }
         ConnectionType::Telnet { .. } => {
             let config = telnet_config_from_draft(connection, &context)?;
             match nyaterm_transport::probe_telnet_connection(&config, &attempt)
@@ -154,6 +190,7 @@ pub(super) fn run_connection_test(
             clipboard,
             redirection,
             reconnect: _,
+            swap_control_command: _,
         } => {
             let backend = nyaterm_remote_desktop::parse_rdp_backend(backend)
                 .map_err(|error| error.to_string())?;
@@ -284,6 +321,7 @@ pub(super) fn run_connection_test(
             stop_bits,
             backspace_mode,
             encoding,
+            disable_raw_colors,
             ..
         } => {
             if port_name.trim().is_empty() {
@@ -301,6 +339,7 @@ pub(super) fn run_connection_test(
                 stop_bits: stop_bits.clone(),
                 backspace_mode: backspace_mode.clone(),
                 encoding: encoding.clone(),
+                disable_raw_colors: *disable_raw_colors,
             };
             nyaterm_transport::probe_serial_connection(&config).map_err(|error| {
                 t!(

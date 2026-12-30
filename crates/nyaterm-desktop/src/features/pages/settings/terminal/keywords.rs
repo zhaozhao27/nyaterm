@@ -10,13 +10,15 @@ use crate::features::pages::settings::panel::SettingsPanel;
 use crate::features::view_widgets::keyword_match_option_toggles;
 use crate::models::KeywordHighlightEditorField;
 use crate::models::KeywordMatchOption;
+use crate::models::terminal::keyword_highlights::KEYWORD_REGEX_ENGINE_SELECT_ID;
 use crate::theme::ThemePalette;
 use nyaterm_core::keyword_highlight_presets::{
     builtin_keyword_rule_ids, builtin_keyword_rule_is_specialized, builtin_keyword_rule_label,
     keyword_highlight_color_palette,
 };
+use nyaterm_core::regex_engine::RegexEnginePolicy;
 use nyaterm_ui::{
-    ColorSelect, NYA_FORM_CONTROL_HEIGHT_PX, NyaColorPickerEvent, NyaColorPickerState, NyaSwitch,
+    ColorSelect, NyaColorPickerEvent, NyaColorPickerState, NyaSelectOption, NyaSwitch,
 };
 
 use super::super::{
@@ -226,7 +228,28 @@ impl SettingsPanel {
             }
             return control.child(color_select).into_any_element();
         }
-        keyword_highlight_static_input(palette, value, false, true, 96.).into_any_element()
+        keyword_highlight_static_input(self.ui_metrics(), palette, value, false, true, 96.)
+            .into_any_element()
+    }
+
+    /// The selector that picks the regex engine of the user patterns.
+    ///
+    /// The automatic mode compiles a pattern with the linear engine and falls
+    /// back to the enhanced engine for the syntax the linear one rejects. The
+    /// linear only mode keeps the paint path on the linear engine.
+    fn keyword_regex_engine_choice(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let current = match self.settings.keyword_config().engine_policy {
+            RegexEnginePolicy::Auto => "auto",
+            RegexEnginePolicy::LinearOnly => "linear_only",
+        };
+        let options = vec![
+            NyaSelectOption::new("auto", t!("settings.keywordHighlightRegexEngineAuto")),
+            NyaSelectOption::new(
+                "linear_only",
+                t!("settings.keywordHighlightRegexEngineLinearOnly"),
+            ),
+        ];
+        self.settings_choice_control(KEYWORD_REGEX_ENGINE_SELECT_ID, options, current, cx)
     }
 
     pub(in crate::features) fn keyword_highlights_settings_section(
@@ -302,6 +325,15 @@ impl SettingsPanel {
                             }),
                         )),
                 ).into_any_element(), cx))
+                .child(settings_search_item("settings.keywordHighlightRegexEngine", settings_preference_toggle_row(
+                    palette,
+                    self.content_width,
+                    t!("settings.keywordHighlightRegexEngine"),
+                    Some(SharedString::from(
+                        t!("settings.keywordHighlightRegexEngineHint").to_string(),
+                    )),
+                    self.keyword_regex_engine_choice(cx),
+                ).into_any_element(), cx))
                 .child(
                         div()
                             .flex()
@@ -314,7 +346,7 @@ impl SettingsPanel {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                             .font_weight(FontWeight(600.))
                                             .text_color(rgb(palette.text))
                                             .child(t!(
@@ -323,7 +355,7 @@ impl SettingsPanel {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                             .text_color(rgb(palette.text_muted))
                                             .child(t!(
                                                 "settings.keywordHighlightBuiltinNote",
@@ -350,7 +382,7 @@ impl SettingsPanel {
                                             .gap_2()
                                             .child(
                                                 div()
-                                                    .text_size(px(12.))
+                                                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                     .font_weight(FontWeight(600.))
                                                     .text_color(rgb(palette.text))
                                                     .child(t!(
@@ -399,7 +431,7 @@ impl SettingsPanel {
                                         .justify_center()
                                         .child(
                                             div()
-                                                .text_size(px(12.))
+                                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                 .text_color(rgb(palette.text_muted))
                                                 .child(t!(
                                                     "settings.keywordHighlightNoRules",
@@ -446,7 +478,7 @@ impl SettingsPanel {
                                         .child(input)
                                         .into_any_element()
                                 } else {
-                                    keyword_highlight_static_input(
+                                    keyword_highlight_static_input(self.ui_metrics(),
                                         palette,
                                         &rule.name,
                                         false,
@@ -508,7 +540,7 @@ impl SettingsPanel {
                                         .child(input)
                                         .into_any_element()
                                 } else {
-                                    keyword_highlight_static_input(
+                                    keyword_highlight_static_input(self.ui_metrics(),
                                         palette,
                                         &patterns_value,
                                         true,
@@ -596,7 +628,7 @@ impl SettingsPanel {
                                                 div()
                                                     .min_w_0()
                                                     .flex_1()
-                                                    .text_size(px(12.))
+                                                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                     .font_weight(FontWeight(600.))
                                                     .text_color(rgb(palette.text))
                                                     .overflow_hidden()
@@ -608,7 +640,7 @@ impl SettingsPanel {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(10.))
+                                                    .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                                                     .text_color(rgb(palette.text_muted))
                                                     .child(
                                                         t!(
@@ -646,7 +678,7 @@ impl SettingsPanel {
                                             ))
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                     .text_color(rgb(palette.text_dimmed))
                                                     .child(
                                                         svg()
@@ -705,7 +737,7 @@ impl SettingsPanel {
                                                         .gap_2()
                                                         .child(
                                                             div()
-                                                                .text_size(px(11.))
+                                                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                                 .text_color(rgb(
                                                                     palette.text_muted,
                                                                 ))
@@ -722,7 +754,7 @@ impl SettingsPanel {
                                                         .gap_2()
                                                         .child(
                                                             div()
-                                                                .text_size(px(11.))
+                                                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                                 .font_weight(FontWeight(600.))
                                                                 .text_color(rgb(palette.text_muted))
                                                                 .child(t!(
@@ -743,7 +775,7 @@ impl SettingsPanel {
                                                         ))
                                                         .child(
                                                             div()
-                                                                .text_size(px(11.))
+                                                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                                 .font_weight(FontWeight(600.))
                                                                 .text_color(rgb(palette.text_muted))
                                                                 .mt_2()
@@ -771,7 +803,7 @@ impl SettingsPanel {
                                                                 .mt_2()
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(11.))
+                                                                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                                         .text_color(rgb(palette.text_muted))
                                                                         .child(t!("settings.keywordHighlightPreview")),
                                                                 )
@@ -829,7 +861,7 @@ impl SettingsPanel {
             .gap_2()
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .font_weight(FontWeight(600.))
                     .text_color(rgb(palette.text))
                     .child(title),
@@ -837,7 +869,7 @@ impl SettingsPanel {
             .when(specialized, |group| {
                 group.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .text_color(rgb(palette.text_muted))
                         .child(t!("settings.keywordHighlightSpecializedHint")),
                 )
@@ -894,7 +926,9 @@ impl SettingsPanel {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(12.))
+                                                    .text_size(
+                                                        nyaterm_ui::typography::UI_CAPTION_REMS,
+                                                    )
                                                     .text_color(rgb(palette.text_muted))
                                                     .overflow_hidden()
                                                     .child(builtin_keyword_rule_label(id)),
@@ -926,6 +960,7 @@ impl SettingsPanel {
 }
 
 fn keyword_highlight_static_input(
+    metrics: nyaterm_ui::sizing::UiMetrics,
     palette: ThemePalette,
     value: &str,
     multi_line: bool,
@@ -937,7 +972,7 @@ fn keyword_highlight_static_input(
         .when_else(
             multi_line,
             |this| this.h(px(88.)).py_2().items_start(),
-            |this| this.h(px(NYA_FORM_CONTROL_HEIGHT_PX)).items_center(),
+            |this| this.h(px(metrics.form_control_height())).items_center(),
         )
         .px_2()
         .rounded_sm()
@@ -1016,7 +1051,7 @@ fn keyword_highlight_preview_cell(
         .gap_1()
         .child(
             div()
-                .text_size(px(10.))
+                .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                 .text_color(rgb(palette.text_muted))
                 .child(caption.into()),
         )

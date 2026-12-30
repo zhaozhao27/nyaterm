@@ -17,7 +17,6 @@ use nyaterm_ui::icons::resolve_connection_icon;
 
 const NEW_SESSION_MENU_WIDTH: f32 = 300.;
 const NEW_SESSION_SUBMENU_WIDTH: f32 = 260.;
-const NEW_SESSION_MENU_ROW_HEIGHT: f32 = 32.;
 
 fn new_session_shell_connections(connections: &[SavedConnection]) -> Vec<SavedConnection> {
     let mut shell = connections
@@ -68,6 +67,7 @@ fn new_session_connection_protocol(connection: &SavedConnection) -> &'static str
         ConnectionType::Serial { .. } => "serial",
         ConnectionType::Rdp { .. } => "rdp",
         ConnectionType::Ssh { .. } => "ssh",
+        ConnectionType::Sftp { .. } => "sftp",
         ConnectionType::Et { .. } => "et",
         ConnectionType::Mosh { .. } => "mosh",
         ConnectionType::Vnc { .. } => "vnc",
@@ -217,7 +217,7 @@ impl NyaTermApp {
                 div()
                     .px_3()
                     .py_2()
-                    .text_size(px(12.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_muted))
                     .child(t!("sessionQuickSwitcher.noSessions")),
             );
@@ -333,6 +333,58 @@ impl NyaTermApp {
                         );
                         continue;
                     }
+                    crate::models::WorkspaceTabId::Assets => {
+                        let selected = active_id.as_deref() == Some(&key);
+                        list = list.child(
+                            div()
+                                .id(gpui::SharedString::from("open-assets"))
+                                .px_3()
+                                .py_2()
+                                .flex()
+                                .gap_2()
+                                .text_xs()
+                                .cursor_pointer()
+                                .bg(rgb(if selected {
+                                    palette.hover
+                                } else {
+                                    palette.surface
+                                }))
+                                .child(ordinals.get(&key).copied().unwrap_or(index + 1).to_string())
+                                .child(t!("assets.title").to_string())
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.activate_workspace_tab(&key, cx);
+                                    app.shell.close_root_menus();
+                                    app.focus_active_workspace_surface(window, cx);
+                                })),
+                        );
+                        continue;
+                    }
+                    crate::models::WorkspaceTabId::Monitoring => {
+                        let selected = active_id.as_deref() == Some(&key);
+                        list = list.child(
+                            div()
+                                .id(gpui::SharedString::from("open-monitoring"))
+                                .px_3()
+                                .py_2()
+                                .flex()
+                                .gap_2()
+                                .text_xs()
+                                .cursor_pointer()
+                                .bg(rgb(if selected {
+                                    palette.hover
+                                } else {
+                                    palette.surface
+                                }))
+                                .child(ordinals.get(&key).copied().unwrap_or(index + 1).to_string())
+                                .child(t!("monitoring.title").to_string())
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.activate_workspace_tab(&key, cx);
+                                    app.shell.close_root_menus();
+                                    app.focus_active_workspace_surface(window, cx);
+                                })),
+                        );
+                        continue;
+                    }
                     crate::models::WorkspaceTabId::Note(id) => {
                         let (name, dirty) = self.note_tab_title(&id, cx);
                         list = list.child(
@@ -430,7 +482,7 @@ impl NyaTermApp {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("open-tabs-menu-{session_id}")))
-                        .h(px(32.))
+                        .h(px(self.effective_ui_metrics().menu_row_height()))
                         .flex_shrink_0()
                         .px_3()
                         .flex()
@@ -481,7 +533,7 @@ impl NyaTermApp {
                                 .ml(px(8.))
                                 .min_w_0()
                                 .flex_1()
-                                .text_size(px(12.))
+                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
@@ -530,7 +582,7 @@ impl NyaTermApp {
                     .px_3()
                     .flex()
                     .items_center()
-                    .text_size(px(12.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .font_weight(FontWeight(600.))
                     .text_color(rgb(palette.text_muted))
                     .child(t!("terminal.openTabs")),
@@ -577,7 +629,7 @@ impl NyaTermApp {
             .id(SharedString::from(format!(
                 "new-session-connections-{menu_id_suffix}"
             )))
-            .h(px(32.))
+            .h(px(self.effective_ui_metrics().menu_row_height()))
             .px_3()
             .flex()
             .items_center()
@@ -604,7 +656,7 @@ impl NyaTermApp {
                 div()
                     .min_w_0()
                     .flex_1()
-                    .text_size(px(12.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text))
                     .child(all_sessions_label),
             )
@@ -646,7 +698,7 @@ impl NyaTermApp {
                     .id(SharedString::from(format!(
                         "new-session-new-{menu_id_suffix}"
                     )))
-                    .h(px(32.))
+                    .h(px(self.effective_ui_metrics().menu_row_height()))
                     .px_3()
                     .flex()
                     .items_center()
@@ -670,7 +722,7 @@ impl NyaTermApp {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                             .text_color(rgb(palette.text))
                             .child(new_session_label),
                     ),
@@ -683,8 +735,8 @@ impl NyaTermApp {
                 div()
                     .px_3()
                     .py_1()
-                    .text_size(px(10.))
-                    .font_weight(FontWeight(700.))
+                    .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.text_dimmed))
                     .child(shell_sessions_label),
             );
@@ -693,7 +745,7 @@ impl NyaTermApp {
                 div()
                     .px_3()
                     .py_1()
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_dimmed))
                     .child(no_shell_sessions_label),
             );
@@ -719,8 +771,8 @@ impl NyaTermApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_size(px(10.))
-                    .font_weight(FontWeight(700.))
+                    .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.text_dimmed))
                     .child(
                         svg()
@@ -735,7 +787,7 @@ impl NyaTermApp {
                 div()
                     .px_3()
                     .py_1()
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_dimmed))
                     .child(no_recent_sessions_label),
             );
@@ -804,11 +856,11 @@ impl NyaTermApp {
         if groups.is_empty() && connections.is_empty() {
             menu = menu.child(
                 div()
-                    .h(px(NEW_SESSION_MENU_ROW_HEIGHT))
+                    .h(px(self.effective_ui_metrics().menu_row_height()))
                     .px_3()
                     .flex()
                     .items_center()
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_dimmed))
                     .child(no_saved_sessions_label),
             );
@@ -914,7 +966,7 @@ impl NyaTermApp {
             .id(SharedString::from(format!(
                 "new-session-group-{menu_id_suffix}-{depth}-{group_id}"
             )))
-            .h(px(NEW_SESSION_MENU_ROW_HEIGHT))
+            .h(px(self.effective_ui_metrics().menu_row_height()))
             .px_3()
             .flex()
             .items_center()
@@ -942,7 +994,7 @@ impl NyaTermApp {
                     .min_w_0()
                     .flex_1()
                     .overflow_hidden()
-                    .text_size(px(12.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text))
                     .child(truncate_preview(&group.name, 30)),
             )
@@ -977,7 +1029,7 @@ impl NyaTermApp {
             .id(SharedString::from(format!(
                 "new-session-all-connection-{menu_id_suffix}-{connection_id}"
             )))
-            .h(px(NEW_SESSION_MENU_ROW_HEIGHT))
+            .h(px(self.effective_ui_metrics().menu_row_height()))
             .px_3()
             .flex()
             .items_center()
@@ -1017,7 +1069,7 @@ impl NyaTermApp {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_size(px(12.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text))
                     .child(label),
             )
@@ -1074,7 +1126,7 @@ impl NyaTermApp {
             .id(SharedString::from(format!(
                 "new-session-conn-{menu_id_suffix}-{connection_id}"
             )))
-            .h(px(32.))
+            .h(px(self.effective_ui_metrics().menu_row_height()))
             .px_3()
             .flex()
             .items_center()
@@ -1114,7 +1166,7 @@ impl NyaTermApp {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_size(px(12.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text))
                     .child(label),
             )

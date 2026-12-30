@@ -575,6 +575,88 @@ impl NyaTermApp {
             }
         }
         self.flush_pending_session_frame_outputs(&mut pending_frame_outputs, &mut drain_timings);
+        // A finished handoff must not pin a plain-text session to the UI drain
+        // path for as long as its backlog lasts: the bridge only releases the
+        // handoff once its queue reaches zero, which a sustained flood never
+        // does. Take the remaining queued bytes here, on the UI thread and with
+        // nothing of ours in flight, so they stay ahead of the direct output that
+        // follows them.
+        let mut handoff_sessions = self
+            .session
+            .session_ids()
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>();
+        if let Some(active_session_id) = self.session.active_id_owned()
+            && !handoff_sessions.contains(&active_session_id)
+        {
+            handoff_sessions.push(active_session_id);
+        }
+        let mut handoff_event_budget = drain_budget
+            .max_events
+            .saturating_sub(drained_events.saturating_add(bridge_drained_ui_events));
+        let mut handoff_output_budget = drain_budget
+            .max_output_bytes
+            .saturating_sub(processed_output_bytes);
+        for session_id in handoff_sessions {
+            if handoff_event_budget == 0
+                || handoff_output_budget == 0
+                || self.session.pending_events_contain_session(&session_id)
+                || self.session.encoding_change_is_pending(&session_id)
+                || self.session_has_active_ai_capture(&session_id)
+                || !self.session_sideband_detectors_idle(&session_id)
+            {
+                continue;
+            }
+            let handoff_outputs = self.session.take_event_bridge_ui_handoff_for_direct(
+                &session_id,
+                handoff_event_budget,
+                handoff_output_budget,
+            );
+            if handoff_outputs.is_empty() {
+                continue;
+            }
+            for data in handoff_outputs {
+                handoff_event_budget = handoff_event_budget.saturating_sub(1);
+                handoff_output_budget = handoff_output_budget.saturating_sub(data.len());
+                output_event_count += 1;
+                processed_output_bytes = processed_output_bytes.saturating_add(data.len());
+                let mut chunk_timings = SessionEventDrainTimings::default();
+                let writer = self.recording.writer();
+                if !writer
+                    .capture_policy(&session_id)
+                    .include_binary_transfer_payloads
+                {
+                    writer.write_raw_output(&session_id, &data);
+                }
+                self.handle_session_output_after_sideband(
+                    &session_id,
+                    data,
+                    &mut pending_frame_outputs,
+                    &mut drain_timings,
+                    &mut chunk_timings,
+                    cx,
+                );
+            }
+            self.flush_pending_session_frame_outputs(
+                &mut pending_frame_outputs,
+                &mut drain_timings,
+            );
+            // The fence is released only after the extracted bytes are in the
+            // frame queue. New bridge output remains queued behind the fence if
+            // it arrived while this batch was being submitted.
+            self.session
+                .release_event_bridge_ui_handoff_for_direct(&session_id);
+            self.sync_session_event_bridge_session_policy(&session_id);
+            if session_event_drain_should_yield(
+                drain_started_at,
+                !self.session.pending_events_are_empty(),
+                transport_queued_events,
+                transport_queued_output_bytes,
+                drain_budget,
+            ) {
+                break;
+            }
+        }
         self.session.complete_event_bridge_ui_drain();
 
         let queued_events =
@@ -994,7 +1076,7 @@ impl NyaTermApp {
         data: &[u8],
         cx: &mut Context<Self>,
     ) {
-        if data.is_empty() {
+        if !self.ai.settings_config().terminal_error_detection_enabled || data.is_empty() {
             return;
         }
         let watched = self.session.active_id() == Some(session_id)
@@ -1093,6 +1175,44 @@ impl NyaTermApp {
         !self.xymodem_transfer_active(session_id)
             && self.zmodem_output_can_bypass_detector(session_id, data)
             && self.trzsz_output_can_bypass_detector(session_id, data)
+    }
+}
+
+#[cfg(test)]
+mod terminal_error_detection_tests {
+    use super::{ascii_word_present, terminal_output_has_error_keyword};
+    use crate::features::test_support::app_with_visible_local_session;
+    use gpui::{AppContext as _, TestAppContext};
+    use nyaterm_core::test_support::TestTempDir;
+
+    #[test]
+    fn detects_common_terminal_error_phrases() {
+        assert!(terminal_output_has_error_keyword("Permission denied"));
+        assert!(terminal_output_has_error_keyword("command failed"));
+        assert!(terminal_output_has_error_keyword("connection refused"));
+    }
+
+    #[test]
+    fn does_not_match_error_as_part_of_an_identifier() {
+        assert!(!ascii_word_present("error_code failed_task", "error"));
+        assert!(!ascii_word_present("error_code failed_task", "failed"));
+        assert!(terminal_output_has_error_keyword("request failed"));
+    }
+
+    #[test]
+    fn disabled_detection_does_not_create_an_error_banner() {
+        let root = TestTempDir::new("nyaterm-terminal-error-detection-disabled");
+        let mut cx = TestAppContext::single();
+        let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let app = app_with_visible_local_session(&mut cx, root.path(), "session");
+
+        cx.update_entity(&app, |app, cx| {
+            app.ai
+                .settings_config_mut()
+                .terminal_error_detection_enabled = false;
+            app.maybe_detect_ai_terminal_error("session", b"permission denied", cx);
+            assert!(app.ai.panel_detected_error().is_none());
+        });
     }
 }
 
@@ -1246,6 +1366,10 @@ mod recording_tests {
                             host: None,
                             port: None,
                             username: None,
+                            cols: 80,
+                            rows: 24,
+                            term_type: Some("xterm-256color".into()),
+                            encoding: "UTF-8".into(),
                             started_at: time::OffsetDateTime::now_utc(),
                         },
                         RecordingProfile {

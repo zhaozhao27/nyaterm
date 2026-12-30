@@ -87,7 +87,7 @@ impl NyaTermApp {
                     let id = option.id.clone();
                     move || format!("quick-command-category-{id}")
                 })
-                .h(px(32.))
+                .h(px(self.effective_ui_metrics().form_control_height()))
                 .flex_shrink_0()
                 .w_full()
                 .px_2()
@@ -165,8 +165,8 @@ impl NyaTermApp {
                         } else {
                             rgb(palette.hover)
                         })
-                        .text_size(px(10.))
-                        .line_height(px(10.))
+                        .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
+                        .line_height(gpui::rems(0.875))
                         .text_color(if selected {
                             rgb(palette.primary)
                         } else {
@@ -389,7 +389,7 @@ impl NyaTermApp {
                         .debug_selector(|| "quick-command-category-drop-hint".to_string())
                         .flex_shrink_0()
                         .p_2()
-                        .text_size(px(10.))
+                        .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                         .text_color(rgb(palette.link))
                         .child(hint),
                 )
@@ -466,7 +466,7 @@ impl NyaTermApp {
                     this.open_rename_quick_command_category(rename_id.clone(), window, cx);
                 })),
             NyaMenuItem::action(t!("common.delete"))
-                .icon("icons/net/delete.svg")
+                .icon("icons/settings/trash.svg")
                 .danger()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_delete_quick_command_category_confirm(delete_id.clone(), window, cx);

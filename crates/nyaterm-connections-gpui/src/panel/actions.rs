@@ -19,6 +19,7 @@ pub enum ConnectionPanelAction {
     PrepareConnectionMenu(String),
     HoverGroup(String, bool),
     ToggleGroup(String),
+    CancelRename(gpui::EntityId),
     GroupEditorKey(KeyDownEvent),
     Select {
         id: String,
@@ -27,8 +28,6 @@ pub enum ConnectionPanelAction {
     },
     Connect(String),
     Edit(String),
-    ToggleImportReport,
-    DismissImportReport,
     SearchKey {
         event: KeyDownEvent,
         restore_focus: FocusHandle,
@@ -39,6 +38,7 @@ pub enum ConnectionPanelAction {
     TemporarySsh,
     NewGroup,
     NewConnection,
+    CustomizeToolbar,
     ExpandGroup(String),
     RestoreExpandedGroups {
         opened: HashSet<String>,

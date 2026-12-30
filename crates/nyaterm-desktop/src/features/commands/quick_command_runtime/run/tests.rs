@@ -5,6 +5,7 @@ use crate::features::panels::SendCommandTabId;
 use crate::features::test_support::{app_with_visible_local_session, editor_document};
 use crate::models::{SessionLaunchConfig, WorkspaceTabId};
 use crate::test_support::{TestAppCleanup, TestConfigDir};
+use gpui::TestBackgroundExecutorExt as _;
 use gpui::{AppContext as _, Entity, TestAppContext};
 use nyaterm_core::QuickCommand;
 use nyaterm_transport::{SessionManager, TelnetSessionConfig};
@@ -18,6 +19,7 @@ fn command_with_execution_mode(execution_mode: Option<&str>) -> QuickCommand {
         id: "command-1".to_string(),
         label: "Command".to_string(),
         command: "pwd".to_string(),
+        shortcut: None,
         category_id: None,
         description: None,
         color_tag: None,
@@ -234,7 +236,7 @@ impl WireFixture {
     }
 
     fn advance(&mut self) {
-        self.cx.executor().advance_clock(Duration::from_secs(1));
+        self.cx.advance_clock(Duration::from_secs(1));
         self.cx.run_until_parked();
     }
 
@@ -256,7 +258,7 @@ impl WireFixture {
                     "staged send passed expected progress {expected}: {actual:?}"
                 );
             }
-            self.cx.executor().advance_clock(Duration::from_millis(1));
+            self.cx.advance_clock(Duration::from_millis(1));
         }
         panic!("staged send did not reach {expected:?}");
     }
@@ -276,7 +278,7 @@ impl WireFixture {
                 completed < expected,
                 "advanced past the expected send progress"
             );
-            self.cx.executor().advance_clock(Duration::from_millis(1));
+            self.cx.advance_clock(Duration::from_millis(1));
         }
         panic!("command send did not reach {expected} completed units");
     }
@@ -304,7 +306,7 @@ impl WireFixture {
             {
                 return;
             }
-            self.cx.executor().advance_clock(Duration::from_millis(5));
+            self.cx.advance_clock(Duration::from_millis(5));
         }
         let completed = self.cx.update_entity(&self.app, |app, cx| {
             app.send_command.presentation(cx).completed
@@ -726,10 +728,7 @@ fn staged_quick_command_cancellation_only_affects_competing_sync_target() {
             break;
         }
         assert!(tick < 99, "initial chunks did not reach both targets");
-        fixture
-            .cx
-            .executor()
-            .advance_clock(Duration::from_millis(1));
+        fixture.cx.advance_clock(Duration::from_millis(1));
         fixture.cx.run_until_parked();
     }
     fixture.cx.update_entity(&fixture.app, |app, _| {
@@ -868,6 +867,10 @@ fn excluding_a_staged_receiver_cancels_future_chunks_even_after_rechecking() {
         app.sync_input.toggle_broadcast_to_all();
     });
     fixture.send(r"first\psecond");
+    // The staged sender may yield between broadcast targets when the test
+    // runner is busy. Ensure both receivers have the first chunk before
+    // changing their eligibility; only the paused future chunk should cancel.
+    fixture.wait_for_staged_progress(Some(2));
     fixture.cx.update_entity(&fixture.app, |app, cx| {
         app.set_sessions_receive_sync_input(&fixture.ids, false, cx);
         app.set_sessions_receive_sync_input(&fixture.ids, true, cx);
@@ -891,7 +894,7 @@ fn ime_preedit_is_local_and_commit_reaches_each_eligible_session_once() {
             cx,
         );
     });
-    let vcx = session_focus_test_window(&mut fixture.cx, &fixture.app);
+    let vcx = &mut session_focus_test_window(&mut fixture.cx, &fixture.app);
     vcx.update(|window, cx| {
         fixture.app.update(cx, |app, cx| {
             app.replace_and_mark_text_in_range(None, "zhong", None, window, cx);
@@ -943,24 +946,27 @@ fn helper_backed_and_disconnected_sessions_are_never_terminal_sync_targets() {
         app.session
             .metadata_mut(&fixture.ids[1])
             .unwrap()
-            .launch_config = SessionLaunchConfig::Rdp(nyaterm_remote_desktop::RdpSessionConfig {
-            relay: None,
-            backend: Default::default(),
-            windows_authentication: None,
-            name: "RDP".into(),
-            host: "127.0.0.1".into(),
-            port: 3389,
-            username: String::new(),
-            domain: String::new(),
-            password: None,
-            use_nla: false,
-            certificate_policy: Default::default(),
-            administrative_session: false,
-            display: Default::default(),
-            clipboard: Default::default(),
-            reconnect: Default::default(),
-            redirection: Default::default(),
-        });
+            .launch_config = SessionLaunchConfig::Rdp(
+            nyaterm_remote_desktop::RdpSessionConfig {
+                relay: None,
+                backend: Default::default(),
+                windows_authentication: None,
+                name: "RDP".into(),
+                host: "127.0.0.1".into(),
+                port: 3389,
+                username: String::new(),
+                domain: String::new(),
+                password: None,
+                use_nla: false,
+                certificate_policy: Default::default(),
+                administrative_session: false,
+                display: Default::default(),
+                clipboard: Default::default(),
+                reconnect: Default::default(),
+                redirection: Default::default(),
+            }
+            .into(),
+        );
         app.session
             .metadata_mut(&fixture.ids[2])
             .unwrap()
@@ -1062,7 +1068,7 @@ fn explicit_stop_wakes_the_maximum_interval_without_advancing_the_clock() {
     fixture.cx.update_entity(&fixture.app, |app, _| {
         assert!(app.commands.staged_send_progress().is_none())
     });
-    fixture.cx.executor().advance_clock(Duration::from_secs(61));
+    fixture.cx.advance_clock(Duration::from_secs(61));
     fixture.cx.run_until_parked();
     fixture.assert_wire(0, b"");
 }
@@ -1112,10 +1118,7 @@ fn command_send_maximum_repeat_interval_stays_pending_and_stops_immediately() {
     });
     fixture.cx.run_until_parked();
     fixture.assert_wire(0, b"tick\r");
-    fixture
-        .cx
-        .executor()
-        .advance_clock(Duration::from_secs(120));
+    fixture.cx.advance_clock(Duration::from_secs(120));
     fixture.cx.run_until_parked();
     fixture.assert_wire(0, b"");
     fixture.cx.update_entity(&fixture.app, |app, cx| {
@@ -1837,5 +1840,260 @@ fn command_send_current_never_moves_to_new_focus_or_a_reconnected_instance() {
     fixture.assert_wire(1, b"");
     fixture.cx.update_entity(&fixture.app, |app, _| {
         assert!(!app.send_command.is_sending())
+    });
+}
+
+#[test]
+fn command_send_script_waits_each_round_and_stops_all_targets_during_pause() {
+    use crate::send_command::{SendCommandControlFocus, SendCommandMode, SendCommandTarget};
+    let mut fixture = WireFixture::new(2);
+    fixture.cx.update_entity(&fixture.app, |app, cx| {
+        app.set_send_command_target(SendCommandTarget::AllSessions, cx);
+        app.send_command.set_mode(SendCommandMode::Packet).unwrap();
+        app.send_command.set_interpret_escapes(true);
+        app.send_command.apply_draft("\\pa\\r\\p\nb".into());
+        app.send_command
+            .apply_control_input(SendCommandControlFocus::Count, "2".into());
+        app.send_command
+            .apply_control_input(SendCommandControlFocus::Interval, "1".into());
+        app.send_bottom_command(false, cx);
+        app.send_command.set_interpret_escapes(false);
+        assert!(app.send_command.presentation(cx).interpret_escapes);
+    });
+    fixture.cx.run_until_parked();
+    fixture.assert_wire(0, b"");
+    fixture.assert_wire(1, b"");
+    for (completed, expected) in [
+        (2, b"a\r".as_slice()),
+        (2, b""),
+        (4, b"b"),
+        (4, b""),
+        (6, b"a\r"),
+    ] {
+        fixture.advance();
+        fixture.wait_for_send_command_progress(completed);
+        fixture.assert_wire(0, expected);
+        fixture.assert_wire(1, expected);
+    }
+    fixture
+        .cx
+        .update_entity(&fixture.app, |app, cx| app.stop_send_command(cx));
+    fixture.advance();
+    fixture.advance();
+    fixture.assert_wire(0, b"");
+    fixture.assert_wire(1, b"");
+}
+
+#[test]
+fn local_post_login_waits_for_each_delay_and_yields_to_manual_or_explicit_input() {
+    for mode in ["normal", "manual", "explicit", "disconnected", "disabled"] {
+        let mut fixture = WireFixture::new(2);
+        let id = fixture.ids[0].clone();
+        fixture.cx.update_entity(&fixture.app, |app, cx| {
+            app.session.metadata_mut(&id).unwrap().launch_config =
+                SessionLaunchConfig::Local(nyaterm_transport::LocalSessionConfig {
+                    post_login: Some(nyaterm_core::ConnectionPostLogin {
+                        enabled: mode != "disabled",
+                        command: r"first\r\psecond".into(),
+                        interpret_escapes: true,
+                        delay_ms: 1000,
+                        interactive_enabled: false,
+                        steps: Vec::new(),
+                    }),
+                    ..Default::default()
+                });
+            let startup = (mode == "explicit")
+                .then(|| crate::models::StartupCommandRequest::explicit("override".into(), 1000));
+            app.schedule_session_start_input(id.clone(), startup, cx);
+            app.session.select_active_session(&fixture.ids[1]);
+        });
+        fixture.cx.run_until_parked();
+        fixture.assert_wire(0, b"");
+        fixture.cx.update_entity(&fixture.app, |app, _| {
+            if mode == "manual" {
+                app.write_session_raw_input_recorded(&id, b"typed").unwrap();
+            } else if mode == "disconnected" {
+                app.session.metadata_mut(&id).unwrap().disconnected = true;
+            }
+        });
+        fixture.advance();
+        if mode == "disconnected" {
+            fixture.cx.update_entity(&fixture.app, |app, _| {
+                app.session.metadata_mut(&id).unwrap().disconnected = false;
+            });
+        }
+        fixture.assert_wire(
+            0,
+            match mode {
+                "normal" => b"first\r",
+                "manual" => b"typed",
+                "explicit" => b"override\r",
+                _ => b"",
+            },
+        );
+        fixture.advance();
+        fixture.assert_wire(0, if mode == "normal" { b"second\r" } else { b"" });
+        fixture.assert_wire(1, b"");
+    }
+}
+
+fn interactive_post_login(
+    pattern: &str,
+    mode: nyaterm_core::PostLoginMatchMode,
+) -> nyaterm_core::ConnectionPostLogin {
+    interactive_post_login_with_optional(pattern, mode, false)
+}
+
+fn interactive_post_login_with_optional(
+    pattern: &str,
+    mode: nyaterm_core::PostLoginMatchMode,
+    optional: bool,
+) -> nyaterm_core::ConnectionPostLogin {
+    nyaterm_core::ConnectionPostLogin {
+        enabled: false,
+        command: String::new(),
+        interpret_escapes: false,
+        delay_ms: 0,
+        interactive_enabled: true,
+        steps: vec![nyaterm_core::PostLoginStep {
+            candidates: vec![nyaterm_core::PostLoginCandidate {
+                match_mode: mode,
+                pattern: pattern.into(),
+                send: nyaterm_core::PostLoginSend::Literal("show version".into()),
+                append_enter: true,
+                interpret_escapes: false,
+            }],
+            timeout_ms: 30_000,
+            optional,
+        }],
+    }
+}
+
+#[test]
+fn interactive_post_login_script_compiles_for_text_and_regex_rules() {
+    let mut fixture = WireFixture::new(1);
+    fixture.cx.update_entity(&fixture.app, |app, _cx| {
+        for (mode, rendered) in [
+            (nyaterm_core::PostLoginMatchMode::Text, "text(\"Router#\")"),
+            (
+                nyaterm_core::PostLoginMatchMode::Regex,
+                "regex(\"Router#\")",
+            ),
+        ] {
+            let mut bindings =
+                crate::features::commands::terminal_scripts::ScriptBindings::default();
+            let source = app
+                .post_login_script_source(&interactive_post_login("Router#", mode), &mut bindings)
+                .expect("post-login rules generate a script source");
+            assert!(
+                source.contains(&format!("wait_any(s, [{rendered}], 30000);")),
+                "generated source must close the pattern list before the timeout argument: {source}"
+            );
+            match nyaterm_automation_runtime::syntax::compile(&source) {
+                Ok(_) => {}
+                Err(diagnostics) => panic!(
+                    "generated post-login script failed to compile: {}",
+                    diagnostics
+                        .first()
+                        .map(|diagnostic| diagnostic.message.clone())
+                        .unwrap_or_default()
+                ),
+            }
+        }
+    });
+}
+
+#[test]
+fn optional_interactive_post_login_script_compiles_and_only_ignores_timeouts() {
+    let mut fixture = WireFixture::new(1);
+    fixture.cx.update_entity(&fixture.app, |app, _cx| {
+        let mut bindings = crate::features::commands::terminal_scripts::ScriptBindings::default();
+        let source = app
+            .post_login_script_source(
+                &interactive_post_login_with_optional(
+                    "Router#",
+                    nyaterm_core::PostLoginMatchMode::Text,
+                    true,
+                ),
+                &mut bindings,
+            )
+            .expect("optional post-login rules generate a script source");
+        assert!(
+            source.contains(
+                "} catch error { if error.kind != \"Timeout\" { fail(error.message); } }"
+            ),
+            "optional steps must bind the caught error and rethrow non-timeout failures: {source}"
+        );
+        let program = nyaterm_automation_runtime::syntax::compile(&source)
+            .expect("optional post-login script must compile");
+        assert!(program.warnings().is_empty());
+    });
+}
+
+#[test]
+fn jump_host_interactive_post_login_starts_a_running_script() {
+    // Interactive post-login rules on a ProxyJump target must start a script
+    // run that survives compilation and lease checks, then waits for the
+    // target prompt on the attached session.
+    let mut fixture = WireFixture::new(1);
+    let id = fixture.ids[0].clone();
+    fixture.cx.update_entity(&fixture.app, |app, cx| {
+        app.session.metadata_mut(&id).unwrap().launch_config =
+            SessionLaunchConfig::Ssh(Box::new(nyaterm_transport::SshSessionConfig {
+                name: "target-via-jump".into(),
+                proxy_jump: Some(Box::new(nyaterm_transport::SshSessionConfig {
+                    name: "jump".into(),
+                    ..Default::default()
+                })),
+                post_login: Some(interactive_post_login(
+                    "Router#",
+                    nyaterm_core::PostLoginMatchMode::Text,
+                )),
+                ..Default::default()
+            }));
+        app.schedule_session_start_input(id.clone(), None, cx);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        fixture.cx.run_until_parked();
+        let settled = fixture.cx.update_entity(&fixture.app, |app, _| {
+            app.commands
+                .scripts
+                .runs
+                .iter()
+                .rev()
+                .find(|view| view.document_name == "Post-login rules")
+                .is_some_and(|view| view.finished || view.status != "compiling")
+        });
+        if settled {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "jump-host post-login script never started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fixture.cx.run_until_parked();
+    fixture.cx.update_entity(&fixture.app, |app, _| {
+        let view = app
+            .commands
+            .scripts
+            .runs
+            .iter()
+            .rev()
+            .find(|view| view.document_name == "Post-login rules")
+            .expect("post-login run recorded");
+        assert!(
+            !view.finished,
+            "jump-host post-login script died before waiting for the prompt: status={} error={:?}",
+            view.status,
+            view.error.as_ref().map(|error| error.message.clone()),
+        );
+        assert_ne!(
+            view.status, "compile_failed",
+            "generated post-login script must compile"
+        );
+        assert!(view.error.is_none());
     });
 }

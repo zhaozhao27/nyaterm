@@ -5,7 +5,6 @@
 //! unchanged; this only moves the code.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
@@ -15,6 +14,7 @@ use super::cloud_sync::{
     cloud_sync_settings_has_secret, decrypt_cloud_sync_settings_secrets,
     encrypt_cloud_sync_settings_secrets,
 };
+use super::config_backup::{MAX_CONFIG_BACKUP_BYTES, read_config_backup_bytes};
 use super::notes::replace_notes_snapshot_in_txn;
 use super::vault::bump_ssh_key_revision;
 use super::{
@@ -22,9 +22,9 @@ use super::{
     LEGACY_TEXT_MASTER_KEY, META_MASTER_KEY, META_PORTABLE_SOURCE_PAYLOAD_HASH,
     META_PORTABLE_SOURCE_SCHEMA_VERSION, META_TABLE, OTP_ACCOUNTS_TABLE, OTP_PREFIX,
     PASSWORD_PREFIX, PORTABLE_OPAQUE_ENTITIES_TABLE, PROXIES_TABLE, PROXY_PREFIX,
-    SETTINGS_CLOUD_SYNC, SETTINGS_DEFAULT, SETTINGS_PROXY_GROUPS, SETTINGS_QUICK_COMMANDS,
-    SETTINGS_TABLE, SETTINGS_TUNNEL_GROUPS, SSH_KEY_PREFIX, StorageError, TEXT_DOCS_TABLE,
-    TUNNEL_PREFIX, TUNNELS_TABLE, VNC_KNOWN_HOSTS_TABLE, clear_prefix_in_txn,
+    SETTINGS_CLOUD_SYNC, SETTINGS_DEFAULT, SETTINGS_MONITORING_DASHBOARDS, SETTINGS_PROXY_GROUPS,
+    SETTINGS_QUICK_COMMANDS, SETTINGS_TABLE, SETTINGS_TUNNEL_GROUPS, SSH_KEY_PREFIX, StorageError,
+    TEXT_DOCS_TABLE, TUNNEL_PREFIX, TUNNELS_TABLE, VNC_KNOWN_HOSTS_TABLE, clear_prefix_in_txn,
     connection_inline_password_requires_encryption, copy_config_database, current_time_ms,
     encrypt_ai_settings_secrets, encrypt_string_secret, ensure_not_same_existing_file,
     ensure_parent_dir, entity_key, merge_unknown_json, prepare_connections_for_storage,
@@ -48,9 +48,6 @@ use nyaterm_core::{
 };
 use semver::Version;
 
-// Allow the full 64 MiB legacy redb payload plus its encrypted envelope.
-const MAX_BACKUP_BYTES: u64 = 65 * 1024 * 1024;
-
 /// The authenticated snapshot and its password travel together. The path is
 /// only for reporting; applying a confirmed backup never reopens it.
 pub struct PreparedPortableImport {
@@ -66,35 +63,7 @@ impl PreparedPortableImport {
         password: nyaterm_core::SecretString,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, StorageError> {
-        validate_config_backup_source(&path)?;
-        let mut file = std::fs::File::open(&path).map_err(StorageError::ConfigBackupRead)?;
-        let metadata = file.metadata().map_err(StorageError::ConfigBackupRead)?;
-        if !metadata.is_file() {
-            return Err(StorageError::ConfigBackupNotFile { path });
-        }
-        let too_large = || StorageError::InvalidData("encrypted backup exceeds 65 MiB".into());
-        if metadata.len() > MAX_BACKUP_BYTES {
-            return Err(too_large());
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        let mut chunk = [0; 64 * 1024];
-        loop {
-            if cancelled() {
-                return Err(StorageError::ConfigBackupRead(
-                    std::io::ErrorKind::Interrupted.into(),
-                ));
-            }
-            let n = file
-                .read(&mut chunk)
-                .map_err(StorageError::ConfigBackupRead)?;
-            if n == 0 {
-                break;
-            }
-            if bytes.len() + n > MAX_BACKUP_BYTES as usize {
-                return Err(too_large());
-            }
-            bytes.extend_from_slice(&chunk[..n]);
-        }
+        let bytes = read_config_backup_bytes(&path, MAX_CONFIG_BACKUP_BYTES, cancelled)?;
         let snapshot = decode_encrypted_raw_portable_snapshot(&bytes, password.expose_secret())?;
         Ok(Self {
             path,
@@ -127,14 +96,11 @@ impl ConnectionStore {
             "nyaterm.cloud-sync-backup-{}.nya",
             current_time_ms()
         ));
-        ensure_parent_dir(&safety_backup_path)?;
-        std::fs::write(&safety_backup_path, bytes).map_err(|source| {
-            StorageError::ConfigBackupCopy {
-                from: self.db_path().to_path_buf(),
-                to: safety_backup_path.clone(),
-                source,
-            }
-        })?;
+        let _ = write_portable_snapshot_file(
+            self.db_path().to_path_buf(),
+            &safety_backup_path,
+            &bytes,
+        )?;
 
         self.apply_fixed_sync_snapshot(snapshot, snapshot_password)?;
         Ok(Some(safety_backup_path))
@@ -192,17 +158,9 @@ impl ConnectionStore {
         let temp_path =
             config_dir.join(format!("{DATABASE_FILE}.import-{}.tmp", current_time_ms()));
         let bytes = copy_config_database(&input_path, &temp_path)?;
-        if database_path.exists() {
-            std::fs::remove_file(&database_path).map_err(|source| {
-                StorageError::ConfigBackupRemove {
-                    path: database_path.clone(),
-                    source,
-                }
-            })?;
-        }
-        std::fs::rename(&temp_path, &database_path).map_err(|source| {
+        super::replace_backup_file(&temp_path, &database_path).map_err(|source| {
             if let Some(safety_backup_path) = &safety_backup_path {
-                let _ = std::fs::copy(safety_backup_path, &database_path);
+                let _ = copy_config_database(safety_backup_path, &database_path);
             }
             StorageError::ConfigBackupRename {
                 from: temp_path,
@@ -214,7 +172,7 @@ impl ConnectionStore {
         let store =
             Self::open_with_portable_key_path(config_dir, portable_key_path).inspect_err(|_| {
                 if let Some(safety_backup_path) = &safety_backup_path {
-                    let _ = std::fs::copy(safety_backup_path, &database_path);
+                    let _ = copy_config_database(safety_backup_path, &database_path);
                 }
             })?;
         store.load_sessions()?;
@@ -245,23 +203,7 @@ impl ConnectionStore {
         )?;
         snapshot.recalculate_hash()?;
         let encoded = encode_raw_portable_snapshot(&snapshot)?;
-
-        let backup_path = output_path.as_ref().to_path_buf();
-        ensure_parent_dir(&backup_path)?;
-        std::fs::write(&backup_path, &encoded).map_err(|source| {
-            StorageError::ConfigBackupCopy {
-                from: database_path.clone(),
-                to: backup_path.clone(),
-                source,
-            }
-        })?;
-
-        Ok(ConfigBackupInfo {
-            database_path,
-            backup_path,
-            bytes: encoded.len().try_into().unwrap_or(u64::MAX),
-            safety_backup_path: None,
-        })
+        write_portable_snapshot_file(database_path, output_path, &encoded)
     }
     pub fn export_encrypted_portable_snapshot(
         config_dir: impl AsRef<Path>,
@@ -352,12 +294,7 @@ impl ConnectionStore {
             path: config_dir.to_path_buf(),
             source,
         })?;
-        let bytes =
-            std::fs::read(&input_path).map_err(|source| StorageError::ConfigBackupCopy {
-                from: input_path.clone(),
-                to: config_dir.join(DATABASE_FILE),
-                source,
-            })?;
+        let bytes = read_config_backup_bytes(&input_path, MAX_CONFIG_BACKUP_BYTES, || false)?;
         let snapshot = decode_raw_portable_snapshot(&bytes)?;
 
         let database_path = config_dir.join(DATABASE_FILE);
@@ -375,7 +312,7 @@ impl ConnectionStore {
         let store = Self::open_with_portable_key_path(config_dir, portable_key_path)?;
         if let Err(error) = store.apply_raw_portable_snapshot(&snapshot) {
             if let Some(safety_backup_path) = &safety_backup_path {
-                let _ = std::fs::copy(safety_backup_path, &database_path);
+                let _ = copy_config_database(safety_backup_path, &database_path);
             }
             return Err(error);
         }
@@ -433,14 +370,11 @@ impl ConnectionStore {
             "nyaterm.portable-import-backup-{}.nya",
             current_time_ms()
         ));
-        ensure_parent_dir(&safety_backup_path)?;
-        std::fs::write(&safety_backup_path, safety_bytes).map_err(|source| {
-            StorageError::ConfigBackupCopy {
-                from: self.db_path().to_path_buf(),
-                to: safety_backup_path.clone(),
-                source,
-            }
-        })?;
+        let _ = write_portable_snapshot_file(
+            self.db_path().to_path_buf(),
+            &safety_backup_path,
+            &safety_bytes,
+        )?;
 
         self.apply_raw_portable_snapshot_with_password(&prepared.snapshot, Some(master_password))?;
         self.load_sessions()?;
@@ -579,6 +513,12 @@ impl ConnectionStore {
                 serde_json::json!({"commands":[],"categories":[]}),
             )?)?,
         );
+        if snapshot_kind == PortableSnapshotKind::Backup {
+            snapshot.entities.insert(
+                "monitoring_dashboards".to_string(),
+                serde_json::to_string(&self.load_monitoring_dashboards()?)?,
+            );
+        }
         if snapshot_kind == PortableSnapshotKind::Backup {
             snapshot.entities.insert(
                 "terminal_macros".into(),
@@ -953,6 +893,25 @@ impl ConnectionStore {
             "quick_commands",
             std::convert::identity,
         )?;
+        if let Some(raw) = snapshot.entities.get("monitoring_dashboards") {
+            let document: nyaterm_core::MonitoringDashboardsDocument = serde_json::from_str(raw)
+                .map_err(|error| StorageError::PortableSnapshotEntity {
+                    entity: "monitoring_dashboards".to_string(),
+                    message: error.to_string(),
+                })?;
+            document
+                .validate()
+                .map_err(|error| StorageError::PortableSnapshotEntity {
+                    entity: "monitoring_dashboards".to_string(),
+                    message: error.to_string(),
+                })?;
+            write_json_in_txn(
+                &txn,
+                SETTINGS_TABLE,
+                SETTINGS_MONITORING_DASHBOARDS,
+                &document,
+            )?;
+        }
         if snapshot.meta.snapshot_kind == PortableSnapshotKind::Backup {
             write_json_in_txn(
                 &txn,
@@ -1105,6 +1064,7 @@ fn is_known_portable_entity(entity: &str) -> bool {
             | "tunnels"
             | "tunnel_groups"
             | "quick_commands"
+            | "monitoring_dashboards"
             | "terminal_macros"
             | "history"
             | "master_key_token"

@@ -67,12 +67,31 @@ impl ThemePalette {
         }
     }
 
+    /// The component kit uses one label color for normal, hover and pressed
+    /// states. Keep the palette fill intact and adjust only a failing state.
+    pub fn button_colors(self, fill: u32, hover: u32) -> (u32, u32) {
+        let label = ensure_contrast(self.on_primary, fill, 4.5);
+        let hover = if contrast_ratio(label, hover) >= 4.5 {
+            hover
+        } else {
+            self.hover_fill_for_text(fill, label)
+        };
+        (label, hover)
+    }
+
+    pub fn muted_text_on(self, background: u32) -> u32 {
+        ensure_contrast(self.text_muted, background, 4.5)
+    }
+
     /// Hover fill that improves contrast against the normal-state label color.
     ///
     /// Move a little toward white behind dark text, or toward black behind light
     /// text, instead of swapping to a hard-coded green that may lose contrast.
     pub fn hover_fill(self, fill: u32) -> u32 {
-        let text = self.text_on_fill(fill);
+        self.hover_fill_for_text(fill, self.text_on_fill(fill))
+    }
+
+    fn hover_fill_for_text(self, fill: u32, text: u32) -> u32 {
         let toward = if relative_luminance(text) < relative_luminance(fill) {
             0xffffff
         } else {
@@ -91,6 +110,58 @@ impl ThemePalette {
         relative_luminance(self.bg) < 0.5
     }
 
+    /// True when the palette intentionally enforces WCAG 3:1+ non-text border contrast.
+    pub fn is_high_contrast(self) -> bool {
+        contrast_ratio(self.border, self.bg) >= 3.0
+    }
+
+    /// Subtle structural hairline (title bar, activity rail, tab dividers) that
+    /// avoids harsh steel grid lines on light palettes while preserving high-contrast themes.
+    pub fn hairline_border_rgba(self) -> u32 {
+        let alpha = if self.is_high_contrast() {
+            0xff
+        } else if self.is_dark() {
+            0xa6
+        } else {
+            0x78
+        };
+        (self.border << 8) | alpha
+    }
+
+    /// Outer stroke for grouped preference cards and elevated containers.
+    pub fn card_border_rgba(self) -> u32 {
+        let alpha = if self.is_high_contrast() {
+            0xff
+        } else if self.is_dark() {
+            0x80
+        } else {
+            0x66
+        };
+        (self.border << 8) | alpha
+    }
+
+    /// Low-noise internal divider between adjacent rows inside a card or list.
+    pub fn divider_border_rgba(self) -> u32 {
+        let alpha = if self.is_high_contrast() {
+            0xcc
+        } else if self.is_dark() {
+            0x59
+        } else {
+            0x45
+        };
+        (self.border << 8) | alpha
+    }
+
+    /// Resting stroke for inputs, selects, and popovers. Softens steel-blue light
+    /// borders slightly toward the surface while leaving high-contrast palettes intact.
+    pub fn control_border_rgb(self) -> u32 {
+        if self.is_dark() || self.is_high_contrast() {
+            self.border
+        } else {
+            blend_rgb(self.border, self.surface, 0.28)
+        }
+    }
+
     /// The single background token for every input surface: single-line and
     /// multi-line text fields, password and search fields, number fields, and
     /// select triggers.
@@ -99,6 +170,25 @@ impl ThemePalette {
     /// Do not use this for tabs, cards, hover fills, or terminal surfaces.
     pub fn input_surface(self) -> u32 {
         self.input
+    }
+
+    /// Opaque mix of two theme colors; `amount` is the share of `tint`.
+    pub fn blend_color(base: u32, tint: u32, amount: f32) -> u32 {
+        blend_rgb(base, tint, amount)
+    }
+
+    /// Status fill derived from the theme rather than hard-coded colors: the
+    /// shell surface tinted toward `accent`, a border from the same accent, and
+    /// ordinary text re-checked against the resulting fill.
+    ///
+    /// Keeps the "tinted surface, accent border, readable label" relationship in
+    /// both light and dark palettes, including user-defined ones. Returns
+    /// `(background, border, text)`.
+    pub fn tinted_surface(self, accent: u32, weight: f32) -> (u32, u32, u32) {
+        let background = blend_rgb(self.surface, accent, weight.clamp(0.0, 1.0));
+        let border = ensure_contrast(accent, background, 2.0);
+        let text = ensure_contrast(self.text, background, 4.5);
+        (background, border, text)
     }
 
     /// Opaque full-screen backdrop of the lock screen.
@@ -240,9 +330,8 @@ fn ensure_contrast(fg: u32, bg: u32, min_ratio: f32) -> u32 {
     if contrast_ratio(fg, bg) >= min_ratio {
         return fg;
     }
-    let bg_lum = relative_luminance(bg);
-    // Prefer lightening on dark bg, darkening on light bg.
-    let target_toward_white = bg_lum < 0.5;
+    // Mid-tone fills can be too bright for white even below 0.5 luminance.
+    let target_toward_white = contrast_ratio(0xffffff, bg) >= contrast_ratio(0, bg);
     let mut best = fg;
     let mut best_ratio = contrast_ratio(fg, bg);
     for step in 1..=24 {
@@ -282,6 +371,8 @@ pub const APPEARANCE_THEME_IDS: &[&str] = &[
     "windterm-light",
     "nya-high-contrast",
     "nya-high-contrast-white",
+    "nya-modern-dark",
+    "nya-modern-light",
     "dracula",
     "nord",
     "monokai-pro",
@@ -307,6 +398,8 @@ pub fn appearance_theme_label(theme: &str) -> &'static str {
         "windterm-light" => "WindTerm Light",
         "nya-high-contrast" => "Nya HC",
         "nya-high-contrast-white" => "Nya HC White",
+        "nya-modern-dark" => "Nya Dark",
+        "nya-modern-light" => "Nya Light",
         "dracula" => "Dracula",
         "nord" => "Nord",
         "monokai-pro" => "Monokai Pro",
@@ -994,7 +1087,12 @@ pub fn theme_palette(id: &str) -> ThemePalette {
     // established RGB palettes.
     if matches!(
         id,
-        "windterm-dark" | "windterm-light" | "dracula" | "dracula-light"
+        "windterm-dark"
+            | "windterm-light"
+            | "dracula"
+            | "dracula-light"
+            | "nya-modern-dark"
+            | "nya-modern-light"
     ) {
         return palette_from_theme(&theme);
     }
@@ -1176,6 +1274,35 @@ mod tests {
     }
 
     #[test]
+    fn filled_buttons_and_secondary_labels_are_readable_for_all_themes() {
+        for &id in super::APPEARANCE_THEME_IDS {
+            let p = super::theme_palette(id);
+            for (fill, hover) in [
+                (p.primary, p.primary_hover),
+                (p.danger, p.danger_hover),
+                (p.success, p.success),
+                (p.warning, p.warning),
+            ] {
+                let (label, hot) = p.button_colors(fill, hover);
+                assert!(super::contrast_ratio(label, fill) >= 4.5, "{id} {fill:x}");
+                assert!(super::contrast_ratio(label, hot) >= 4.5, "{id} {hot:x}");
+                if super::contrast_ratio(p.on_primary, fill) >= 4.5 {
+                    assert_eq!(label, p.on_primary);
+                }
+                if super::contrast_ratio(label, hover) >= 4.5 {
+                    assert_eq!(hot, hover);
+                }
+            }
+            for surface in [p.surface, p.surface_elevated, p.input] {
+                assert!(
+                    super::contrast_ratio(p.muted_text_on(surface), surface) >= 4.5,
+                    "{id}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn confirm_buttons_stay_readable_on_pale_accent_fills() {
         // Dracula's link and success colors are pale: white text is ~1.4:1 there.
         let dracula = theme_palette("dracula");
@@ -1248,6 +1375,28 @@ mod tests {
         assert_eq!(palette.hover, 0x343746, "list.hoverBackground over #282a36");
         assert_eq!(palette.focus_ring, 0x6272a4, "focusBorder");
         assert_eq!(palette.text_dimmed, 0x6272a4, "tab.inactiveForeground");
+    }
+
+    #[test]
+    fn nya_dark_uses_dark_2026_editor_background_for_the_terminal() {
+        let dark = theme_palette("nya-modern-dark");
+        assert_eq!(dark.bg, 0x191a1b);
+        assert_eq!(dark.surface, 0x121314);
+        assert_eq!(dark.terminal_bg, dark.surface);
+        assert_eq!(dark.input, 0x202122);
+        assert_eq!(dark.hover, 0x292a2b);
+        assert_eq!(dark.border, 0x303132);
+        assert_eq!(dark.primary, 0x0078d4, "dark action blue");
+    }
+
+    #[test]
+    fn nya_light_follows_vscode_light_modern_surface_layers() {
+        let light = theme_palette("nya-modern-light");
+        assert_eq!(light.bg, 0xf8f8f8, "light activity and shell background");
+        assert_eq!(light.surface, 0xffffff, "light editor and panel surface");
+        assert_eq!(light.hover, 0xf2f2f2, "light list hover background");
+        assert_eq!(light.primary, 0x005fb8, "light action blue");
+        assert_eq!(light.terminal_bg, 0xffffff, "light terminal background");
     }
 
     #[test]

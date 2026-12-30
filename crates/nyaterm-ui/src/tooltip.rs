@@ -2,6 +2,7 @@ use gpui::{AnyView, App, IntoElement, SharedString, Styled as _, Window, px};
 use gpui_kit::component::tooltip::Tooltip;
 
 use crate::theme_bridge::component_typography;
+use crate::typography::UI_CAPTION_REMS;
 
 /// Theme-aware tooltip backed by `gpui-kit`.
 pub struct NyaTooltip {
@@ -29,7 +30,7 @@ impl NyaTooltip {
             .m(px(4.))
             .px(px(6.))
             .py(px(2.))
-            .text_size(px(11.));
+            .text_size(UI_CAPTION_REMS);
         self
     }
 
@@ -74,7 +75,7 @@ mod tests {
             );
         });
 
-        let (_, cx) = cx.add_window_view(|_, _| EmptyView);
+        let (_, ref mut cx) = cx.add_window_view(|_, _| EmptyView);
         cx.update(|window, cx| {
             let tooltip = NyaTooltip::new("安全认证")
                 .build(window, cx)
@@ -115,7 +116,7 @@ mod tests {
 
     #[gpui::test]
     fn compact_tooltip_tightens_margin_and_text_size(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| EmptyView);
+        let (_, ref mut cx) = cx.add_window_view(|_, _| EmptyView);
         cx.update(|window, cx| {
             let tooltip = NyaTooltip::new("关闭发送标签页")
                 .compact()

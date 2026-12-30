@@ -11,6 +11,12 @@
   "item.label.文档": {
     "message": "Docs"
   },
+  "item.label.插件": {
+    "message": "Plugins"
+  },
+  "item.label.下载": {
+    "message": "Download"
+  },
   "item.label.日志": {
     "message": "Changelog"
   },

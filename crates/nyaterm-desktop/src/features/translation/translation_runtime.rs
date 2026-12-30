@@ -4,8 +4,8 @@ use futures::StreamExt as _;
 use gpui::{Context, IntoElement, SharedString, Window, div, prelude::*, px, rgb};
 use nyaterm_core::TranslationSettings;
 use nyaterm_store::StoreDomain;
-use nyaterm_ui::NyaDialogWindowExt as _;
-use nyaterm_ui::NyaScrollable;
+use nyaterm_ui::text::NyaTextStyle;
+use nyaterm_ui::{NyaDialogWindowExt as _, NyaScrollable, NyaSelectableText};
 
 use crate::features::NyaTermApp;
 use crate::http::translation::translate_text;
@@ -257,6 +257,7 @@ impl NyaTermApp {
 
         let source_box = div()
             .id(SharedString::from("translation-dialog-source"))
+            .debug_selector(|| "translation-dialog-source".to_string())
             .rounded_sm()
             .border_1()
             .border_color(rgb(palette.border))
@@ -265,13 +266,23 @@ impl NyaTermApp {
             .max_h(px(120.))
             .overflow_y_scrollbar()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(gpui::rems(1.25))
             .whitespace_normal()
             .text_color(rgb(palette.text))
-            .child(source.clone());
+            .child(
+                div()
+                    .min_w_0()
+                    .w_full()
+                    .debug_selector(|| "translation-dialog-source-text".to_string())
+                    .child(
+                        NyaSelectableText::new("translation-dialog-source-text-view", source)
+                            .style(NyaTextStyle::default().foreground(palette.text)),
+                    ),
+            );
 
         let mut result_box = div()
             .id(SharedString::from("translation-dialog-result"))
+            .debug_selector(|| "translation-dialog-result".to_string())
             .rounded_sm()
             .border_1()
             .border_color(rgb(palette.border))
@@ -281,7 +292,7 @@ impl NyaTermApp {
             .max_h(px(200.))
             .overflow_y_scrollbar()
             .text_sm()
-            .line_height(px(20.))
+            .line_height(gpui::rems(1.25))
             .whitespace_normal()
             .text_color(rgb(palette.text));
         if pending {
@@ -297,7 +308,16 @@ impl NyaTermApp {
                     .child(format!("{error_label}: {detail}")),
             );
         } else if !translated.is_empty() {
-            result_box = result_box.child(translated.clone());
+            result_box = result_box.child(
+                div()
+                    .min_w_0()
+                    .w_full()
+                    .debug_selector(|| "translation-dialog-result-text".to_string())
+                    .child(
+                        NyaSelectableText::new("translation-dialog-result-text-view", translated)
+                            .style(NyaTextStyle::default().foreground(palette.text)),
+                    ),
+            );
         }
 
         div()
@@ -312,14 +332,14 @@ impl NyaTermApp {
                         .py(px(2.))
                         .rounded_sm()
                         .bg(rgb(palette.surface))
-                        .text_size(px(11.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .text_color(rgb(palette.text_muted))
                         .child(provider_label),
                 ),
             )
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_muted))
                     .child(source_label),
             )
@@ -331,14 +351,14 @@ impl NyaTermApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                             .text_color(rgb(palette.text_muted))
                             .child(translated_label),
                     )
                     .when_some(detected_label, |this, label| {
                         this.child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                 .text_color(rgb(palette.text_dimmed))
                                 .child(label),
                         )

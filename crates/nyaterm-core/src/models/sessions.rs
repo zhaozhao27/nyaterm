@@ -3,17 +3,114 @@ use serde::{Deserialize, Serialize};
 use super::{
     AssetMetadata, ConnectionAuth, ConnectionNetwork, ConnectionType, RecordingMode,
     RecordingRotationPolicy, SftpSettings, SshAlgorithmPreferences, SshProfile, SshTerminalType,
-    default_post_login_delay_ms, is_default_sftp_settings, is_standard_ssh_profile, uuid_v4,
+    default_post_login_delay_ms, default_true, is_default_sftp_settings, is_standard_ssh_profile,
+    uuid_v4,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct ConnectionPostLogin {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interpret_escapes: bool,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub command: String,
     #[serde(default = "default_post_login_delay_ms")]
     pub delay_ms: u64,
+    /// Interactive rules are an additive extension. Legacy clients only see
+    /// the fixed-command fields, so this flag stays separate from `enabled`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interactive_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<PostLoginStep>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PostLoginMatchMode {
+    #[default]
+    Text,
+    Regex,
+    Immediate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostLoginCandidate {
+    #[serde(default)]
+    pub match_mode: PostLoginMatchMode,
+    #[serde(default)]
+    pub pattern: String,
+    #[serde(default)]
+    pub send: PostLoginSend,
+    #[serde(default = "default_true")]
+    pub append_enter: bool,
+    #[serde(default)]
+    pub interpret_escapes: bool,
+}
+
+impl Default for PostLoginCandidate {
+    fn default() -> Self {
+        Self {
+            match_mode: PostLoginMatchMode::Text,
+            pattern: String::new(),
+            send: PostLoginSend::default(),
+            append_enter: true,
+            interpret_escapes: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct PostLoginStep {
+    #[serde(default)]
+    pub candidates: Vec<PostLoginCandidate>,
+    #[serde(default = "default_post_login_step_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub optional: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PostLoginSend {
+    Literal(String),
+    Password {
+        credential_id: String,
+        #[serde(default)]
+        account_id: Option<String>,
+    },
+    Otp {
+        otp_id: String,
+    },
+}
+
+impl Default for PostLoginSend {
+    fn default() -> Self {
+        Self::Literal(String::new())
+    }
+}
+
+impl std::fmt::Debug for PostLoginSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Literal(value) => f
+                .debug_struct("Literal")
+                .field("bytes", &value.len())
+                .finish(),
+            Self::Password {
+                credential_id,
+                account_id,
+            } => f
+                .debug_struct("Password")
+                .field("credential_id", credential_id)
+                .field("account_id", account_id)
+                .finish(),
+            Self::Otp { otp_id } => f.debug_struct("Otp").field("otp_id", otp_id).finish(),
+        }
+    }
+}
+
+fn default_post_login_step_timeout_ms() -> u64 {
+    30_000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -166,7 +263,34 @@ impl SavedConnection {
             ConnectionType::Vnc { .. } => "VNC",
             ConnectionType::Spice { .. } => "SPICE",
             ConnectionType::Ftp { .. } => "FTP",
+            ConnectionType::Sftp { .. } => "SFTP",
             ConnectionType::Browser { .. } => "Browser",
+        }
+    }
+
+    /// Stable catalog id of the persisted protocol.
+    ///
+    /// This is the key a connection kind uses in the default-session settings
+    /// catalog, and it is deliberately not the serde discriminator: local
+    /// terminals serialize as `local_terminal` while their catalog id is
+    /// `local`. Comparing the two spellings directly is a bug, so callers that
+    /// validate "the payload belongs to this catalog key" must go through this
+    /// mapping instead.
+    pub fn protocol_id(&self) -> &'static str {
+        match self.config {
+            ConnectionType::Et { .. } => "et",
+            ConnectionType::Mosh { .. } => "mosh",
+            ConnectionType::Ssh { .. } => "ssh",
+            ConnectionType::LocalTerminal { .. } => "local",
+            ConnectionType::Telnet { .. } => "telnet",
+            ConnectionType::Serial { .. } => "serial",
+            ConnectionType::Rdp { .. } => "rdp",
+            ConnectionType::Vnc { .. } => "vnc",
+            ConnectionType::Spice { .. } => "spice",
+            ConnectionType::Adb { .. } => "adb",
+            ConnectionType::Ftp { .. } => "ftp",
+            ConnectionType::Sftp { .. } => "sftp",
+            ConnectionType::Browser { .. } => "browser",
         }
     }
 
@@ -186,6 +310,12 @@ impl SavedConnection {
                 ..
             }
             | ConnectionType::Ssh {
+                host,
+                port,
+                username,
+                ..
+            }
+            | ConnectionType::Sftp {
                 host,
                 port,
                 username,
@@ -322,6 +452,16 @@ pub struct ConnectionExtensions(serde_json::Value);
 impl Default for ConnectionExtensions {
     fn default() -> Self {
         Self(serde_json::Value::Object(Default::default()))
+    }
+}
+
+impl ConnectionExtensions {
+    /// Fold unknown fields from an imported record into this one.
+    ///
+    /// Values already present win, so merging never rewrites a property this
+    /// build cannot interpret.
+    pub fn merge_missing_from(&mut self, other: &Self) {
+        merge_extensions(&mut self.0, &other.0);
     }
 }
 

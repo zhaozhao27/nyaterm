@@ -23,6 +23,7 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 pub(crate) const RESTART_HANDOFF_DEADLINE: Duration = Duration::from_secs(60);
 const IO_TIMEOUT: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_millis(40);
+const MAX_ACTIVATION_CONNECTIONS: usize = 32;
 
 pub(crate) enum SingleInstanceOutcome {
     Owner(SingleInstanceOwner),
@@ -33,6 +34,7 @@ pub(crate) struct SingleInstanceOwner {
     lock_file: File,
     endpoint_path: PathBuf,
     stop: Arc<AtomicBool>,
+    wake: mio::Waker,
     listener_thread: Option<JoinHandle<()>>,
     activation_tx: ActivationSender,
     activation_rx: Option<ActivationReceiver>,
@@ -53,6 +55,7 @@ impl SingleInstanceOwner {
 impl Drop for SingleInstanceOwner {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let _ = self.wake.wake();
         if let Some(listener_thread) = self.listener_thread.take() {
             let _ = listener_thread.join();
         }
@@ -156,24 +159,42 @@ fn start_owner(
     listener
         .set_nonblocking(true)
         .context("configure NyaTerm activation listener")?;
+    let mut listener = mio::net::TcpListener::from_std(listener);
+    let poll = mio::Poll::new()?;
+    poll.registry()
+        .register(&mut listener, mio::Token(0), mio::Interest::READABLE)?;
+    let wake = mio::Waker::new(poll.registry(), mio::Token(1))?;
     let address = listener.local_addr()?;
     let auth_token = *uuid::Uuid::new_v4().as_bytes();
     write_endpoint(&endpoint_path, address, auth_token)?;
 
     let (activation_tx, activation_rx) = activation_channel(ACTIVATION_QUEUE_CAPACITY);
+    let owns_channel = linked_sender.is_none();
     let activation_tx = linked_sender.unwrap_or(activation_tx);
     let stop = Arc::new(AtomicBool::new(false));
     let listener_stop = Arc::clone(&stop);
     let listener_activation_tx = activation_tx.clone();
     let listener_thread = thread::Builder::new()
         .name("nyaterm-activation-listener".to_string())
-        .spawn(move || run_listener(listener, auth_token, listener_activation_tx, listener_stop))
+        .spawn(move || {
+            let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            run_listener(
+                poll,
+                listener,
+                auth_token,
+                listener_activation_tx,
+                listener_stop,
+                owns_channel,
+                active_connections,
+            )
+        })
         .context("spawn NyaTerm activation listener")?;
 
     Ok(SingleInstanceOwner {
         lock_file,
         endpoint_path,
         stop,
+        wake,
         listener_thread: Some(listener_thread),
         activation_tx,
         activation_rx: Some(activation_rx),
@@ -181,24 +202,61 @@ fn start_owner(
 }
 
 fn run_listener(
-    listener: TcpListener,
+    mut poll: mio::Poll,
+    listener: mio::net::TcpListener,
     auth_token: [u8; 16],
     activation_tx: ActivationSender,
     stop: Arc<AtomicBool>,
+    owns_channel: bool,
+    active_connections: Arc<std::sync::atomic::AtomicUsize>,
 ) {
+    let mut events = mio::Events::with_capacity(2);
     while !stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let sender = activation_tx.clone();
-                thread::spawn(move || handle_connection(stream, auth_token, sender));
+        match poll.poll(&mut events, None) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                tracing::warn!(%error, "activation listener poll failed");
+                break;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
+            Ok(()) => {}
+        }
+        // Edge-triggered readiness must be drained before parking again.
+        while !stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if active_connections
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                            (active < MAX_ACTIVATION_CONNECTIONS).then_some(active + 1)
+                        })
+                        .is_err()
+                    {
+                        // Local clients can connect without knowing the token. Do not let a
+                        // burst of unauthenticated sockets create an unbounded number of
+                        // threads while each waits for the one-second read timeout.
+                        continue;
+                    }
+                    let sender = activation_tx.clone();
+                    let connection_counter = Arc::clone(&active_connections);
+                    if thread::Builder::new()
+                        .name("nyaterm-activation-client".to_string())
+                        .spawn(move || {
+                            handle_connection(stream.into(), auth_token, sender);
+                            connection_counter.fetch_sub(1, Ordering::Release);
+                        })
+                        .is_err()
+                    {
+                        active_connections.fetch_sub(1, Ordering::Release);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => thread::sleep(Duration::from_millis(50)),
             }
-            Err(_) => thread::sleep(Duration::from_millis(50)),
         }
     }
-    activation_tx.close();
+    if owns_channel {
+        activation_tx.close();
+    }
 }
 
 fn handle_connection(mut stream: TcpStream, auth_token: [u8; 16], activation_tx: ActivationSender) {
@@ -424,6 +482,38 @@ mod tests {
         ));
         drop(stable_owner);
         drop(preview_owner);
+    }
+
+    #[test]
+    fn stopping_an_idle_linked_listener_keeps_the_owner_channel_open() {
+        let root = temporary_root("linked-listener");
+        let primary = root.join("primary");
+        let linked = root.join("linked");
+        let SingleInstanceOutcome::Owner(mut owner) = acquire(&primary, request(1)).unwrap() else {
+            panic!("expected primary owner")
+        };
+        let mut receiver = owner.take_activation_receiver();
+        let listener =
+            super::acquire_linked(&linked, request(2), Some(owner.activation_sender())).unwrap();
+        assert!(matches!(
+            acquire(&linked, request(3)).unwrap(),
+            SingleInstanceOutcome::Forwarded
+        ));
+        assert_eq!(
+            futures::executor::block_on(receiver.recv()),
+            Some(request(3))
+        );
+        drop(listener);
+        assert!(matches!(
+            acquire(&primary, request(4)).unwrap(),
+            SingleInstanceOutcome::Forwarded
+        ));
+        assert_eq!(
+            futures::executor::block_on(receiver.recv()),
+            Some(request(4))
+        );
+        drop(owner);
+        assert_eq!(futures::executor::block_on(receiver.recv()), None);
     }
 
     #[test]

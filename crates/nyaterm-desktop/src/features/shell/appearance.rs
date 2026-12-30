@@ -31,6 +31,8 @@ impl NyaTermApp {
         settings: AppSettingsSummary,
         cx: &mut Context<Self>,
     ) {
+        let launch_at_login_changed =
+            self.settings.summary().launch_at_login != settings.launch_at_login;
         self.request_idle_lock_refresh(cx);
         let command_blocks_changed = self.settings.summary().terminal_show_command_blocks
             != settings.terminal_show_command_blocks;
@@ -56,6 +58,10 @@ impl NyaTermApp {
             settings.diagnostics_retention_days,
         );
         self.settings.replace_summary(settings);
+        self.sync_local_shell_inputs(cx);
+        if launch_at_login_changed {
+            self.reconcile_launch_at_login(cx);
+        }
         for field in TerminalSpacing::ALL {
             self.sync_terminal_spacing_input(field, cx);
         }
@@ -77,6 +83,7 @@ impl NyaTermApp {
         }
         crate::window_chrome::request_window_decoration_refresh(cx);
         self.sync_remote_monitoring_inputs(cx);
+        self.sync_browser_live_tabs_input(cx);
         self.sync_transfer_internal_editor_font_input(cx);
         self.sync_native_window_material(cx);
         if !self
@@ -783,6 +790,10 @@ impl NyaTermApp {
             return;
         }
         self.sync_component_theme(cx);
+        // Snapshots carry their own metrics even when the panel is hidden.
+        self.defer_connection_panel_snapshot_flush(cx);
+        self.defer_remote_panel_snapshot_flush(cx);
+        self.defer_ai_panel_snapshot_flush(cx);
         self.defer_transfer_panel_snapshot_flush(cx);
         self.save_appearance_settings(cx);
     }
@@ -1085,6 +1096,24 @@ fn gpui_platform_font(raw: &str, fallback: &str, monospace: bool) -> ResolvedApp
     gpui_platform_font_for_target(raw, fallback, monospace, cfg!(target_os = "windows"))
 }
 
+/// CJK families appended to non-Windows UI font fallbacks on Linux.
+///
+/// `system-ui` is not a concrete family on Linux, so a Latin-only UI font (for
+/// example Open Sans) leaves CJK runs to cosmic-text's generic fallback. At
+/// weights without an exact match cosmic-text can then select a bitmap-only
+/// face such as Unifont Sample, whose outlines are empty at UI sizes and render
+/// the text invisibly. Naming installed CJK families here lets GPUI route those
+/// runs through its own fallback chain instead. Missing families are skipped
+/// by the text system, so the list is safe on systems without them.
+const LINUX_CJK_UI_FALLBACK_FAMILIES: &[&str] = &[
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "WenQuanYi Micro Hei",
+    "WenQuanYi Zen Hei",
+    "Droid Sans Fallback",
+];
+
 fn gpui_platform_font_for_target(
     raw: &str,
     fallback: &str,
@@ -1102,6 +1131,11 @@ fn gpui_platform_font_for_target(
         })
         .collect::<Vec<_>>();
     push_unique_font(&mut families, fallback.to_string());
+    if cfg!(target_os = "linux") && !is_windows && !monospace {
+        for family in LINUX_CJK_UI_FALLBACK_FAMILIES {
+            push_unique_font(&mut families, (*family).to_string());
+        }
+    }
     let family = families
         .first()
         .cloned()
@@ -1296,6 +1330,33 @@ mod tests {
                 false,
             ),
             "JetBrains Mono"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ui_font_appends_concrete_cjk_fallbacks() {
+        let font = gpui_platform_font_for_target("Open Sans", "system-ui", false, false);
+        assert_eq!(font.family, "Open Sans");
+        let fallbacks = font
+            .fallbacks
+            .as_ref()
+            .expect("UI font keeps fallback families")
+            .fallback_list();
+        assert!(fallbacks.iter().any(|family| family == "Noto Sans CJK SC"));
+        assert!(
+            fallbacks
+                .iter()
+                .any(|family| family == "Source Han Sans SC")
+        );
+
+        // Terminal descriptors keep their configured fallback stack.
+        let terminal = gpui_platform_font_for_target("DejaVu Sans Mono", "monospace", true, false);
+        assert!(
+            !terminal
+                .fallback_families
+                .iter()
+                .any(|family| family == "Noto Sans CJK SC")
         );
     }
 }

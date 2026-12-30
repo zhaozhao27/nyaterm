@@ -18,6 +18,22 @@ use crate::action_links::{ActionLinkAction, ActionLinkTarget};
 use super::event_wake::{ANY_INTEREST, EventWake};
 pub(crate) use nyaterm_connections_gpui::models::{ConnectionEditorSection, ConnectionKindTab};
 
+/// Values a caller outside the connection feature needs to prefill.
+///
+/// Only the basic-info fields are nameable here: session parameters, credentials
+/// and the save/connect behaviour still come from the editor's own defaults, so a
+/// prefilled editor is the same draft a user would get from "new connection".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectionEditorSeed {
+    pub(crate) kind: ConnectionKindTab,
+    /// Host address for every kind except `Browser`.
+    pub(crate) host: Option<String>,
+    /// Full URL for `Browser`, which has no host field of its own.
+    pub(crate) url: Option<String>,
+    pub(crate) port: Option<u16>,
+    pub(crate) name: Option<String>,
+}
+
 /// Logical drive letters currently present on this machine (Windows only).
 /// Shared by the drive picker and its toggle handler so an explicit selection
 /// never contains drives the user cannot see in the editor.
@@ -173,6 +189,8 @@ pub(crate) enum ConnectionEditorField {
     FtpInitialDirectory,
     FtpLocalInitialDirectory,
     FtpConnectTimeout,
+    SftpInitialDirectory,
+    SftpLocalInitialDirectory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -220,7 +238,9 @@ impl ConnectionEditorField {
                 ConnectionEditorSection::Forwarding
             }
             Self::PostLoginCommand | Self::PostLoginDelay => ConnectionEditorSection::PostLogin,
-            Self::SftpShellDetectionTimeout => ConnectionEditorSection::Sftp,
+            Self::SftpShellDetectionTimeout
+            | Self::SftpInitialDirectory
+            | Self::SftpLocalInitialDirectory => ConnectionEditorSection::Sftp,
             Self::TelnetKeepAliveInterval => ConnectionEditorSection::Compatibility,
             Self::TelnetAutoLoginTimeout
             | Self::TelnetAutoLoginUsernamePrompt
@@ -381,6 +401,8 @@ pub(crate) struct ConnectionEditorState {
     pub(crate) rdp_clipboard: nyaterm_core::RdpClipboardSettings,
     pub(crate) rdp_redirection: nyaterm_core::RdpRedirectionSettings,
     pub(crate) rdp_reconnect: nyaterm_core::RdpReconnectSettings,
+    /// Exchange the physical Command and Control keys on macOS.
+    pub(crate) rdp_swap_control_command: bool,
 
     pub(crate) spice: spice::SpiceEditorDraft,
     pub(crate) vnc_security: nyaterm_core::VncSecuritySettings,
@@ -428,6 +450,10 @@ pub(crate) struct ConnectionEditorState {
     pub(crate) terminal_type: Option<nyaterm_core::SshTerminalType>,
     pub(crate) sftp_enabled: bool,
     pub(crate) sftp_compatibility_mode: bool,
+    /// Directories the SFTP file session opens its two panes in. They only
+    /// exist for the SFTP connection type; SSH keeps its login directory.
+    pub(crate) sftp_initial_directory: String,
+    pub(crate) sftp_local_initial_directory: String,
     pub(crate) sftp_cwd_follow_mode: String,
     pub(crate) sftp_shell_detection_timeout_ms: String,
     pub(crate) sftp_filename_encoding: String,
@@ -454,6 +480,8 @@ pub(crate) struct ConnectionEditorState {
     pub(crate) parity: String,
     pub(crate) flow_control: nyaterm_core::models::connection::SerialFlowControl,
     pub(crate) stop_bits: String,
+    /// Hide remote ANSI colors and inverse video for serial sessions.
+    pub(crate) disable_raw_colors: bool,
     pub(crate) raw_tcp_cli: bool,
     pub(crate) telnet_enter_mode: String,
     pub(crate) local_echo: bool,
@@ -471,8 +499,11 @@ pub(crate) struct ConnectionEditorState {
     pub(crate) telnet_auto_login_failure_prompt_regex: String,
     pub(crate) telnet_auto_login_max_retries: String,
     pub(crate) post_login_enabled: bool,
+    pub(crate) post_login_interactive_enabled: bool,
+    pub(crate) post_login_interpret_escapes: bool,
     pub(crate) post_login_command: String,
     pub(crate) post_login_delay_ms: String,
+    pub(crate) post_login_steps: Vec<nyaterm_core::PostLoginStep>,
     pub(crate) recording: Option<nyaterm_core::ConnectionRecordingSettings>,
 
     pub(crate) forwarding_tab: ConnectionEditorForwardingTab,
@@ -598,14 +629,19 @@ impl std::fmt::Debug for ConnectionEditorState {
 }
 
 impl ConnectionEditorState {
+    /// The saved-account reference the password controls act on.
+    ///
+    /// An account-identity protocol keeps that reference in `account_id`, which
+    /// is also what its picker writes; a saved-password-only protocol keeps it
+    /// in `password_id`. Asking the kind instead of listing protocols keeps FTP
+    /// and ET/Mosh from falling through to the legacy slot.
     pub(crate) fn password_account_id(&self) -> Option<&str> {
-        match self.kind {
-            ConnectionKindTab::Ssh | ConnectionKindTab::Telnet => self.account_id.as_deref(),
-            ConnectionKindTab::Rdp
-            | ConnectionKindTab::Vnc
-            | ConnectionKindTab::Spice
-            | ConnectionKindTab::Browser => self.password_id.as_deref(),
-            _ => None,
+        if self.kind.uses_account_identity() {
+            self.account_id.as_deref()
+        } else if self.kind.uses_saved_password_only() {
+            self.password_id.as_deref()
+        } else {
+            None
         }
         .filter(|id| !id.is_empty())
     }

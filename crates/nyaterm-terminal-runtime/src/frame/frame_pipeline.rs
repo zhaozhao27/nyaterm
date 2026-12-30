@@ -147,6 +147,28 @@ impl TerminalFramePipeline {
         });
         super::OutputSubscription { ready, result }
     }
+
+    pub fn set_session_triggers(
+        &self,
+        session_id: String,
+        generation: u64,
+        rules: Vec<nyaterm_core::automation::trigger_matcher::TriggerMatcherSpec>,
+    ) {
+        self.arm_event_wakes();
+        let _ = self
+            .command_tx
+            .send(TerminalFrameCommand::SetSessionTriggers {
+                session_id,
+                generation,
+                rules,
+            });
+    }
+
+    pub fn clear_session_triggers(&self, session_id: String) {
+        let _ = self
+            .command_tx
+            .send(TerminalFrameCommand::ClearSessionTriggers { session_id });
+    }
     pub fn submit_mosh_frame(
         &self,
         session_id: String,
@@ -154,6 +176,8 @@ impl TerminalFramePipeline {
         scrollback_limit: usize,
     ) {
         self.arm_event_wakes();
+        self.recording_writer
+            .write_resize(&session_id, frame.cols, frame.rows);
         self.recording_writer
             .write_raw_output(&session_id, &frame.data);
         let _ = self.command_tx.send(TerminalFrameCommand::MoshFrame {
@@ -432,8 +456,10 @@ impl TerminalFramePipeline {
     }
 
     pub fn resize_session(&self, session_id: impl Into<String>, cols: u16, rows: u16) {
+        let session_id = session_id.into();
+        self.recording_writer.write_resize(&session_id, cols, rows);
         let _ = self.command_tx.send(TerminalFrameCommand::ResizeSession {
-            session_id: session_id.into(),
+            session_id,
             cols,
             rows,
         });
@@ -469,9 +495,30 @@ impl TerminalFramePipeline {
 
     pub fn submit_synthetic_output(&self, session_id: String, text: String) {
         if !text.is_empty() {
+            let _ = self.command_tx.send(TerminalFrameCommand::SyntheticOutput {
+                session_id,
+                text,
+                continuation: false,
+            });
+        }
+    }
+
+    /// Render a continuous VT stream without publishing live-session effects.
+    pub fn submit_playback_output(&self, session_id: String, text: String) {
+        if !text.is_empty() {
+            let _ = self.command_tx.send(TerminalFrameCommand::SyntheticOutput {
+                session_id,
+                text,
+                continuation: true,
+            });
+        }
+    }
+
+    pub fn submit_local_block(&self, session_id: String, text: String) {
+        if !text.is_empty() {
             let _ = self
                 .command_tx
-                .send(TerminalFrameCommand::SyntheticOutput { session_id, text });
+                .send(TerminalFrameCommand::LocalBlock { session_id, text });
         }
     }
 

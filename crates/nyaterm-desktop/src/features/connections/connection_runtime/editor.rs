@@ -112,6 +112,9 @@ impl NyaTermApp {
             ConnectionEditorValidationError::AndroidHostInvalid => {
                 t!("android.errors.hostInvalid").into()
             }
+            ConnectionEditorValidationError::AndroidDirectoryNul => {
+                t!("android.errors.directoryNul").into()
+            }
             ConnectionEditorValidationError::AndroidDirectoryInvalid => {
                 t!("android.errors.directoryInvalid").into()
             }
@@ -171,6 +174,9 @@ impl NyaTermApp {
             }
             ConnectionEditorValidationError::PostLoginCommandRequired => {
                 t!("dialog.postLoginCommandRequired").into()
+            }
+            ConnectionEditorValidationError::PostLoginRulesInvalid => {
+                t!("dialog.postLoginRulesInvalid").into()
             }
             ConnectionEditorValidationError::PostLoginDelayInvalid => {
                 t!("dialog.postLoginDelayInvalid", min = "0", max = "60000").into()
@@ -296,6 +302,7 @@ impl NyaTermApp {
             rdp_clipboard: RdpClipboardSettings::default(),
             rdp_redirection: nyaterm_core::RdpRedirectionSettings::default(),
             rdp_reconnect: RdpReconnectSettings::default(),
+            rdp_swap_control_command: false,
 
             vnc_security: VncSecuritySettings::default(),
             vnc_display: VncDisplaySettings::default(),
@@ -339,6 +346,8 @@ impl NyaTermApp {
             terminal_type: None,
             sftp_enabled: true,
             sftp_compatibility_mode: false,
+            sftp_initial_directory: String::new(),
+            sftp_local_initial_directory: String::new(),
             sftp_cwd_follow_mode: "shell_integration".to_string(),
             sftp_shell_detection_timeout_ms: "3000".to_string(),
             sftp_pipeline_depth: None,
@@ -367,6 +376,7 @@ impl NyaTermApp {
             parity: "none".to_string(),
             flow_control: Default::default(),
             stop_bits: "1".to_string(),
+            disable_raw_colors: false,
             raw_tcp_cli: false,
             telnet_enter_mode: "cr".to_string(),
             local_echo: false,
@@ -386,8 +396,11 @@ impl NyaTermApp {
             telnet_auto_login_failure_prompt_regex: String::new(),
             telnet_auto_login_max_retries: "0".to_string(),
             post_login_enabled: false,
+            post_login_interactive_enabled: false,
+            post_login_interpret_escapes: false,
             post_login_command: String::new(),
             post_login_delay_ms: "1000".to_string(),
+            post_login_steps: Vec::new(),
             recording: None,
 
             forwarding_tab: ConnectionEditorForwardingTab::Agent,
@@ -504,6 +517,66 @@ impl NyaTermApp {
                 }
             }
         }
+        cx.notify();
+    }
+
+    /// Open the editor with basic information already filled in.
+    ///
+    /// This exists for callers that know the target already (the host scan's
+    /// "create connection" cells). It derives the draft exactly like "new
+    /// connection" — kind preparation, stored default session settings, then the
+    /// user's save/save-and-connect behaviour — and only overwrites the identity
+    /// and addressing fields afterwards, so nothing else about a new connection
+    /// changes.
+    pub(in crate::features) fn open_connection_editor_prefilled(
+        &mut self,
+        seed: crate::models::ConnectionEditorSeed,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_connection_auth_catalog(cx);
+        let connect_after_save = self.connection_editor_connect_after_save(None, false);
+        let base = self.new_connection_editor_state(None, connect_after_save);
+        let mut editor =
+            crate::features::connections::state::ConnectionFeatureState::prepare_editor_kind(
+                base, seed.kind,
+            );
+        self.apply_default_session_settings(&mut editor, cx);
+
+        editor.kind = seed.kind;
+        if let Some(host) = seed.host {
+            editor.host = host;
+        }
+        if let Some(url) = seed.url {
+            editor.browser_url = url;
+        }
+        if let Some(port) = seed.port {
+            editor.port = port.to_string();
+        }
+        if let Some(name) = seed.name {
+            editor.name = name;
+        }
+
+        let android = editor.kind == ConnectionKindTab::Adb;
+        let mtp = editor.android_mtp;
+        if editor.kind == ConnectionKindTab::Serial {
+            self.request_connection_serial_ports_refresh(cx);
+        }
+        self.connection_state.begin_editor(editor);
+        if android {
+            if mtp {
+                self.discover_mtp_devices(cx);
+            } else {
+                self.prepare_android_editor_tracker(cx);
+            }
+        }
+        self.reconcile_open_editor_password_source();
+        if self.security_secrets_locked() {
+            self.connection_state.clear_editor_secrets(cx);
+        }
+        self.connection_state.build_editor_fields(cx);
+        self.shell
+            .set_status(t!("dialog.connectionEditorOpened").to_string());
+        self.open_connection_editor_window(cx);
         cx.notify();
     }
 
@@ -866,15 +939,7 @@ impl NyaTermApp {
                 && self
                     .connection_state
                     .active_editor_draft()
-                    .is_some_and(|editor| {
-                        matches!(
-                            editor.kind,
-                            ConnectionKindTab::Et
-                                | ConnectionKindTab::Mosh
-                                | ConnectionKindTab::Ssh
-                                | ConnectionKindTab::Telnet
-                        )
-                    }));
+                    .is_some_and(|editor| editor.kind.uses_account_identity()));
         let previous_account = account_selection.then(|| {
             let id = self
                 .connection_state
@@ -958,13 +1023,7 @@ impl NyaTermApp {
         id: &str,
     ) -> Option<String> {
         let editor = self.connection_state.active_editor_draft()?;
-        if !matches!(
-            editor.kind,
-            ConnectionKindTab::Et
-                | ConnectionKindTab::Mosh
-                | ConnectionKindTab::Ssh
-                | ConnectionKindTab::Telnet
-        ) {
+        if !editor.kind.uses_account_identity() {
             return None;
         }
         if editor.account_id.as_deref() != Some(id)
@@ -999,12 +1058,10 @@ impl NyaTermApp {
         if editor.password_source != ConnectionEditorPasswordSource::Saved {
             return;
         }
-        let id = match editor.kind {
-            ConnectionKindTab::Et
-            | ConnectionKindTab::Mosh
-            | ConnectionKindTab::Ssh
-            | ConnectionKindTab::Telnet => editor.account_id.clone(),
-            _ => editor.password_id.clone(),
+        let id = if editor.kind.uses_account_identity() {
+            editor.account_id.clone()
+        } else {
+            editor.password_id.clone()
         };
         let account = id.as_ref().and_then(|id| {
             self.security
@@ -1279,6 +1336,7 @@ impl NyaTermApp {
                 ConnectionKindTab::Spice => "SPICE",
                 ConnectionKindTab::Adb => "Android",
                 ConnectionKindTab::Ftp => "FTP",
+                ConnectionKindTab::Sftp => "SFTP",
                 ConnectionKindTab::Browser => "Browser",
             };
             self.shell
@@ -1428,7 +1486,272 @@ impl NyaTermApp {
         self.connection_state.toggle_editor_flag(flag);
         self.connection_state
             .sync_telnet_keep_alive_field_disabled(cx);
+        if flag == ConnectionEditorToggle::PostLogin {
+            self.connection_state.ensure_editor_post_login_fields(cx);
+        }
         cx.notify();
+    }
+
+    pub(in crate::features) fn apply_connection_editor_rdp_display_preset(
+        &mut self,
+        preset: nyaterm_core::models::connection::RdpDisplayPreset,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .connection_state
+            .apply_editor_rdp_display_preset(preset)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn set_connection_editor_post_login_interactive(
+        &mut self,
+        interactive: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .connection_state
+            .set_editor_post_login_interactive(interactive)
+        {
+            self.connection_state.ensure_editor_post_login_fields(cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn add_connection_editor_post_login_step(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection_state.add_editor_post_login_step() {
+            self.connection_state.ensure_editor_post_login_fields(cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn move_connection_editor_post_login_step(
+        &mut self,
+        index: usize,
+        direction: i8,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .connection_state
+            .move_editor_post_login_step(index, direction)
+        {
+            self.connection_state.rebuild_editor_post_login_fields(cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn remove_connection_editor_post_login_step(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection_state.remove_editor_post_login_step(index) {
+            self.connection_state.rebuild_editor_post_login_fields(cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn add_connection_editor_post_login_candidate(
+        &mut self,
+        step_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .connection_state
+            .add_editor_post_login_candidate(step_index)
+        {
+            self.connection_state.ensure_editor_post_login_fields(cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn move_connection_editor_post_login_candidate(
+        &mut self,
+        step_index: usize,
+        candidate_index: usize,
+        direction: i8,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection_state.move_editor_post_login_candidate(
+            step_index,
+            candidate_index,
+            direction,
+        ) {
+            self.connection_state.rebuild_editor_post_login_fields(cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn remove_connection_editor_post_login_candidate(
+        &mut self,
+        step_index: usize,
+        candidate_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .connection_state
+            .remove_editor_post_login_candidate(step_index, candidate_index)
+        {
+            self.connection_state.rebuild_editor_post_login_fields(cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn toggle_connection_editor_post_login_optional(
+        &mut self,
+        step_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .connection_state
+            .toggle_editor_post_login_optional(step_index)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn set_connection_editor_post_login_candidate_mode(
+        &mut self,
+        step_index: usize,
+        candidate_index: usize,
+        mode: nyaterm_core::PostLoginMatchMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection_state.set_editor_post_login_candidate_mode(
+            step_index,
+            candidate_index,
+            mode,
+        ) {
+            self.connection_state.ensure_editor_post_login_fields(cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn set_connection_editor_post_login_credential(
+        &mut self,
+        step_index: usize,
+        candidate_index: usize,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection_state.set_editor_post_login_credential(
+            step_index,
+            candidate_index,
+            value,
+        ) {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn set_connection_editor_post_login_send_kind(
+        &mut self,
+        step_index: usize,
+        candidate_index: usize,
+        kind: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let preferred_account = self
+            .connection_state
+            .active_editor_draft()
+            .and_then(|draft| draft.account_id.or(draft.password_id));
+        let password_candidates = self
+            .security
+            .credentials()
+            .iter()
+            .flat_map(|entry| entry.prompt_candidates(self.security.passwords()))
+            .filter(|entry| entry.enabled && entry.has_password)
+            .collect::<Vec<_>>();
+        let default_password = preferred_account
+            .as_deref()
+            .and_then(|preferred| {
+                password_candidates
+                    .iter()
+                    .find(|entry| entry.account_id.as_deref() == Some(preferred))
+            })
+            .or_else(|| password_candidates.first())
+            .map(|entry| (entry.id.clone(), entry.account_id.clone()));
+        let preferred_otp = self
+            .connection_state
+            .active_editor_draft()
+            .and_then(|draft| draft.otp_id);
+        let otp_entries = self
+            .security
+            .otp_entries()
+            .iter()
+            .filter(|entry| entry.has_secret)
+            .collect::<Vec<_>>();
+        let default_otp = preferred_otp
+            .as_deref()
+            .and_then(|preferred| otp_entries.iter().find(|entry| entry.id == preferred))
+            .or_else(|| otp_entries.first())
+            .map(|entry| entry.id.clone());
+
+        if self.connection_state.set_editor_post_login_send_kind(
+            step_index,
+            candidate_index,
+            kind,
+            default_password,
+            default_otp,
+        ) {
+            self.connection_state.ensure_editor_post_login_fields(cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn toggle_connection_editor_post_login_append_enter(
+        &mut self,
+        step_index: usize,
+        candidate_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .connection_state
+            .toggle_editor_post_login_append_enter(step_index, candidate_index)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn toggle_connection_editor_post_login_interpret_escapes(
+        &mut self,
+        step_index: usize,
+        candidate_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .connection_state
+            .toggle_editor_post_login_interpret_escapes(step_index, candidate_index)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn normalize_connection_editor_post_login_field(
+        &mut self,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .connection_state
+            .normalize_editor_post_login_field(key, cx)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::features) fn apply_connection_editor_post_login_field(
+        &mut self,
+        key: &str,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection_state.set_editor_post_login_field(key, text) {
+            cx.notify();
+        }
     }
 
     pub(in crate::features) fn set_connection_editor_section(
@@ -1807,22 +2130,14 @@ impl NyaTermApp {
                                     {
                                         return;
                                     }
-                                    let select = if this
-                                        .connection_state
-                                        .active_editor_draft()
-                                        .is_some_and(|editor| {
-                                            matches!(
-                                                editor.kind,
-                                                ConnectionKindTab::Et
-                                                    | ConnectionKindTab::Mosh
-                                                    | ConnectionKindTab::Ssh
-                                                    | ConnectionKindTab::Telnet
-                                            )
-                                        }) {
-                                        ConnectionEditorSelect::Account
-                                    } else {
-                                        ConnectionEditorSelect::SavedPassword
-                                    };
+                                    let select =
+                                        if this.connection_state.active_editor_draft().is_some_and(
+                                            |editor| editor.kind.uses_account_identity(),
+                                        ) {
+                                            ConnectionEditorSelect::Account
+                                        } else {
+                                            ConnectionEditorSelect::SavedPassword
+                                        };
                                     this.reveal_connection_editor_validation(
                                         super::validation::ConnectionEditorValidationLocation {
                                             section: crate::models::ConnectionEditorSection::Basic,

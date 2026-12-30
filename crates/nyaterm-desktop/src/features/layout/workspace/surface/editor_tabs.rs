@@ -78,7 +78,7 @@ impl NyaTermApp {
             .gap_2()
             .relative()
             .border_r_1()
-            .border_color(rgb(palette.border))
+            .border_color(rgba(palette.hairline_border_rgba()))
             .when(
                 !selected && !self.workspace_title_tabs_integrated(),
                 |this| this.border_b_1(),
@@ -169,8 +169,8 @@ impl NyaTermApp {
                 div()
                     .min_w(px(12.))
                     .flex_none()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight(700.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.text_dimmed))
                     .child(number.to_string()),
             )
@@ -179,12 +179,8 @@ impl NyaTermApp {
                     .flex_1()
                     .min_w_0()
                     .max_w(px(160.))
-                    .text_size(px(12.))
-                    .font_weight(if selected {
-                        FontWeight(700.)
-                    } else {
-                        FontWeight(500.)
-                    })
+                    .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(if selected {
                         palette.text
                     } else {
@@ -321,7 +317,7 @@ impl NyaTermApp {
             .gap_2()
             .relative()
             .border_r_1()
-            .border_color(rgb(palette.border))
+            .border_color(rgba(palette.hairline_border_rgba()))
             .when(
                 !selected && !self.workspace_title_tabs_integrated(),
                 |this| this.border_b_1(),
@@ -412,8 +408,8 @@ impl NyaTermApp {
                 div()
                     .min_w(px(12.))
                     .flex_none()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight(700.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.text_dimmed))
                     .child(number.to_string()),
             )
@@ -422,12 +418,8 @@ impl NyaTermApp {
                     .flex_1()
                     .min_w_0()
                     .max_w(px(160.))
-                    .text_size(px(12.))
-                    .font_weight(if selected {
-                        FontWeight(700.)
-                    } else {
-                        FontWeight(500.)
-                    })
+                    .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(if selected {
                         palette.text
                     } else {
@@ -556,7 +548,7 @@ impl NyaTermApp {
             .gap_2()
             .relative()
             .border_r_1()
-            .border_color(rgb(palette.border))
+            .border_color(rgba(palette.hairline_border_rgba()))
             .when(
                 !selected && !self.workspace_title_tabs_integrated(),
                 |this| this.border_b_1(),
@@ -617,8 +609,8 @@ impl NyaTermApp {
                 div()
                     .min_w(px(12.))
                     .flex_none()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight(700.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.text_dimmed))
                     .child(number.to_string()),
             )
@@ -626,7 +618,7 @@ impl NyaTermApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(12.))
+                    .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                     .overflow_hidden()
                     .text_ellipsis()
                     .child(t!("fileManager.tabTitle").to_string()),
@@ -711,7 +703,7 @@ impl NyaTermApp {
             .gap_2()
             .relative()
             .border_r_1()
-            .border_color(rgb(palette.border))
+            .border_color(rgba(palette.hairline_border_rgba()))
             .when(
                 !selected && !self.workspace_title_tabs_integrated(),
                 |this| this.border_b_1(),
@@ -795,8 +787,8 @@ impl NyaTermApp {
                 div()
                     .min_w(px(12.))
                     .flex_none()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight(700.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.text_dimmed))
                     .child(number.to_string()),
             )
@@ -805,12 +797,8 @@ impl NyaTermApp {
                     .flex_1()
                     .min_w_0()
                     .max_w(px(160.))
-                    .text_size(px(12.))
-                    .font_weight(if selected {
-                        FontWeight(700.)
-                    } else {
-                        FontWeight(500.)
-                    })
+                    .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(if selected {
                         palette.text
                     } else {

@@ -19,6 +19,8 @@ use crate::session_config::{
 use crate::ssh_connection::{open_authenticated_ssh_handle, ssh_client_config};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+// Both peers perform 4096-bit DH in debug builds. Allow the normal SSH connection budget on busy CI workers.
+const GEX_TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(unix)]
 mod proxy_command;
@@ -138,22 +140,21 @@ impl TestServer {
         let port = listener.local_addr().unwrap().port();
         let observations = Arc::new(Observations::default());
         let peer_observations = Arc::clone(&observations);
-        let config = Arc::new(server::Config {
-            keys: vec![
-                russh::keys::PrivateKey::new(
-                    KeypairData::Ed25519(Ed25519Keypair::from_seed(&[17; 32])),
-                    "handshake-test",
-                )
-                .unwrap(),
-            ],
-            preferred: Preferred {
-                kex: Cow::Owned(algorithms),
-                ..Default::default()
-            },
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
+        let mut config = server::Config::default();
+        config.keys = vec![
+            russh::keys::PrivateKey::new(
+                KeypairData::Ed25519(Ed25519Keypair::from_seed(&[17; 32])),
+                "handshake-test",
+            )
+            .unwrap(),
+        ];
+        config.preferred = Preferred {
+            kex: Cow::Owned(algorithms),
             ..Default::default()
-        });
+        };
+        config.auth_rejection_time = Duration::ZERO;
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
+        let config = Arc::new(config);
         let task = tokio::spawn(async move {
             let mut sessions = JoinSet::new();
             loop {
@@ -221,10 +222,13 @@ async fn legacy_profiles_connect_to_gex_only_4096_bit_servers_without_retry() {
         let mut server = TestServer::start(vec![kex::DH_GEX_SHA256]).await;
         server.config.profile = profile;
         server.config.ssh_compatibility_mode = compatibility;
-        let (handle, _) = timeout(TEST_TIMEOUT, open_authenticated_ssh_handle(&server.config))
-            .await
-            .unwrap()
-            .unwrap();
+        let (handle, _) = timeout(
+            GEX_TEST_TIMEOUT,
+            open_authenticated_ssh_handle(&server.config),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(server.observations.connections.load(Ordering::SeqCst), 1);
         assert_eq!(
             *server.observations.gex_requests.lock().unwrap(),
@@ -243,10 +247,13 @@ async fn legacy_profiles_prefer_gex_over_group1_when_both_are_available() {
         let mut server = TestServer::start(vec![kex::DH_G1_SHA1, gex]).await;
         server.config.profile = SshSessionProfile::NetworkDevice;
         server.config.ssh_compatibility_mode = true;
-        let (handle, _) = timeout(TEST_TIMEOUT, open_authenticated_ssh_handle(&server.config))
-            .await
-            .unwrap()
-            .unwrap();
+        let (handle, _) = timeout(
+            GEX_TEST_TIMEOUT,
+            open_authenticated_ssh_handle(&server.config),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(server.observations.connections.load(Ordering::SeqCst), 1);
         assert_eq!(server.observations.gex_requests.lock().unwrap().len(), 1);
         handle

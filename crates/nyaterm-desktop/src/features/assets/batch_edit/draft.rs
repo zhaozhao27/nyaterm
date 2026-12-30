@@ -275,6 +275,9 @@ impl BatchScopeDraft {
                         edit.agent_forwarding_enabled = BatchField::Clear
                     }
                     BatchFieldKey::PostLoginEnabled => edit.post_login_enabled = BatchField::Clear,
+                    BatchFieldKey::PostLoginInterpretEscapes => {
+                        edit.post_login_interpret_escapes = BatchField::Clear
+                    }
                     BatchFieldKey::PostLoginCommand => edit.post_login_command = BatchField::Clear,
                     BatchFieldKey::PostLoginDelay => edit.post_login_delay_ms = BatchField::Clear,
                     BatchFieldKey::SshAlgorithmMode => edit.ssh_algorithm_mode = BatchField::Clear,
@@ -703,6 +706,9 @@ impl BatchScopeDraft {
                 }
                 BatchFieldKey::PostLoginEnabled => {
                     edit.post_login_enabled = self.bool_field(field);
+                }
+                BatchFieldKey::PostLoginInterpretEscapes => {
+                    edit.post_login_interpret_escapes = self.bool_field(field);
                 }
                 BatchFieldKey::PostLoginCommand => {
                     edit.post_login_command = self.text_field(field, true);
@@ -1207,6 +1213,7 @@ impl BatchScopeDraft {
                     edit.recording_mode = match self.value(field).trim() {
                         "raw" => BatchField::Set(RecordingMode::Raw),
                         "transcript" => BatchField::Set(RecordingMode::Transcript),
+                        "asciicast" => BatchField::Set(RecordingMode::Asciicast),
                         _ => return Err(self.invalid_option(field)),
                     };
                 }

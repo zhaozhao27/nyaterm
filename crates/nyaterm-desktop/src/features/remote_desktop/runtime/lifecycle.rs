@@ -27,17 +27,17 @@ impl RemoteDesktopRecovery {
         if let crate::models::SessionLaunchConfig::Rdp(config) = config {
             match self {
                 Self::Retry => {}
-                Self::RdpPassword => config.password = None,
+                Self::RdpPassword => config.session.password = None,
                 Self::RdpBackend(backend) => {
-                    config.backend = backend;
+                    config.session.backend = backend;
                     if backend == RdpBackend::Windows {
                         // The explicitly selected system component negotiates
                         // CredSSP support and obtains credentials itself.
-                        config.use_nla = true;
+                        config.session.use_nla = true;
                     }
                 }
             }
-            config.normalize_backend_settings();
+            config.session.normalize_backend_settings();
         }
     }
 }
@@ -81,7 +81,7 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(session) = self.remote_desktop.sessions.get_mut(session_id) {
-            session.state = RemoteDesktopViewState::Connecting;
+            session.set_state(RemoteDesktopViewState::Connecting);
         }
         let Some(session) = self.remote_desktop.sessions.get(session_id) else {
             return;
@@ -104,7 +104,7 @@ impl NyaTermApp {
                     use nyaterm_ui::{NyaDialogWindowExt as _, NyaInput, NyaInputState};
                     if window.has_active_nya_dialog(cx) {
                         if let Some(session) = app.remote_desktop.sessions.get_mut(&session_id) {
-                            session.state = RemoteDesktopViewState::Disconnected;
+                            session.set_state(RemoteDesktopViewState::Disconnected);
                         }
                         app.settle_remote_desktop_restore(cx);
                         return;
@@ -142,7 +142,7 @@ impl NyaTermApp {
                                 if let Some(metadata) = app.session.metadata_mut(&session_id) {
                                     match &mut metadata.launch_config {
                                         crate::models::SessionLaunchConfig::Rdp(config) => {
-                                            config.password = Some(password.into())
+                                            config.session.password = Some(password.into())
                                         }
                                         crate::models::SessionLaunchConfig::Vnc(config) => {
                                             config.password = Some(password.into())
@@ -175,7 +175,7 @@ impl NyaTermApp {
                                     app.remote_desktop.sessions.get_mut(&cancel_id)
                                 {
                                     session.start_attempt.cancel();
-                                    session.state = RemoteDesktopViewState::Disconnected;
+                                    session.set_state(RemoteDesktopViewState::Disconnected);
                                 }
                                 app.settle_remote_desktop_restore(cx);
                                 cx.notify();
@@ -258,7 +258,7 @@ impl NyaTermApp {
             .session
             .metadata(session_id)
             .map(|metadata| &metadata.launch_config)
-            && let Err(error) = config.backend.validate_config(config)
+            && let Err(error) = config.session.backend.validate_config(&config.session)
         {
             self.remote_desktop.insert_failed_session(
                 session_id.to_string(),
@@ -328,9 +328,10 @@ impl NyaTermApp {
                                 network.proxy_id.is_some() || network.proxy_jump_id.is_some()
                             });
                             config
+                                .session
                                 .backend
-                                .validate_config(config)
-                                .and_then(|()| config.backend.validate_route(has_relay))
+                                .validate_config(&config.session)
+                                .and_then(|()| config.session.backend.validate_route(has_relay))
                                 .map_err(|error| error.to_string())?;
                         }
                         Ok(config)
@@ -342,7 +343,7 @@ impl NyaTermApp {
             Err(message) => {
                 if let Some(session) = self.remote_desktop.sessions.get_mut(session_id) {
                     cancel_rdp_reconnect_schedule(session);
-                    session.state = RemoteDesktopViewState::Failed;
+                    session.set_state(RemoteDesktopViewState::Failed);
                     session.error =
                         Some(RdpError::new(RdpErrorKind::Unsupported, message.clone()).into());
                 }
@@ -355,7 +356,7 @@ impl NyaTermApp {
         let connection = connection.expect("validated saved connection");
         self.remote_desktop.routes.remove(session_id);
         match &mut config {
-            crate::models::SessionLaunchConfig::Rdp(config) => config.relay = None,
+            crate::models::SessionLaunchConfig::Rdp(config) => config.session.relay = None,
             crate::models::SessionLaunchConfig::Vnc(config) => config.relay = None,
             _ => unreachable!("remote desktop protocol"),
         }
@@ -363,7 +364,7 @@ impl NyaTermApp {
             metadata.launch_config = config;
         }
         if let Some(session) = self.remote_desktop.sessions.get_mut(session_id) {
-            session.state = RemoteDesktopViewState::Connecting;
+            session.set_state(RemoteDesktopViewState::Connecting);
             session.reconnect_at = None;
         }
         if connection
@@ -393,7 +394,7 @@ impl NyaTermApp {
                             if let Some(metadata) = app.session.metadata_mut(&session_id) {
                                 match &mut metadata.launch_config {
                                     crate::models::SessionLaunchConfig::Rdp(config) => {
-                                        config.relay = Some(route.endpoint.clone().into())
+                                        config.session.relay = Some(route.endpoint.clone().into())
                                     }
                                     crate::models::SessionLaunchConfig::Vnc(config) => {
                                         config.relay = Some(route.endpoint.clone().into())
@@ -448,7 +449,7 @@ impl NyaTermApp {
             .session
             .metadata(session_id)
             .map(|metadata| metadata.launch_config.clone())
-            && !self.ensure_rdp_restart_route(session_id, &config, cx)
+            && !self.ensure_rdp_restart_route(session_id, &config.session, cx)
         {
             return;
         }
@@ -456,7 +457,7 @@ impl NyaTermApp {
             && !self.rdp_session_auth_disabled(session_id)
             && self.session.metadata(session_id).is_some_and(|metadata| {
                 matches!(&metadata.launch_config, crate::models::SessionLaunchConfig::Rdp(config)
-                    if config.backend == RdpBackend::Builtin)
+                    if config.session.backend == RdpBackend::Builtin)
             })
         {
             // The current target and route have already been validated. Confirmation
@@ -558,11 +559,11 @@ impl NyaTermApp {
             crate::models::SessionLaunchConfig::Rdp(config) => config,
             _ => return,
         };
-        config.normalize_backend_settings();
-        if !self.ensure_rdp_restart_route(session_id, &config, cx) {
+        config.session.normalize_backend_settings();
+        if !self.ensure_rdp_restart_route(session_id, &config.session, cx) {
             return;
         }
-        if let Err(error) = config.backend.validate_config(&config) {
+        if let Err(error) = config.session.backend.validate_config(&config.session) {
             self.remote_desktop.insert_failed_session(
                 session_id.to_string(),
                 error.kind,
@@ -573,8 +574,8 @@ impl NyaTermApp {
             return;
         }
         let mut authentication_disabled = false;
-        if config.backend == RdpBackend::Builtin
-            && config.password.is_none()
+        if config.session.backend == RdpBackend::Builtin
+            && config.session.password.is_none()
             && let Some(connection_id) = metadata.source_connection_id.as_deref()
             && let Some(connection) = self
                 .connection_state
@@ -584,9 +585,9 @@ impl NyaTermApp {
         {
             authentication_disabled =
                 remote_desktop_authentication_disabled(connection.auth.as_ref());
-            config.password =
+            config.session.password =
                 inline_remote_desktop_password(connection.auth.as_ref()).map(Into::into);
-            if config.password.is_none()
+            if config.session.password.is_none()
                 && let Some(password_id) = remote_desktop_password_id(connection.auth.as_ref())
             {
                 self.request_remote_desktop_restart_password(
@@ -601,9 +602,9 @@ impl NyaTermApp {
         }
         // "No authentication" connects with an empty password (and without NLA) instead of
         // asking for one, e.g. for passwordless Windows accounts.
-        if config.backend == RdpBackend::Builtin
-            && config.use_nla
-            && config.password.is_none()
+        if config.session.backend == RdpBackend::Builtin
+            && config.session.use_nla
+            && config.session.password.is_none()
             && !authentication_disabled
         {
             self.prompt_remote_desktop_password(session_id, reset_attempts, cx);
@@ -758,7 +759,7 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(session) = self.remote_desktop.sessions.get_mut(&session_id) {
-            session.state = RemoteDesktopViewState::Connecting;
+            session.set_state(RemoteDesktopViewState::Connecting);
         }
         let Some(session) = self.remote_desktop.sessions.get(&session_id) else {
             return;
@@ -778,9 +779,7 @@ impl NyaTermApp {
                     return;
                 }
                 let password = match event.outcome {
-                    Ok(Some(entry)) => entry
-                        .password
-                        .filter(|password| !password.trim().is_empty()),
+                    Ok(Some(entry)) => entry.password.filter(|password| !password.is_empty()),
                     Ok(None) => None,
                     Err(error) => {
                         this.shell
@@ -788,7 +787,7 @@ impl NyaTermApp {
                         if let Some(session) =
                             this.remote_desktop.sessions.get_mut(&response_session_id)
                         {
-                            session.state = RemoteDesktopViewState::Failed;
+                            session.set_state(RemoteDesktopViewState::Failed);
                         }
                         this.settle_remote_desktop_restore(cx);
                         cx.notify();
@@ -805,7 +804,7 @@ impl NyaTermApp {
                 };
                 match &mut metadata.launch_config {
                     crate::models::SessionLaunchConfig::Rdp(config) if !vnc => {
-                        config.password = Some(password.into());
+                        config.session.password = Some(password.into());
                     }
                     crate::models::SessionLaunchConfig::Vnc(config) if vnc => {
                         config.password = Some(password.into());
@@ -956,7 +955,9 @@ impl NyaTermApp {
             self.session
                 .metadata(session_id)
                 .and_then(|metadata| match &metadata.launch_config {
-                    crate::models::SessionLaunchConfig::Rdp(config) => Some(&config.reconnect),
+                    crate::models::SessionLaunchConfig::Rdp(config) => {
+                        Some(&config.session.reconnect)
+                    }
                     _ => None,
                 })
         else {
@@ -974,7 +975,7 @@ impl NyaTermApp {
         session.reconnect_attempts += 1;
         let delay = rdp_reconnect_delay(session.reconnect_attempts, rand::random_range(0..250));
         session.reconnect_at = Some(Instant::now() + delay);
-        session.state = RemoteDesktopViewState::Reconnecting;
+        session.set_state(RemoteDesktopViewState::Reconnecting);
         self.shell.set_operation(ShellStatus::RdpRetry {
             delay,
             attempt: session.reconnect_attempts,
@@ -1018,8 +1019,10 @@ impl NyaTermApp {
             // Manual recovery rebuilds the current catalog entry and its route.
             if !matches!((&metadata.launch_config, saved),
                 (crate::models::SessionLaunchConfig::Rdp(current), Some(crate::models::SessionLaunchConfig::Rdp(saved)))
-                if current.host == saved.host && current.port == saved.port
-                    && current.username == saved.username && current.domain == saved.domain)
+                if current.session.host == saved.session.host
+                    && current.session.port == saved.session.port
+                    && current.session.username == saved.session.username
+                    && current.session.domain == saved.session.domain)
             {
                 return false;
             }
@@ -1035,10 +1038,10 @@ impl NyaTermApp {
             else {
                 return false;
             };
-            if config.backend != RdpBackend::Builtin || config.use_nla {
+            if config.session.backend != RdpBackend::Builtin || config.session.use_nla {
                 return false;
             }
-            config.use_nla = true;
+            config.session.use_nla = true;
         }
         if let Some(session) = self.remote_desktop.sessions.get_mut(session_id) {
             session.reconnect_at = None;
@@ -1113,7 +1116,7 @@ impl NyaTermApp {
             Instant::now()
                 + rdp_reconnect_delay(session.reconnect_attempts, rand::random_range(0..250)),
         );
-        session.state = RemoteDesktopViewState::Reconnecting;
+        session.set_state(RemoteDesktopViewState::Reconnecting);
         true
     }
 
@@ -1257,7 +1260,7 @@ pub(super) fn inline_remote_desktop_password(
     auth: Option<&nyaterm_core::ConnectionAuth>,
 ) -> Option<nyaterm_core::SecretString> {
     let auth = auth?;
-    if auth.mode == "none" {
+    if auth.mode == "none" || auth.uses_account_password() {
         return None;
     }
     if let Some(password) = auth
@@ -1274,11 +1277,18 @@ pub(super) fn remote_desktop_password_id(
     auth: Option<&nyaterm_core::ConnectionAuth>,
 ) -> Option<String> {
     let auth = auth?;
-    if auth.mode == "none"
-        || auth
-            .password
-            .as_deref()
-            .is_some_and(|password| !password.is_empty() && !auth.has_password)
+    if auth.mode == "none" {
+        return None;
+    }
+    if auth.uses_account_password()
+        && let Some(id) = auth.saved_account_id()
+    {
+        return Some(id.to_string());
+    }
+    if auth
+        .password
+        .as_deref()
+        .is_some_and(|password| !password.is_empty() && !auth.has_password)
     {
         return None;
     }

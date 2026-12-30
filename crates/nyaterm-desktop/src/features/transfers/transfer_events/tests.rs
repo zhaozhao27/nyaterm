@@ -27,7 +27,7 @@ fn external_conflict_keeps_the_job_and_requires_a_new_upload_decision() {
     let test_dir = TestConfigDir::new("nyaterm-external-conflict");
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     let local = test_dir.path().join("document.bin");
     vcx.update(|window, cx| {
         app.update(cx, |app, cx| {
@@ -75,7 +75,7 @@ fn external_workspace_path_is_unknown_until_prepared_and_finished_path_is_author
     let test_dir = TestConfigDir::new("nyaterm-external-prepared-path");
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     let prepared = test_dir.path().join("local/example.txt");
     let opened = test_dir.path().join("final/example.txt");
     // A closed source session lets this test inspect completion without starting a watcher.
@@ -139,7 +139,7 @@ fn prepared_workspace_for_a_removed_job_is_ignored() {
     let test_dir = TestConfigDir::new("nyaterm-external-late-prepared");
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     vcx.update(|window, cx| {
         app.update(cx, |app, cx| {
             assert!(!app.apply_transfer_event(
@@ -162,7 +162,7 @@ fn external_open_completion_watches_the_final_path_and_reports_changes_from_it()
     let test_dir = TestConfigDir::new("nyaterm-external-final-watch");
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     let path = test_dir.path().join("LocalAppData 文件.txt");
     std::fs::write(&path, "original").unwrap();
     let baseline = nyaterm_files::local_revision::read_local_file_version(&path, || false).unwrap();
@@ -216,7 +216,7 @@ fn closing_shared_app_child_window_keeps_transfer_events_alive() {
     let test_dir = TestConfigDir::new("nyaterm-transfer-child-close");
     let mut cx = TestAppContext::single();
     let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, main) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut main) = hosted(&mut cx, test_dir.path());
     let mut main = main.clone();
     let sender = main.update(|_, cx| {
         app.update(cx, |app, cx| {
@@ -234,7 +234,7 @@ fn closing_shared_app_child_window_keeps_transfer_events_alive() {
 
     // Like the upload prompt, the child reads the shared app while rendering, then closes.
     let child_app = app.clone();
-    let (_, child) = cx.add_window_view(move |_, _| AppHost { app: child_app });
+    let (_, ref mut child) = cx.add_window_view(move |_, _| AppHost { app: child_app });
     child.run_until_parked();
     child.update(|window, _| window.remove_window());
     sender
@@ -282,7 +282,7 @@ fn saved_transfer_with_retained_backup_stays_completed_and_shows_the_backup() {
     let test_dir = TestConfigDir::new("nyaterm-transfer-backup-warning");
     let mut cx = TestAppContext::single();
     let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     let sender = vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.transfer.enqueue_transfer_job(running_job("saved"));
@@ -319,7 +319,7 @@ fn skipped_job_does_not_cancel_other_batch_jobs() {
     let test_dir = TestConfigDir::new("nyaterm-transfer-batch-skip");
     let mut cx = TestAppContext::single();
     let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     let sender = vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             for id in ["skipped", "completed", "running"] {
@@ -402,14 +402,10 @@ impl Render for AppHost {
     }
 }
 
-fn hosted<'a>(
-    cx: &'a mut TestAppContext,
-    root: &Path,
-) -> (Entity<NyaTermApp>, &'a mut VisualTestContext) {
+fn hosted(cx: &mut TestAppContext, root: &Path) -> (Entity<NyaTermApp>, VisualTestContext) {
     let app = app(cx, root);
     let host_app = app.clone();
     let (_, vcx) = cx.add_window_view(move |_, _| AppHost { app: host_app });
-    let vcx: &mut VisualTestContext = vcx;
     vcx.run_until_parked();
     (app, vcx)
 }
@@ -463,7 +459,7 @@ fn adb_upload_completion_updates_the_original_sessions_cache_after_a_tab_switch(
         "original",
         "/device",
     );
-    let vcx = crate::features::test_support::session_focus_test_window(&mut cx, &app);
+    let vcx = &mut crate::features::test_support::session_focus_test_window(&mut cx, &app);
     vcx.update(|window, cx| {
         app.update(cx, |app, cx| {
             let service = app.browser_transfer_session().unwrap().service;
@@ -565,7 +561,7 @@ fn unchanged_cwd_sync_keeps_browser_state_and_shell_status() {
     let test_dir = TestConfigDir::new("nyaterm-cwd-sync-unchanged");
     let mut cx = TestAppContext::single();
     let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     let entries = vec![browser_entry("alpha")];
     let result_entries = entries.clone();
     let sender = vcx.update(|_, cx| {
@@ -622,7 +618,7 @@ fn changed_cwd_listing_drops_only_selections_that_disappeared() {
     let test_dir = TestConfigDir::new("nyaterm-cwd-sync-selection");
     let mut cx = TestAppContext::single();
     let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     let sender = vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.transfer.browser.path = "/remote".to_string();
@@ -683,7 +679,7 @@ fn changed_cwd_path_clears_selection() {
     let test_dir = TestConfigDir::new("nyaterm-cwd-sync-path-change");
     let mut cx = TestAppContext::single();
     let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     let sender = vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.transfer.browser.path = "/remote".to_string();
@@ -734,7 +730,7 @@ const STRESS_STEP: Duration = Duration::from_millis(1);
 /// while the producer count varies: that is the only way the batch count can be
 /// shown to track the window rather than the number of transfers.
 fn stress(cx: &mut TestAppContext, root: &Path, producers: usize) -> (usize, usize) {
-    let (app, vcx) = hosted(cx, root);
+    let (app, ref mut vcx) = hosted(cx, root);
     let sender = vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             for index in 0..producers {
@@ -764,12 +760,11 @@ fn stress(cx: &mut TestAppContext, root: &Path, producers: usize) -> (usize, usi
                 sent += 1;
             }
         }
-        vcx.executor().advance_clock(STRESS_STEP);
+        vcx.advance_clock(STRESS_STEP);
         vcx.run_until_parked();
         elapsed += STRESS_STEP.as_millis();
     }
-    vcx.executor()
-        .advance_clock(TRANSFER_UI_COALESCE_WINDOW * 2);
+    vcx.advance_clock(TRANSFER_UI_COALESCE_WINDOW * 2);
     vcx.run_until_parked();
 
     let batches = vcx.update(|_, cx| app.read(cx).transfer.ui_batch_count());
@@ -835,7 +830,7 @@ fn the_batch_deadline_is_not_extended_by_later_events() {
     let test_dir = TestConfigDir::new("nyaterm-transfer-drain");
     let mut cx = TestAppContext::single();
     let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     let sender = vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.transfer.enqueue_transfer_job(running_job("job-0"));
@@ -851,11 +846,10 @@ fn the_batch_deadline_is_not_extended_by_later_events() {
     let sends = windows * 4;
     for index in 0..sends {
         let _ = sender.unbounded_send(progress("job-0", index as u64 + 1));
-        vcx.executor().advance_clock(step);
+        vcx.advance_clock(step);
         vcx.run_until_parked();
     }
-    vcx.executor()
-        .advance_clock(TRANSFER_UI_COALESCE_WINDOW * 2);
+    vcx.advance_clock(TRANSFER_UI_COALESCE_WINDOW * 2);
     vcx.run_until_parked();
 
     let (batches, largest) = vcx.update(|_, cx| {
@@ -884,7 +878,7 @@ fn a_progress_batch_does_not_recompute_the_browser_listing() {
     let test_dir = TestConfigDir::new("nyaterm-transfer-drain");
     let mut cx = TestAppContext::single();
     let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     let sender = vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.transfer
@@ -911,8 +905,7 @@ fn a_progress_batch_does_not_recompute_the_browser_listing() {
 
     for round in 0..24 {
         let _ = sender.unbounded_send(progress("job-0", (round + 1) * 1_000));
-        vcx.executor()
-            .advance_clock(TRANSFER_UI_COALESCE_WINDOW * 2);
+        vcx.advance_clock(TRANSFER_UI_COALESCE_WINDOW * 2);
         vcx.run_until_parked();
     }
 
@@ -943,7 +936,7 @@ fn a_terminal_event_ends_the_batch_without_waiting_for_the_window() {
     let test_dir = TestConfigDir::new("nyaterm-transfer-drain");
     let mut cx = TestAppContext::single();
     let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     let sender = vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.transfer.enqueue_transfer_job(running_job("job-0"));
@@ -960,8 +953,7 @@ fn a_terminal_event_ends_the_batch_without_waiting_for_the_window() {
     });
     // Deliberately less than the window: the batch must have closed on the
     // terminal event rather than sitting out the remaining time.
-    vcx.executor()
-        .advance_clock(TRANSFER_UI_COALESCE_WINDOW / 4);
+    vcx.advance_clock(TRANSFER_UI_COALESCE_WINDOW / 4);
     vcx.run_until_parked();
 
     vcx.update(|_, cx| {
@@ -989,7 +981,7 @@ fn wrapped_transfer_cancellation_marks_the_job_cancelled() {
     let test_dir = TestConfigDir::new("nyaterm-transfer-cancelled");
     let mut cx = TestAppContext::single();
     let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     let sender = vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.transfer.enqueue_transfer_job(running_job("job-0"));
@@ -1027,7 +1019,7 @@ fn successful_transfer_releases_retry_state_while_failure_keeps_it() {
     let test_dir = TestConfigDir::new("nyaterm-transfer-retry-state");
     let mut cx = TestAppContext::single();
     let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
-    let (app, vcx) = hosted(&mut cx, test_dir.path());
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
     let sender = vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             for id in ["completed", "failed"] {
@@ -1182,4 +1174,432 @@ fn inactive_transfer_progress_does_not_request_ui_refresh() {
         Some("session-b"),
         &TransferJobEvent::Finished(Err("failed".to_string())),
     ));
+}
+
+#[test]
+fn system_open_completes_without_watching_or_uploading_the_copy() {
+    use super::effects::{TransferEventContext, TransferEventEffects};
+    let test_dir = TestConfigDir::new("nyaterm-system-open");
+    let mut cx = TestAppContext::single();
+    let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let mut job = running_job("system-open");
+            job.kind = TransferJobKind::OpenExternal {
+                remote_path: "/file".into(),
+                local_path: None,
+            };
+            let id = job.id.clone();
+            let session = job.session_id.clone();
+            let mut effects = TransferEventEffects::default();
+            app.apply_transfer_external_edit_event(
+                TransferJobEvent::Finished(Ok(TransferJobOutput::SystemOpened {
+                    local_path: test_dir.path().join("file"),
+                })),
+                &mut job,
+                TransferEventContext {
+                    event_id: &id,
+                    job_session_id: &session,
+                    inactive_browser: false,
+                },
+                &mut effects,
+                window,
+                cx,
+            );
+            assert_eq!(job.status, TransferJobStatus::Completed);
+            assert!(effects.external_watch_to_start.is_none());
+            assert!(effects.external_target_to_store.is_none());
+            assert!(effects.external_sync_to_start.is_none());
+            assert!(effects.external_sync_prompt_to_open.is_none());
+        });
+    });
+}
+
+struct AppNotifyObserver {
+    count: usize,
+    _subscription: gpui::Subscription,
+}
+
+impl AppNotifyObserver {
+    fn new(app: Entity<NyaTermApp>, cx: &mut gpui::Context<Self>) -> Self {
+        let subscription = cx.observe(&app, |observer, _, _| {
+            observer.count += 1;
+        });
+        Self {
+            count: 0,
+            _subscription: subscription,
+        }
+    }
+}
+
+fn loading_preview_tab(
+    id: &str,
+    category: nyaterm_core::PreviewCategory,
+    content: crate::models::PreviewContent,
+) -> crate::models::TransferPreviewState {
+    crate::models::TransferPreviewState {
+        text_encoding: Default::default(),
+        id: id.into(),
+        session_id: None,
+        remote_path: format!("/remote/{id}"),
+        raw_path_token: None,
+        name: id.into(),
+        size: Some(128),
+        modified_at: None,
+        category,
+        generation: nyaterm_files::remote_file::RemoteTextGeneration::next(),
+        content,
+        viewport: crate::models::PreviewViewport::default(),
+    }
+}
+
+fn preview_job(
+    id: &str,
+    tab_id: &str,
+    generation: nyaterm_files::remote_file::RemoteTextGeneration,
+) -> TransferJobState {
+    let mut job = running_job(id);
+    job.kind = TransferJobKind::LoadPreview {
+        remote_path: format!("/remote/{tab_id}"),
+        tab_id: tab_id.into(),
+        generation,
+    };
+    job
+}
+
+fn pdf_page_job(
+    id: &str,
+    tab_id: &str,
+    generation: nyaterm_files::remote_file::RemoteTextGeneration,
+    page_index: usize,
+) -> TransferJobState {
+    let mut job = running_job(id);
+    job.kind = TransferJobKind::RasterizePdfPage {
+        remote_path: format!("/remote/{tab_id}"),
+        tab_id: tab_id.into(),
+        generation,
+        page_index,
+    };
+    job
+}
+
+fn dummy_pdf_page() -> crate::models::PreviewPdfPage {
+    use gpui::RenderImage;
+    use std::sync::Arc;
+    let bytes = vec![0u8, 0, 0, 255];
+    let buffer = image::RgbaImage::from_raw(1, 1, bytes.clone()).unwrap();
+    crate::models::PreviewPdfPage {
+        image: Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])),
+        pixels: Arc::new(bytes),
+        src_width: 1,
+        src_height: 1,
+        width: 1,
+        height: 1,
+    }
+}
+
+#[test]
+fn preview_load_completion_notifies_app_only_for_matching_generation() {
+    let test_dir = TestConfigDir::new("nyaterm-preview-load-notify");
+    let mut cx = TestAppContext::single();
+    let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
+    let tab = loading_preview_tab(
+        "sample.js",
+        nyaterm_core::PreviewCategory::Text,
+        crate::models::PreviewContent::Loading,
+    );
+    let stale_generation = tab.generation;
+    let (sender, current_generation) = vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.transfer.open_preview_tab(tab);
+            let current = app.transfer.begin_preview_tab_reload("sample.js").unwrap();
+            app.transfer.enqueue_transfer_job(preview_job(
+                "preview-stale",
+                "sample.js",
+                stale_generation,
+            ));
+            app.transfer
+                .enqueue_transfer_job(preview_job("preview-current", "sample.js", current));
+            app.start_transfer_event_drain(cx);
+            (app.transfer.transfer_event_sender(), current)
+        })
+    });
+    vcx.run_until_parked();
+    let observer = vcx.update(|_, cx| cx.new(|cx| AppNotifyObserver::new(app.clone(), cx)));
+
+    sender
+        .unbounded_send(TransferJobResult {
+            id: "preview-stale".into(),
+            event: TransferJobEvent::Finished(Ok(TransferJobOutput::PreviewLoaded {
+                tab_id: "sample.js".into(),
+                remote_path: "/remote/sample.js".into(),
+                generation: stale_generation,
+                content: crate::models::PreviewContent::Text("stale".into()),
+                format: None,
+            })),
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(matches!(
+            app.read(cx)
+                .transfer
+                .active_preview_tab()
+                .map(|t| &t.content),
+            Some(crate::models::PreviewContent::Loading)
+        ));
+        assert_eq!(observer.read(cx).count, 0);
+    });
+
+    sender
+        .unbounded_send(TransferJobResult {
+            id: "preview-current".into(),
+            event: TransferJobEvent::Finished(Ok(TransferJobOutput::PreviewLoaded {
+                tab_id: "sample.js".into(),
+                remote_path: "/remote/sample.js".into(),
+                generation: current_generation,
+                content: crate::models::PreviewContent::Text("console.log('ok')".into()),
+                format: None,
+            })),
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(matches!(
+            app.read(cx).transfer.active_preview_tab().map(|t| &t.content),
+            Some(crate::models::PreviewContent::Text(text)) if text == "console.log('ok')"
+        ));
+        assert_eq!(observer.read(cx).count, 1);
+    });
+}
+
+#[test]
+fn preview_load_worker_error_resolves_loading_tab_and_notifies_app() {
+    let test_dir = TestConfigDir::new("nyaterm-preview-worker-error");
+    let mut cx = TestAppContext::single();
+    let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
+    let tab = loading_preview_tab(
+        "sample.yaml",
+        nyaterm_core::PreviewCategory::Text,
+        crate::models::PreviewContent::Loading,
+    );
+    let stale_generation = tab.generation;
+    let sender = vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.transfer.open_preview_tab(tab);
+            let current = app
+                .transfer
+                .begin_preview_tab_reload("sample.yaml")
+                .unwrap();
+            app.transfer.enqueue_transfer_job(preview_job(
+                "preview-stale-err",
+                "sample.yaml",
+                stale_generation,
+            ));
+            app.transfer.enqueue_transfer_job(preview_job(
+                "preview-current-err",
+                "sample.yaml",
+                current,
+            ));
+            app.start_transfer_event_drain(cx);
+            app.transfer.transfer_event_sender()
+        })
+    });
+    vcx.run_until_parked();
+    let observer = vcx.update(|_, cx| cx.new(|cx| AppNotifyObserver::new(app.clone(), cx)));
+
+    sender
+        .unbounded_send(TransferJobResult {
+            id: "preview-stale-err".into(),
+            event: TransferJobEvent::Finished(Err("stale worker error".into())),
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(matches!(
+            app.read(cx)
+                .transfer
+                .active_preview_tab()
+                .map(|t| &t.content),
+            Some(crate::models::PreviewContent::Loading)
+        ));
+        assert_eq!(observer.read(cx).count, 0);
+    });
+
+    sender
+        .unbounded_send(TransferJobResult {
+            id: "preview-current-err".into(),
+            event: TransferJobEvent::Finished(Err("transfer worker panicked".into())),
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(matches!(
+            app.read(cx).transfer.active_preview_tab().map(|t| &t.content),
+            Some(crate::models::PreviewContent::Error(message)) if message == "transfer worker panicked"
+        ));
+        assert_eq!(observer.read(cx).count, 1);
+    });
+}
+
+#[test]
+fn pdf_page_render_notifies_on_success_and_clears_pending_silently_on_failure() {
+    use std::sync::Arc;
+
+    let test_dir = TestConfigDir::new("nyaterm-pdf-page-notify");
+    let mut cx = TestAppContext::single();
+    let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let (app, ref mut vcx) = hosted(&mut cx, test_dir.path());
+    let tab = loading_preview_tab(
+        "doc.pdf",
+        nyaterm_core::PreviewCategory::Pdf,
+        crate::models::PreviewContent::Pdf(crate::models::PreviewPdfDocument::new(
+            Arc::new(Vec::new()),
+            3,
+        )),
+    );
+    let generation = tab.generation;
+    let stale_generation = nyaterm_files::remote_file::RemoteTextGeneration::next();
+    let sender = vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.transfer.open_preview_tab(tab);
+            assert!(app.transfer.pdf_page_request_for_active_tab().is_some());
+            app.transfer.enqueue_transfer_job(pdf_page_job(
+                "pdf-stale",
+                "doc.pdf",
+                stale_generation,
+                0,
+            ));
+            app.transfer.enqueue_transfer_job(pdf_page_job(
+                "pdf-decode-err",
+                "doc.pdf",
+                generation,
+                0,
+            ));
+            app.start_transfer_event_drain(cx);
+            app.transfer.transfer_event_sender()
+        })
+    });
+    vcx.run_until_parked();
+    let observer = vcx.update(|_, cx| cx.new(|cx| AppNotifyObserver::new(app.clone(), cx)));
+
+    sender
+        .unbounded_send(TransferJobResult {
+            id: "pdf-stale".into(),
+            event: TransferJobEvent::Finished(Ok(TransferJobOutput::PdfPageRendered {
+                tab_id: "doc.pdf".into(),
+                generation: stale_generation,
+                page_index: 0,
+                page: Ok(dummy_pdf_page()),
+            })),
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let Some(crate::models::PreviewContent::Pdf(document)) = app
+            .read(cx)
+            .transfer
+            .active_preview_tab()
+            .map(|t| &t.content)
+        else {
+            panic!("expected PDF preview tab");
+        };
+        assert!(document.current_page().is_none());
+        assert_eq!(document.pending, vec![0]);
+        assert_eq!(observer.read(cx).count, 0);
+    });
+
+    sender
+        .unbounded_send(TransferJobResult {
+            id: "pdf-decode-err".into(),
+            event: TransferJobEvent::Finished(Ok(TransferJobOutput::PdfPageRendered {
+                tab_id: "doc.pdf".into(),
+                generation,
+                page_index: 0,
+                page: Err("decode failed".into()),
+            })),
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let Some(crate::models::PreviewContent::Pdf(document)) = app
+            .read(cx)
+            .transfer
+            .active_preview_tab()
+            .map(|t| &t.content)
+        else {
+            panic!("expected PDF preview tab");
+        };
+        assert!(document.current_page().is_none());
+        assert!(document.pending.is_empty());
+        assert_eq!(observer.read(cx).count, 0);
+    });
+
+    vcx.update(|_, cx| {
+        app.update(cx, |app, _| {
+            assert!(app.transfer.pdf_page_request_for_active_tab().is_some());
+            app.transfer.enqueue_transfer_job(pdf_page_job(
+                "pdf-worker-err",
+                "doc.pdf",
+                generation,
+                0,
+            ));
+        });
+    });
+    sender
+        .unbounded_send(TransferJobResult {
+            id: "pdf-worker-err".into(),
+            event: TransferJobEvent::Finished(Err("transfer worker panicked".into())),
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let Some(crate::models::PreviewContent::Pdf(document)) = app
+            .read(cx)
+            .transfer
+            .active_preview_tab()
+            .map(|t| &t.content)
+        else {
+            panic!("expected PDF preview tab");
+        };
+        assert!(document.current_page().is_none());
+        assert!(document.pending.is_empty());
+        assert_eq!(observer.read(cx).count, 0);
+    });
+
+    vcx.update(|_, cx| {
+        app.update(cx, |app, _| {
+            assert!(app.transfer.pdf_page_request_for_active_tab().is_some());
+            app.transfer
+                .enqueue_transfer_job(pdf_page_job("pdf-ok", "doc.pdf", generation, 0));
+        });
+    });
+    sender
+        .unbounded_send(TransferJobResult {
+            id: "pdf-ok".into(),
+            event: TransferJobEvent::Finished(Ok(TransferJobOutput::PdfPageRendered {
+                tab_id: "doc.pdf".into(),
+                generation,
+                page_index: 0,
+                page: Ok(dummy_pdf_page()),
+            })),
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let Some(crate::models::PreviewContent::Pdf(document)) = app
+            .read(cx)
+            .transfer
+            .active_preview_tab()
+            .map(|t| &t.content)
+        else {
+            panic!("expected PDF preview tab");
+        };
+        assert!(document.current_page().is_some());
+        assert!(document.pending.is_empty());
+        assert_eq!(observer.read(cx).count, 1);
+    });
 }

@@ -1,7 +1,7 @@
 use crate::presentation::{AiAgentStepKind, AiAgentStepView};
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, FontWeight, IntoElement, RenderOnce, SharedString,
-    Window, div, prelude::*, px, rgb,
+    AnyElement, App, ClickEvent, ClipboardItem, IntoElement, RenderOnce, SharedString, Window, div,
+    prelude::*, px, rgb,
 };
 use nyaterm_core::ai::{AiAgentStepStatus, AiCommandCard};
 use nyaterm_ui::chat::{NyaDisclosure, NyaShimmerText, running_indicator};
@@ -105,10 +105,10 @@ impl RenderOnce for MessageFooter {
                         // A glyph's optical center sits above its line-box center,
                         // so nudge it down to meet the icon's middle.
                         .top(px(2.))
-                        .text_size(px(10.))
+                        .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                         // Match the 20px copy button height so the glyphs share
                         // its vertical center instead of hanging near the top.
-                        .line_height(px(20.))
+                        .line_height(gpui::rems(1.25))
                         // Main text at reduced alpha: a middle step between the
                         // theme's muted and dimmed tiers that follows the theme.
                         .text_color(rgb(self.palette.text).opacity(0.8))
@@ -132,7 +132,10 @@ pub fn copy_message_button(id: &str, text: &str, palette: ThemePalette) -> AnyEl
                 .color(rgb(palette.text).opacity(0.8))
                 .tooltip(t!("ai.copy"))
                 .on_click(move |_, window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(content.clone()),
+                    );
                     window.notify_operation(
                         "copy-ai-message",
                         NyaNotificationKind::Success,
@@ -153,8 +156,8 @@ pub fn thinking_indicator(id: &str, label: impl Into<SharedString>) -> AnyElemen
         })
         .child(
             NyaShimmerText::new(label)
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                .line_height(gpui::rems(1.0625))
                 .id(selector)
                 .duration(std::time::Duration::from_secs(2)),
         )
@@ -163,18 +166,44 @@ pub fn thinking_indicator(id: &str, label: impl Into<SharedString>) -> AnyElemen
 
 /// Bounded, Unicode-safe text for previews; the original payload remains expandable.
 pub fn text_preview(text: &str, lines: usize, characters: usize) -> String {
-    let joined = text.lines().take(lines).collect::<Vec<_>>().join("\n");
-    let preview: String = joined.chars().take(characters).collect();
-    if preview.len() < text.trim_end().len() {
-        format!("{preview}…")
-    } else {
-        preview
+    let content = text.trim_end();
+    let mut preview = String::new();
+    let mut used_characters = 0usize;
+    let mut truncated = false;
+
+    'lines: for (line_index, line) in content.lines().enumerate() {
+        if line_index >= lines {
+            truncated = true;
+            break;
+        }
+        if line_index > 0 {
+            if used_characters >= characters {
+                truncated = true;
+                break;
+            }
+            preview.push('\n');
+            used_characters += 1;
+        }
+        for character in line.chars() {
+            if used_characters >= characters {
+                truncated = true;
+                break 'lines;
+            }
+            preview.push(character);
+            used_characters += 1;
+        }
     }
+
+    if truncated {
+        preview.push('…');
+    }
+    preview
 }
 
 pub fn command_heading(card: &AiCommandCard) -> String {
-    if !matches!(card.title.trim(), "" | "Agent Command") {
-        return card.title.clone();
+    let title = card.title.trim();
+    if !matches!(title, "" | "Agent Command") {
+        return text_preview(title, 1, 80);
     }
     let explanation = card.explanation.trim();
     if explanation.is_empty() {
@@ -203,13 +232,13 @@ pub fn step_heading(step: &AiAgentStepView) -> String {
                 "tool_output_read" => "ai.activityToolOutput",
                 "request_user_input" => "ai.harness.waitingForUser",
                 "update_plan" => "ai.harness.plan",
-                _ if !internal_tool_label(name) => return name.to_string(),
+                _ if !internal_tool_label(name) => return text_preview(name, 1, 80),
                 _ if step.status == AiAgentStepStatus::Tool => "ai.preparingNextCommand",
                 _ => "ai.workingOnStep",
             };
             t!(key).to_string()
         }
-        _ => step.title.clone(),
+        _ => text_preview(&step.title, 1, 80),
     }
 }
 
@@ -239,8 +268,8 @@ pub fn agent_identity_header(palette: ThemePalette, name: &str, agent_mode: bool
         .gap_2()
         .child(
             div()
-                .text_size(px(12.))
-                .font_weight(FontWeight(600.))
+                .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
+                .font_weight(nyaterm_ui::typography::UI_WEIGHT_HEADING)
                 .text_color(rgb(palette.text))
                 .child(title),
         )
@@ -260,7 +289,7 @@ pub fn agent_turn_header(
     agent_identity_header(palette, name, agent_mode)
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                 .text_color(rgb(if live {
                     palette.link
                 } else {
@@ -382,8 +411,8 @@ pub fn message_bubble(
         .flex()
         .flex_col()
         .gap_2()
-        .text_size(px(12.))
-        .line_height(px(18.))
+        .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
+        .line_height(gpui::rems(1.25))
         .text_color(rgb(palette.text))
         .when(view.is_user, |body| {
             body.max_w(gpui::relative(0.85))
@@ -500,8 +529,8 @@ pub fn message_bubble(
 #[cfg(test)]
 mod tests {
     use super::{
-        ActivityThoughtPart, activity_thought_parts, show_activity_step, show_message_answer,
-        step_heading,
+        ActivityThoughtPart, activity_thought_parts, command_heading, show_activity_step,
+        show_message_answer, step_heading, text_preview,
     };
     use crate::presentation::{AiAgentStepKind, AiAgentStepView};
     use nyaterm_core::ai::{AiAgentStepStatus, AiCommandCard, AiMessage, AiMessageRole};
@@ -634,6 +663,24 @@ mod tests {
             assert!(show_activity_step(&step));
             assert_eq!(step_heading(&step), name);
         }
+    }
+
+    #[test]
+    fn model_titles_are_bounded_without_corrupting_unicode() {
+        let title = "界".repeat(100);
+        assert_eq!(text_preview(&title, 1, 80), format!("{}…", "界".repeat(80)));
+        let mut card = message().command_cards[0].clone();
+        card.title = title;
+        assert_eq!(command_heading(&card).chars().count(), 81);
+        assert!(command_heading(&card).ends_with('…'));
+    }
+
+    #[test]
+    fn multiline_step_titles_use_only_a_bounded_first_line() {
+        let step = progress_step(&format!("{}\nsecond line", "x".repeat(100)));
+        let heading = step_heading(&step);
+        assert_eq!(heading.chars().count(), 81);
+        assert!(heading.ends_with('…'));
     }
 
     #[test]

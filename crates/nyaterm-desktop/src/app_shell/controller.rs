@@ -28,20 +28,26 @@ use nyaterm_store::StoreTask;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+mod app_icon;
 mod auto_sync;
 mod bootstrap;
 mod configuration_replacement;
+mod global_shortcut;
 pub(crate) mod idle_lock;
 #[cfg(any(target_os = "macos", test))]
 mod mcp_attention;
 pub(crate) mod mcp_http;
 pub(crate) mod native_menu;
 mod notes;
+mod privacy_shield;
 mod restart;
 mod shutdown;
 #[cfg(test)]
 mod shutdown_tests;
+mod shutdown_windows;
 pub(super) mod system_notifications;
+#[cfg(windows)]
+mod system_shutdown;
 #[cfg(test)]
 mod tab_drag_tests;
 mod tab_moves;
@@ -70,6 +76,8 @@ use workspaces::normalize_new_workspace_ui;
 
 pub struct DesktopControllerGlobal(pub gpui::Entity<DesktopController>);
 impl gpui::Global for DesktopControllerGlobal {}
+
+pub(crate) use privacy_shield::PrivacyLockWindowGlobal;
 
 struct WorkspaceWindow {
     handle: AnyWindowHandle,
@@ -117,14 +125,25 @@ pub struct DesktopController {
     /// The workspace that owns the process-wide settings editor. Settings are
     /// global, so only one window may hold a draft at a time.
     settings_owner: Option<WorkspaceId>,
+    app_icon: app_icon::IconState,
     tray: Option<SystemTray>,
+    tray_refresh_pending: bool,
+    #[cfg(target_os = "linux")]
+    tray_host_available: bool,
+    tray_hidden_workspaces: HashSet<WorkspaceId>,
     screen_locked: bool,
+    /// The windows the privacy lock took off screen, and the one still showing
+    /// the lock screen. Set only while `screen_locked` is true.
+    privacy_lock: privacy_shield::PrivacyShield,
     idle_lock: idle_lock::IdleLockCoordinator,
     most_recent_workspace_id: Option<WorkspaceId>,
     recent_activations: RecentActivationCache,
     recent_connections: nyaterm_core::activation::RecentConnectionRequests,
     closing_workspaces: HashSet<WorkspaceId>,
+    shutdown_windows: Option<shutdown_windows::ShutdownWindows>,
     process_quitting: bool,
+    #[cfg(windows)]
+    system_shutdown: system_shutdown::SystemShutdown,
     restart: restart::DataDirectoryRestartState,
     pending_bootstrap: Option<StoreTask<BootstrapSnapshot>>,
     bootstrap_in_flight: bool,
@@ -139,6 +158,7 @@ pub struct DesktopController {
     native_menu: native_menu::NativeMenuState,
     /// Process-wide suspend/resume registration. Dropping it unregisters.
     system_power_observer: Option<crate::platform::SystemPowerObserver>,
+    quake: global_shortcut::QuakeMode,
     #[cfg(target_os = "macos")]
     mcp_attention: mcp_attention::McpApplicationAttention,
 }
@@ -163,6 +183,7 @@ impl DesktopController {
             x11_service: crate::features::session::x11_service::X11Service::new(cx),
             native_menu: Default::default(),
             system_power_observer: None,
+            quake: Default::default(),
             #[cfg(target_os = "macos")]
             mcp_attention: Default::default(),
             plugin_process: cx
@@ -180,13 +201,22 @@ impl DesktopController {
             tab_drag: TabDragCoordinator::default(),
             settings_owner: None,
             http_mcp: Default::default(),
+            app_icon: Default::default(),
             tray: None,
+            tray_refresh_pending: false,
+            #[cfg(target_os = "linux")]
+            tray_host_available: false,
+            tray_hidden_workspaces: HashSet::new(),
             screen_locked: false,
+            privacy_lock: Default::default(),
             idle_lock: idle_lock::IdleLockCoordinator::new(cx),
             recent_activations: RecentActivationCache::default(),
             recent_connections: Default::default(),
             closing_workspaces: HashSet::new(),
+            shutdown_windows: None,
             process_quitting: false,
+            #[cfg(windows)]
+            system_shutdown: system_shutdown::SystemShutdown::new(cx),
             restart: restart::DataDirectoryRestartState::default(),
             pending_bootstrap,
             bootstrap_in_flight: false,
@@ -208,7 +238,8 @@ impl DesktopController {
             .remember(initial_activation.request_id);
         self.open_startup_workspaces(initial_activation.parse(), cx)?;
         self.launch_initial_bootstrap(cx);
-        if let Some(recent) = self.most_recent_workspace_id
+        if !self.screen_locked
+            && let Some(recent) = self.most_recent_workspace_id
             && let Some(entry) = self.windows.get(&recent)
         {
             let _ = entry.handle.update(cx, |_, window, cx| {
@@ -234,6 +265,7 @@ impl DesktopController {
         self.start_auto_sync_runtime(cx);
         self.start_tray(cx);
         self.start_system_power_runtime(cx);
+        self.start_quake_shortcut_runtime(cx);
         Ok(())
     }
 
@@ -268,6 +300,16 @@ impl DesktopController {
         event: crate::platform::SystemPowerEvent,
         cx: &mut Context<Self>,
     ) {
+        if matches!(event, crate::platform::SystemPowerEvent::Resumed) {
+            // The display server can keep the native window mapped while its
+            // swapchain/device is stale. Mark every GPUI window for recovery
+            // before delivering the event to feature-owned session state.
+            for entry in self.windows.values() {
+                let _ = entry.handle.update(cx, |_, window, _| {
+                    window.request_gpu_recovery();
+                });
+            }
+        }
         for entry in self.windows.values() {
             let _ = entry.shell.update(cx, |shell, cx| {
                 if let Some(app) = shell.app.as_ref() {
@@ -310,8 +352,14 @@ impl DesktopController {
                 cx,
             )?;
         } else {
-            let _ =
-                self.activate_and_deliver(self.most_recent_workspace_id, initial_activation, cx);
+            // Startup windows were just created above; GPUI's deferred initial
+            // show and `launch`'s window activation own their first presentation
+            // and `STARTUPINFO` placement without bypassing `pending_show`.
+            let _ = self.deliver_startup_activation(
+                self.most_recent_workspace_id,
+                initial_activation,
+                cx,
+            );
         }
         Ok(())
     }

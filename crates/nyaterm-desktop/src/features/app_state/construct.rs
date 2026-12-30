@@ -12,6 +12,7 @@ use crate::features::commands::{
 use crate::features::connections::{ConnectionFeatureFocus, ConnectionFeatureState};
 use crate::features::file_manager::FileManagerFeatureState;
 use crate::features::mcp::McpHostFeatureState;
+use crate::features::monitoring::MonitoringFeatureState;
 use crate::features::networktools::NetworkToolsFeatureState;
 use crate::features::notes::{NotesFeatureState, NotesPanel};
 use crate::features::pages::connections::panel::ConnectionPanel;
@@ -93,6 +94,7 @@ impl NyaTermApp {
         apply_workspace_ui_to_settings(&mut bootstrap.settings, &workspace_ui);
         let BootstrapSnapshot {
             database_path,
+            monitoring_dashboards,
             custom_icons,
             connections,
             skipped_connections,
@@ -107,6 +109,7 @@ impl NyaTermApp {
             proxy_groups,
             quick_commands,
             quick_command_categories,
+            terminal_macros,
             command_history,
             keyword_highlights,
             settings,
@@ -303,7 +306,7 @@ impl NyaTermApp {
             terminal_frame_pipeline.clone(),
             Some(recording_writer),
             settings.interaction_default_encoding.clone(),
-            settings.terminal_scrollback_lines.clamp(100, 100_000) as usize,
+            settings.terminal_scrollback_limit(),
         );
         stores.startup_restore.update(cx, |store, _| {
             store.set_loaded_open_tabs(open_tabs);
@@ -383,6 +386,7 @@ impl NyaTermApp {
             commands: CommandFeatureState::new(CommandFeatureInit {
                 commands: quick_commands,
                 categories: quick_command_categories,
+                terminal_macros,
                 history: command_history,
                 sort_mode: quick_command_sort_mode_from_setting(&settings.ui_quick_cmd_sort_mode),
                 view_mode: quick_view_mode,
@@ -393,6 +397,7 @@ impl NyaTermApp {
                 focus: QuickCommandFeatureFocus {
                     editor: cx.focus_handle(),
                     category_trigger: cx.focus_handle(),
+                    shortcut_recorder: cx.focus_handle(),
                     details: cx.focus_handle(),
                     variable: cx.focus_handle(),
                 },
@@ -429,6 +434,7 @@ impl NyaTermApp {
             ),
             ai_panel,
             mcp,
+            monitoring: MonitoringFeatureState::new(monitoring_dashboards, cx),
             transfer: TransferFeatureState::new(
                 ".".to_string(),
                 String::new(),
@@ -455,6 +461,7 @@ impl NyaTermApp {
                 security_secrets_unlocked,
                 "security ready".to_string(),
                 SecurityFeatureFocus {
+                    panel: cx.focus_handle(),
                     key_editor: cx.focus_handle(),
                     otp_editor: cx.focus_handle(),
                     password_editor: cx.focus_handle(),
@@ -548,9 +555,14 @@ impl NyaTermApp {
                 proxies,
                 proxy_groups,
             )),
+            import_session_table: None,
+            import_account_table: None,
+            import_credential_table: None,
+            import_result_table: None,
             #[cfg(test)]
             _test_config_dir: None,
         };
+        app.monitoring.start_event_drain(cx);
         app.remote_ops
             .set_stats_view_mode(workspace_ui.stats_view_mode.clone());
         app.restore_workspace_layout_profiles(workspace_ui.layout_profiles.clone());
@@ -561,11 +573,18 @@ impl NyaTermApp {
         }
 
         app.update_custom_icons(custom_icons, cx);
-        app.ensure_networktools_pump(cx);
         // The cached settings panel starts on General, even before navigation
         // opens it. Build that tab's input before publishing its first snapshot.
         app.ensure_settings_tab_inputs(crate::models::SettingsTab::General, cx);
         app.sync_quick_command_selected_category(cx);
+        app.refresh_command_shortcuts();
+        // Portable installations can move between releases or directories. The
+        // persisted preference is local to this device, so repair the Run entry
+        // against the executable that actually started this process.
+        #[cfg(not(test))]
+        if app.settings.summary().launch_at_login {
+            app.reconcile_launch_at_login(cx);
+        }
         app
     }
 

@@ -117,7 +117,7 @@ impl NyaTermApp {
             .gap_2()
             .relative()
             .border_r_1()
-            .border_color(rgb(palette.border))
+            .border_color(rgba(palette.hairline_border_rgba()))
             .when(!active && !self.workspace_title_tabs_integrated(), |this| {
                 this.border_b_1()
             })
@@ -155,8 +155,8 @@ impl NyaTermApp {
             .child(
                 div()
                     .min_w(px(12.))
-                    .text_size(px(11.))
-                    .font_weight(FontWeight(700.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.text_muted))
                     .child(format!("{tab_number}")),
             )
@@ -164,12 +164,8 @@ impl NyaTermApp {
                 div()
                     .min_w_0()
                     .flex_1()
-                    .text_size(px(12.))
-                    .font_weight(if active {
-                        FontWeight(600.)
-                    } else {
-                        FontWeight(500.)
-                    })
+                    .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(if active {
                         rgb(palette.text)
                     } else {
@@ -305,7 +301,7 @@ impl NyaTermApp {
             .gap_2()
             .relative()
             .border_r_1()
-            .border_color(rgb(palette.border))
+            .border_color(rgba(palette.hairline_border_rgba()))
             .when(!active && !self.workspace_title_tabs_integrated(), |this| {
                 this.border_b_1()
             })
@@ -362,8 +358,8 @@ impl NyaTermApp {
             .child(
                 div()
                     .min_w(px(12.))
-                    .text_size(px(11.))
-                    .font_weight(FontWeight(700.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.text_muted))
                     .child(format!("{tab_number}")),
             )
@@ -371,12 +367,8 @@ impl NyaTermApp {
                 div()
                     .min_w_0()
                     .flex_1()
-                    .text_size(px(12.))
-                    .font_weight(if active {
-                        FontWeight(600.)
-                    } else {
-                        FontWeight(500.)
-                    })
+                    .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(accent))
                     .overflow_hidden()
                     .whitespace_nowrap()
@@ -507,10 +499,18 @@ impl NyaTermApp {
                     nyaterm_transport::SessionKind::Spice => "SPICE",
                     nyaterm_transport::SessionKind::AdbShell
                     | nyaterm_transport::SessionKind::AdbFiles
-                    | nyaterm_transport::SessionKind::AdbScreen => "Android",
+                    | nyaterm_transport::SessionKind::AdbScreen => "ADB",
                     nyaterm_transport::SessionKind::Ftp => "FTP",
                 };
                 resolve_connection_icon(Some(icon), kind)
+            })
+            .or_else(|| {
+                use nyaterm_transport::SessionKind;
+                matches!(
+                    session.kind,
+                    SessionKind::AdbShell | SessionKind::AdbFiles | SessionKind::AdbScreen
+                )
+                .then(|| resolve_connection_icon(None, "ADB"))
             });
         let is_locked = self.tab_tree_is_locked(&session.id);
         let drop_target_session_id = session.id.clone();
@@ -629,7 +629,7 @@ impl NyaTermApp {
             .gap(px(6.))
             .relative()
             .border_r_1()
-            .border_color(rgb(palette.border))
+            .border_color(rgba(palette.hairline_border_rgba()))
             .when(send_preview, |el| {
                 el.child(
                     div()
@@ -776,8 +776,8 @@ impl NyaTermApp {
             .child(
                 div()
                     .min_w(px(12.))
-                    .text_size(px(11.))
-                    .font_weight(FontWeight(500.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.text_dimmed))
                     .child(format!("{tab_number}")),
             )
@@ -791,12 +791,8 @@ impl NyaTermApp {
                         .min_w_0()
                         .flex_1()
                         .max_w(px(160.))
-                        .text_size(px(12.))
-                        .font_weight(if is_active {
-                            FontWeight(700.)
-                        } else {
-                            FontWeight(500.)
-                        })
+                        .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(if is_disconnected {
                             rgb(palette.text_dimmed)
                         } else if is_active {
@@ -860,7 +856,7 @@ impl NyaTermApp {
                     .items_center()
                     .justify_center()
                     .rounded_sm()
-                    .text_size(px(10.))
+                    .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                     .text_color(rgb(palette.text_muted))
                     .when(!is_active && !is_locked, |this| {
                         this.opacity(0.)
@@ -1043,6 +1039,7 @@ impl NyaTermApp {
             .on_scroll(cx.listener(move |_, event: &ScrollEvent, _, cx| {
                 let (delta_x, delta_y) = match event.delta {
                     ScrollDelta::Lines(delta) => (delta.x * 36., delta.y * 36.),
+                    ScrollDelta::Pages(delta) => (delta.x * 36., delta.y * 36.),
                     ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
                 };
                 let max_x = f32::from(tab_scroll_for_wheel.max_offset().x).max(0.);
@@ -1089,6 +1086,12 @@ impl NyaTermApp {
                 }
                 SessionStripTabId::Workspace(crate::models::WorkspaceTabId::Settings) => {
                     self.settings_strip_tab(index, index + 1, group_active.as_deref(), cx)
+                }
+                SessionStripTabId::Workspace(crate::models::WorkspaceTabId::Assets) => {
+                    self.assets_strip_tab(index, index + 1, group_active.as_deref(), cx)
+                }
+                SessionStripTabId::Workspace(crate::models::WorkspaceTabId::Monitoring) => {
+                    self.monitoring_strip_tab(index, index + 1, group_active.as_deref(), cx)
                 }
                 SessionStripTabId::Workspace(crate::models::WorkspaceTabId::Session(id)) => {
                     let Some(session) = self.session.session_info(&id) else {
@@ -1476,7 +1479,7 @@ mod tests {
                 cx,
             );
         });
-        let (_, vcx) = cx.add_window_view(|_, cx| {
+        let (_, ref mut vcx) = cx.add_window_view(|_, cx| {
             cx.observe(&app, |_, _, cx| cx.notify()).detach();
             Host(app.clone())
         });

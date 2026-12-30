@@ -34,6 +34,7 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         match action {
+            A::CancelRename(field) => self.cancel_connection_rename(field, cx),
             A::ClearSelection => {
                 if self.connection_state.list_has_selection() {
                     self.clear_selected_connections(cx);
@@ -54,8 +55,6 @@ impl NyaTermApp {
                 additive,
                 range,
             } => self.select_connection(id, additive, range, cx),
-            A::ToggleImportReport => self.toggle_connection_import_report(cx),
-            A::DismissImportReport => self.dismiss_connection_import_report(cx),
             A::CycleSort => self.cycle_connection_sort_mode(cx),
             A::ExpandGroup(id) => {
                 self.connection_state.expand_list_group(id);
@@ -91,6 +90,10 @@ impl NyaTermApp {
                     A::TemporarySsh => self.open_temporary_ssh_link_dialog(window, cx),
                     A::NewGroup => self.open_connection_group_editor(None, None, window, cx),
                     A::NewConnection => self.open_connection_editor(None, None, false, window, cx),
+                    A::CustomizeToolbar => self.open_action_layout_settings(
+                        nyaterm_core::models::settings::action_layout::ActionSurface::ConnectionsToolbar,
+                        cx,
+                    ),
                     _ => unreachable!("actions without a window are handled above"),
                 }
             }

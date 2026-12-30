@@ -73,7 +73,7 @@ fn placeholder_names(value: &str) -> BTreeSet<String> {
 }
 
 #[test]
-fn every_android_label_and_error_is_translated_in_all_seven_catalogs() {
+fn every_android_label_and_error_is_translated_in_all_catalogs() {
     crate::preload().unwrap();
     let english = flatten(catalog_source("en"));
     let keys: Vec<_> = english
@@ -103,7 +103,7 @@ fn every_android_label_and_error_is_translated_in_all_seven_catalogs() {
 }
 
 #[test]
-fn browser_proxy_labels_are_translated_in_all_seven_catalogs() {
+fn browser_proxy_labels_are_translated_in_all_catalogs() {
     crate::preload().unwrap();
     let english = flatten(catalog_source("en"));
     for key in [
@@ -221,6 +221,9 @@ fn normalizes_region_and_script_aliases_onto_canonical_ids() {
     assert_eq!(normalize_locale("ko-KR"), "ko");
     assert_eq!(normalize_locale("fr"), "fr");
     assert_eq!(normalize_locale("fr-FR"), "fr");
+    for russian in ["ru", "ru-RU", "ru_RU", "ru_RU.UTF-8", " RU-ru "] {
+        assert_eq!(normalize_locale(russian), "ru", "for {russian:?}");
+    }
     for portuguese in ["pt", "pt-BR", "pt_BR", "pt-PT", "pt-BR ", " PT "] {
         assert_eq!(normalize_locale(portuguese), "pt-BR", "for {portuguese:?}");
     }
@@ -243,6 +246,7 @@ fn system_locale_detection_maps_to_shipped_catalogs() {
         ("ko-KR", "ko"),
         ("fr-FR", "fr"),
         ("pt-PT", "pt-BR"),
+        ("ru-RU", "ru"),
         ("de-DE", "en"),
         ("zh_CN.UTF-8", "zh-CN"),
         ("en_US.UTF-8", "en"),
@@ -361,6 +365,7 @@ fn every_shipped_locale_names_itself_for_the_language_pickers() {
     assert_eq!(locale_display_name("ko"), "한국어");
     assert_eq!(locale_display_name("fr"), "Français");
     assert_eq!(locale_display_name("pt-BR"), "Português (Brasil)");
+    assert_eq!(locale_display_name("ru"), "Русский");
 }
 
 #[test]
@@ -577,4 +582,90 @@ fn command_target_picker_labels_resolve_from_shared_backend_in_every_locale() {
             );
         }
     }
+}
+
+#[test]
+fn duplicate_menu_labels_stay_distinct_from_clipboard_copy_labels() {
+    crate::preload().unwrap();
+    assert_eq!(text("en", "savedConnections.copy"), "Copy");
+    assert_eq!(text("zh-CN", "savedConnections.copy"), "复制");
+    assert_eq!(text("en", "savedConnections.duplicate"), "Duplicate");
+    assert_eq!(text("zh-CN", "savedConnections.duplicate"), "复制副本");
+    assert_eq!(
+        text("en", "savedConnections.copySelected"),
+        "Duplicate Selected"
+    );
+    assert_eq!(
+        text("zh-CN", "savedConnections.copySelected"),
+        "复制所选副本"
+    );
+    assert_eq!(text("en", "quickCommands.duplicate"), "Duplicate");
+    assert_eq!(text("zh-CN", "quickCommands.duplicate"), "复制副本");
+    assert_eq!(text("en", "quickCommands.copyCommand"), "Copy command");
+    assert_eq!(text("zh-CN", "quickCommands.copyCommand"), "复制命令");
+}
+
+#[test]
+fn activity_bar_short_labels_resolve_in_every_locale_while_preserving_full_tooltips() {
+    use rust_i18n::Backend;
+    crate::preload().unwrap();
+    let backend = crate::SharedCatalogBackend;
+    let short_keys = [
+        "activeSessions",
+        "aiAssistant",
+        "commandHistory",
+        "dockerManager",
+        "fileExplorer",
+        "gpuMonitor",
+        "lock",
+        "network",
+        "networktools",
+        "notes",
+        "npuMonitor",
+        "plugins",
+        "ports",
+        "processManager",
+        "quickCommands",
+        "recording",
+        "resourceMonitor",
+        "savedConnections",
+        "securityAuth",
+        "serialSend",
+        "services",
+        "settings",
+        "syncBackupHistory",
+        "workspace",
+    ];
+    for (locale, json) in CATALOGS {
+        let catalog = flatten(json);
+        for item in short_keys {
+            let key = format!("activityBar.shortLabels.{item}");
+            let label = catalog
+                .get(&key)
+                .unwrap_or_else(|| panic!("{locale}: missing {key}"));
+            assert!(!label.trim().is_empty(), "{locale}: {key}");
+            assert_eq!(
+                backend.translate(locale, &key).as_deref(),
+                Some(label.as_str()),
+                "{locale}: {key}"
+            );
+        }
+    }
+
+    assert_eq!(
+        text("zh-CN", "activityBar.shortLabels.fileExplorer"),
+        "文件"
+    );
+    assert_eq!(text("zh-CN", "panel.fileExplorer"), "文件浏览器");
+    assert_eq!(
+        text("zh-CN", "activityBar.shortLabels.savedConnections"),
+        "连接"
+    );
+    assert_eq!(text("zh-CN", "panel.savedConnections"), "已保存的连接");
+    assert_eq!(text("zh-CN", "activityBar.shortLabels.gpuMonitor"), "GPU");
+    assert_eq!(text("zh-CN", "panel.gpuMonitor"), "NVIDIA GPU");
+    assert_eq!(text("zh-CN", "activityBar.shortLabels.npuMonitor"), "NPU");
+    assert_eq!(text("zh-CN", "panel.npuMonitor"), "Ascend NPU");
+    assert_eq!(text("zh-CN", "activityBar.shortLabels.lock"), "锁屏");
+    assert_eq!(text("zh-CN", "statusBar.lock"), "锁定屏幕");
 }

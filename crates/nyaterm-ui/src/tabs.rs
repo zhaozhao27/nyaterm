@@ -3,7 +3,7 @@ use gpui::{
     Window, div, prelude::*, px, rems,
 };
 use gpui_kit::component::{
-    Icon, Sizable,
+    Icon, Sizable, Size,
     scroll::ScrollableElement as _,
     tab::{Tab, TabBar},
     tooltip::Tooltip,
@@ -117,6 +117,7 @@ pub struct NyaTabs {
     items: Vec<NyaTabItem>,
     selected_index: Option<usize>,
     variant: NyaTabsVariant,
+    compact: bool,
     full_width: bool,
     max_tab_width: Option<Pixels>,
     scroll_handle: Option<ScrollHandle>,
@@ -133,6 +134,7 @@ impl NyaTabs {
             items: Vec::new(),
             selected_index: Some(0),
             variant: NyaTabsVariant::Segmented,
+            compact: false,
             full_width: true,
             max_tab_width: None,
             scroll_handle: None,
@@ -169,6 +171,13 @@ impl NyaTabs {
 
     pub fn variant(mut self, variant: NyaTabsVariant) -> Self {
         self.variant = variant;
+        self
+    }
+
+    /// Use smaller, content-proportional segments in a toolbar. Fitted,
+    /// scrollable and fallback bars retain their own sizing contracts.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
         self
     }
 
@@ -331,12 +340,20 @@ impl RenderOnce for NyaTabs {
         if let (Some(available), NyaTabsVariant::Segmented) = (self.fit_width, self.variant) {
             return self.render_fitted(available, window, cx);
         }
+        let compact = self.compact
+            && self.variant == NyaTabsVariant::Segmented
+            && self.scroll_handle.is_none();
         let height = px(match self.variant {
+            NyaTabsVariant::Segmented if compact => (metrics.form_control_height() - 4.).max(28.),
             NyaTabsVariant::Underline => metrics.form_control_height() + 4.,
             _ => metrics.form_control_height(),
         });
         let mut tabs = TabBar::new(self.id)
-            .with_size(form_control_size())
+            .with_size(if compact {
+                Size::XSmall
+            } else {
+                form_control_size()
+            })
             .h(height);
         if let Some(selected_index) = self.selected_index {
             tabs = tabs.selected_index(selected_index);
@@ -371,7 +388,8 @@ impl RenderOnce for NyaTabs {
                         })
                     })
                     .disabled(item.disabled)
-                    .when(!scrolling, |tab| tab.flex_1().min_w_0())
+                    .when(compact, |tab| tab.flex_auto().min_w_0())
+                    .when(!scrolling && !compact, |tab| tab.flex_1().min_w_0())
                     .when(scrolling, |tab| tab.flex_none().whitespace_nowrap())
             }))
             .last_empty_space(div());
@@ -451,7 +469,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.update(gpui_kit::init);
-        let (fixture, cx) = cx.add_window_view(|_, _| PreferenceTabsFixture {
+        let (fixture, ref mut cx) = cx.add_window_view(|_, _| PreferenceTabsFixture {
             width: 260.,
             long_labels: false,
             selected: 0,
@@ -508,7 +526,7 @@ mod tests {
     #[gpui::test]
     fn natural_width_tabs_remain_scrollable_in_a_narrow_panel(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (fixture, cx) = cx.add_window_view(|_, _| ScrollTabsFixture {
+        let (fixture, ref mut cx) = cx.add_window_view(|_, _| ScrollTabsFixture {
             scroll: ScrollHandle::new(),
         });
         cx.update(|window, cx| {
@@ -536,6 +554,7 @@ mod tests {
 
         assert_eq!(tabs.variant, NyaTabsVariant::Segmented);
         assert!(tabs.full_width);
+        assert!(!tabs.compact);
         assert_eq!(tabs.items.len(), 2);
     }
 
@@ -613,7 +632,7 @@ mod tests {
     #[gpui::test]
     fn fitted_label_tab_matches_mirrored_padding(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (_, cx) = cx.add_window_view(|_, _| LabelTabFixture);
+        let (_, ref mut cx) = cx.add_window_view(|_, _| LabelTabFixture);
         cx.run_until_parked();
         let bounds = cx
             .debug_bounds("label-tab")

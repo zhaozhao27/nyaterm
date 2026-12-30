@@ -53,6 +53,7 @@ pub(in crate::features) struct SessionFeatureState {
     pub(super) prompts: SessionPromptState,
     pub(super) dialogs: SessionDialogState,
     command_history: HashMap<String, SessionCommandHistory>,
+    command_history_search_draft: String,
     active_search_draft: String,
     /// Shared by the active-sessions list and its scrollbar so both read one
     /// scroll position across re-renders. Rows are variable height: a narrow
@@ -70,6 +71,8 @@ pub(in crate::features) struct SessionFeatureState {
     input_instances: HashMap<String, u64>,
     next_input_instance: u64,
     start_tab_placements: HashMap<String, SessionStartTabPlacement>,
+    pub(in crate::features) activity: crate::features::system_shutdown::ActivitySignal,
+    tray_revision: u64,
     custom_names: HashMap<String, String>,
     /// OSC 0/2 titles from the session PTY (fall back when no custom rename).
     dynamic_titles: HashMap<String, String>,
@@ -110,6 +113,11 @@ impl SessionFeatureState {
     #[cfg(test)]
     pub(in crate::features) fn shutdown_workers(&mut self) {
         self.take_shutdown()();
+    }
+
+    #[cfg(windows)]
+    pub(in crate::features) fn shutdown_started(&self) -> bool {
+        self.start.tx.is_closed()
     }
 
     pub(in crate::features) fn take_shutdown(&mut self) -> impl FnOnce() + Send + 'static {
@@ -182,6 +190,7 @@ impl SessionFeatureState {
                 serial_connect_prompt: None,
             },
             command_history: HashMap::new(),
+            command_history_search_draft: String::new(),
             active_search_draft: String::new(),
             active_list_scroll: ListState::new(0, ListAlignment::Top, px(48.)).measure_all(),
             active_list_ids: Vec::new(),
@@ -192,6 +201,8 @@ impl SessionFeatureState {
             metadata: HashMap::new(),
             encoding: encoding::SessionEncodingState::default(),
             start_tab_placements: HashMap::new(),
+            activity: Default::default(),
+            tray_revision: 0,
             custom_names: HashMap::new(),
             dynamic_titles: HashMap::new(),
             cwds: HashMap::new(),

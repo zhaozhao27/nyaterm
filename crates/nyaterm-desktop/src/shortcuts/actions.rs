@@ -15,6 +15,8 @@ actions!(
         TerminalCommandPrevious,
         TerminalCommandNext,
         TerminalCommandSelect,
+        FocusTerminalCommandNotes,
+        ToggleTerminalCommandNotesPanel,
         TerminalSelectAll,
         TerminalLocalMode,
         ManageSyncGroups,
@@ -56,6 +58,7 @@ actions!(
         UploadFile,
         DownloadFiles,
         CopySelectedConnections,
+        BrowserFillCredentials,
         LockScreen
     ]
 );

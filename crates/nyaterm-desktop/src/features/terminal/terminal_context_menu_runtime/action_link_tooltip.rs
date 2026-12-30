@@ -65,6 +65,23 @@ impl ActionLinkTooltipPresentation {
                     icon_path,
                 }
             }
+            ActionLinkTarget::OpenNetworkTool { .. } => Self {
+                // The label names the tool and its target.
+                title_key: None,
+                activation_key: "terminal.actionLinkOpen",
+                icon_path: "icons/network.svg",
+            },
+            ActionLinkTarget::OpenConnection { kind, existing, .. } => Self {
+                // The label already names the protocol and, for an existing
+                // connection, its name; only the verb still needs translating.
+                title_key: None,
+                activation_key: if existing.is_some() {
+                    "terminal.actionLinkOpen"
+                } else {
+                    "terminal.actionLinkCreate"
+                },
+                icon_path: crate::action_links::connection_action_icon(*kind),
+            },
         }
     }
 
@@ -130,7 +147,7 @@ fn action_link_tooltip_card(
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .text_size(px(14.))
+                .text_size(nyaterm_ui::typography::UI_BODY_REMS)
                 .text_color(rgb(palette.text))
                 .child(div().flex_none().child(mono_icon(
                     presentation.icon_path,
@@ -149,7 +166,7 @@ fn action_link_tooltip_card(
                 .id("action-link-tooltip-hint")
                 .debug_selector(|| "action-link-tooltip-hint".into())
                 .min_w_0()
-                .text_size(px(12.))
+                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                 .text_color(rgb(palette.text_muted))
                 .child(presentation.hint(tip.has_more_actions, cfg!(target_os = "macos"), locale)),
         )

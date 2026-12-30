@@ -19,6 +19,63 @@ fn snapshot_text(snapshot: &TerminalSnapshot) -> String {
 }
 
 #[test]
+fn flood_metadata_merge_keeps_newer_lane_entry() {
+    let mut state = ScreenLineState::default();
+    state.metadata.insert(
+        7,
+        super::LineMetadata {
+            timestamp_ms: Some(10),
+            revision: Some(1),
+            ..Default::default()
+        },
+    );
+    state.flood_metadata.push_back((
+        7,
+        super::LineMetadata {
+            timestamp_ms: Some(20),
+            revision: Some(2),
+            ..Default::default()
+        },
+    ));
+
+    state.drain_flood_metadata();
+
+    assert_eq!(state.flood_metadata_len(), 0);
+    assert_eq!(state.metadata[&7].timestamp_ms, Some(20));
+    assert_eq!(state.metadata[&7].revision, Some(2));
+}
+
+#[test]
+fn clearing_screen_metadata_drops_both_storage_lanes() {
+    let mut state = ScreenLineState::default();
+    state.metadata.insert(1, Default::default());
+    state.flood_metadata.push_back((2, Default::default()));
+
+    state.clear_metadata();
+
+    assert!(state.metadata.is_empty());
+    assert!(state.flood_metadata.is_empty());
+}
+
+#[test]
+fn scrollback_budget_is_applied_without_a_minimum_that_exceeds_the_cap() {
+    let rows = TerminalScreen::scrollback_rows_for_budget_for_columns(1_000_000, 5_000);
+    let expected = TerminalScreen::SCROLLBACK_MEMORY_BUDGET
+        / (1_000_000 * std::mem::size_of::<alacritty_terminal::term::cell::Cell>());
+    assert_eq!(rows, expected.min(5_000));
+}
+
+#[test]
+fn scrollback_requested_limit_returns_after_wide_terminal_is_narrowed() {
+    let mut screen = TerminalScreen::new(10_000, 24);
+    assert!(screen.scrollback_limit < 5_000);
+
+    screen.resize(80, 24);
+
+    assert_eq!(screen.scrollback_limit, 5_000);
+}
+
+#[test]
 fn unwrapped_line_indices_survive_soft_wraps_scroll_and_history_eviction() {
     let mut screen = TerminalScreen::new(4, 3);
     screen.set_scrollback_limit(4);
@@ -2829,6 +2886,163 @@ fn host_redraw_after_clear_all_rebases_line_numbers_without_creating_history() {
     assert_eq!(screen.snapshot().rows()[0].display_line_number, Some(1));
     screen.advance(b"\r\ntwo");
     assert_eq!(screen.snapshot().rows()[1].display_line_number, Some(2));
+}
+
+#[test]
+fn host_clear_restarts_line_numbers_once_scrollback_is_erased() {
+    // What ncurses `clear` sends, and the order used by older versions.
+    for erase in ["\x1b[H\x1b[2J\x1b[3J", "\x1b[3J\x1b[H\x1b[2J\x1b[3J"] {
+        for chunk_size in [1, 3, 128] {
+            let mut screen = TerminalScreen::new(20, 3);
+            screen.advance(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");
+            let output = format!("{erase}$ ls\r\na\r\nb\r\nc\r\n$ ");
+            for chunk in output.as_bytes().chunks(chunk_size) {
+                screen.advance(chunk);
+            }
+            let rows = screen.viewport_snapshot(screen.scrollback_len());
+            assert_eq!(rows.rows()[0].text, "$ ls", "chunk size {chunk_size}");
+            assert_eq!(rows.rows()[0].display_line_number, Some(1));
+            assert_eq!(
+                screen.snapshot().rows()[2].display_line_number,
+                Some(5),
+                "chunk size {chunk_size}"
+            );
+        }
+    }
+}
+
+#[test]
+fn synchronized_scrollback_erase_restarts_line_numbers() {
+    let mut screen = TerminalScreen::new(20, 3);
+    screen.advance(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+    screen.advance(b"\x1b[?2026h\x1b[2J\x1b[3J\x1b[Ha\r\nb\x1b[?2026l");
+    let snapshot = screen.snapshot();
+    assert_eq!(snapshot.rows()[0].text, "a");
+    assert_eq!(snapshot.rows()[0].display_line_number, Some(1));
+    assert_eq!(snapshot.rows()[1].display_line_number, Some(2));
+}
+
+#[test]
+fn erasing_only_the_screen_keeps_line_numbers() {
+    let mut screen = TerminalScreen::new(20, 3);
+    screen.advance(b"one\r\ntwo\r\nthree\r\nfour\x1b[H\x1b[2J$ ");
+    let snapshot = screen.viewport_snapshot(screen.scrollback_len());
+    assert_eq!(snapshot.rows()[0].text, "one");
+    assert_eq!(snapshot.rows()[0].display_line_number, Some(1));
+    assert!(screen.snapshot().rows()[0].display_line_number > Some(4));
+}
+
+#[test]
+fn clearing_scrollback_on_the_alternate_screen_keeps_primary_line_numbers() {
+    let mut screen = TerminalScreen::new(20, 3);
+    screen.advance(b"one\r\ntwo\r\nthree\r\nfour");
+    screen.advance(b"\x1b[?1049h\x1b[H\x1b[2J\x1b[3J\x1b[?1049l");
+    assert_eq!(screen.snapshot().rows()[2].display_line_number, Some(4));
+}
+
+#[test]
+fn clearing_scrollback_rebases_after_wrapped_history_for_every_chunk_size() {
+    for clear in [
+        "\x1b[H\x1b[2J\x1b[3J",
+        "\x1b[H\x1b[2J\x1b]1337;ClearScrollback\x07",
+        "\x1b[?2026h\x1b[H\x1b[2J\x1b[3J\x1b[?2026l",
+    ] {
+        for chunk_size in [1, 3, 128] {
+            let mut screen = TerminalScreen::new(4, 3);
+            screen.advance(b"aaaaBBBB\r\nccccDDDD\r\neeee\r\nffff\r\ngggg");
+            let output = format!("{clear}x\r\ny\r\nz\r\nw");
+            for chunk in output.as_bytes().chunks(chunk_size) {
+                screen.advance(chunk);
+            }
+
+            let snapshot = screen.viewport_snapshot_with_window(0, screen.scrollback_len(), 0);
+            let rows = snapshot.rows();
+            assert_eq!(
+                rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+                ["x", "y", "z", "w"],
+                "clear {clear:?}, chunk size {chunk_size}"
+            );
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.display_line_number)
+                    .collect::<Vec<_>>(),
+                [Some(1), Some(2), Some(3), Some(4)],
+                "clear {clear:?}, chunk size {chunk_size}"
+            );
+        }
+    }
+}
+
+#[test]
+fn clearing_wrapped_scrollback_keeps_retained_numbers_stable_after_scrolling() {
+    for clear in ["\x1b[3J", "\x1b]1337;ClearScrollback\x07"] {
+        let mut screen = TerminalScreen::new(4, 3);
+        screen.advance(b"aaaaBBBB\r\nccccDDDD\r\neeee\r\nffff\r\ngggg");
+        screen.advance(clear.as_bytes());
+        assert_eq!(screen.scrollback_len(), 0);
+        let before = screen.snapshot();
+        for (index, row) in before.rows().iter().enumerate() {
+            assert_eq!(row.display_line_number, Some(index + 1), "{clear:?}");
+        }
+
+        screen.advance(b"\r\nhhhh");
+        let after = screen.viewport_snapshot_with_window(0, screen.scrollback_len(), 0);
+        for old in before.rows() {
+            let retained = after
+                .rows()
+                .iter()
+                .find(|row| row.line_id == old.line_id)
+                .expect("clearing history must preserve live row identities");
+            assert_eq!(retained.text, old.text);
+            assert_eq!(retained.display_line_number, old.display_line_number);
+        }
+        assert_eq!(after.rows()[3].display_line_number, Some(4));
+    }
+}
+
+#[test]
+fn equivalent_scrollback_erase_sequences_restart_line_numbers() {
+    for clear in ["\x1b[03J", "\x1b[3;0J", "\x1b[3\x00J", "\x1b[3\x07J"] {
+        for chunk_size in 1..=clear.len() {
+            let mut screen = TerminalScreen::new(20, 3);
+            screen.advance(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+            for chunk in clear.as_bytes().chunks(chunk_size) {
+                screen.advance(chunk);
+            }
+            assert_eq!(screen.scrollback_len(), 0, "{clear:?}");
+            assert_eq!(screen.snapshot().rows()[0].text, "three");
+            assert_eq!(screen.snapshot().rows()[0].display_line_number, Some(1));
+        }
+    }
+}
+
+#[test]
+fn cancelled_or_private_scrollback_erases_keep_history_and_line_numbers() {
+    for sequence in ["\x1b[?3J", "\x1b[3\x18J", "\x1b[3\x1aJ", "\x1b[3 J"] {
+        for chunk_size in 1..=sequence.len() {
+            let mut screen = TerminalScreen::new(20, 3);
+            screen.advance(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+            let history = screen.scrollback_len();
+            let number = screen.snapshot().rows()[0].display_line_number;
+            for chunk in sequence.as_bytes().chunks(chunk_size) {
+                screen.advance(chunk);
+            }
+            assert_eq!(screen.scrollback_len(), history, "{sequence:?}");
+            assert_eq!(screen.snapshot().rows()[0].display_line_number, number);
+        }
+    }
+}
+
+#[test]
+fn resetting_stream_state_discards_a_partial_scrollback_erase() {
+    let mut screen = TerminalScreen::new(20, 3);
+    screen.advance(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[3");
+    let history = screen.scrollback_len();
+    let number = screen.snapshot().rows()[0].display_line_number;
+    screen.reset_stream_state();
+    screen.advance(b"J");
+    assert_eq!(screen.scrollback_len(), history);
+    assert_eq!(screen.snapshot().rows()[0].display_line_number, number);
 }
 
 #[test]

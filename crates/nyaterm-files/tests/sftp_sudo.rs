@@ -21,6 +21,7 @@ struct Counts {
     ordinary: AtomicUsize,
     elevated: AtomicUsize,
     renames: AtomicUsize,
+    home_execs: AtomicUsize,
     reject: AtomicBool,
 }
 struct SftpPeer {
@@ -157,6 +158,7 @@ impl server::Handler for Peer {
             return Ok(());
         }
         if command.contains("$HOME") {
+            self.counts.home_execs.fetch_add(1, Ordering::SeqCst);
             session.channel_success(id)?;
             session.data(id, b"/home/test".to_vec())?;
             session.exit_status_request(id, 0)?;
@@ -221,11 +223,10 @@ async fn peer() -> (SshSessionConfig, Arc<Counts>, tokio::task::JoinHandle<()>) 
             "sftp-sudo-fixture",
         )
         .unwrap();
-        let config = Arc::new(server::Config {
-            keys: vec![key],
-            auth_rejection_time: Duration::ZERO,
-            ..Default::default()
-        });
+        let mut config = server::Config::default();
+        config.keys = vec![key];
+        config.auth_rejection_time = Duration::ZERO;
+        let config = Arc::new(config);
         let (socket, _) = listener.accept().await.unwrap();
         let session = server::run_stream(
             config,
@@ -251,6 +252,38 @@ async fn peer() -> (SshSessionConfig, Arc<Counts>, tokio::task::JoinHandle<()>) 
         counts,
         worker,
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_only_session_resolves_its_home_without_running_a_shell() {
+    use nyaterm_core::models::ssh_runtime::SshRuntimeMode;
+
+    let (mut config, counts, server) = peer().await;
+    // A file-only session has no shell: on a real account that is locked to
+    // scponly/rssh style restrictions every exec answers with a rejection, so
+    // the login directory must come from SFTP.
+    config.runtime_mode = SshRuntimeMode::Sftp;
+    let dial = config.clone();
+    let connection = tokio::task::spawn_blocking(move || open_ssh_multiplex_handle(dial))
+        .await
+        .unwrap()
+        .unwrap();
+    let files = tokio::task::spawn_blocking(move || {
+        let service = RemoteFileService::with_multiplex(config, connection).unwrap();
+        (
+            service.home_dir().unwrap(),
+            service.list_dir(".").unwrap()[0].name.clone(),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(files, ("/home/test".to_string(), "user-file".to_string()));
+    assert_eq!(
+        counts.home_execs.load(Ordering::SeqCst),
+        0,
+        "a file-only session must not ask the account for $HOME"
+    );
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

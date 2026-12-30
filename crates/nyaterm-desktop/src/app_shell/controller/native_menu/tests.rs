@@ -344,7 +344,12 @@ fn checks_follow_current_state_and_disabled_commands_are_revalidated() {
 
 #[test]
 fn all_supported_locales_translate_native_system_menu_labels() {
-    for locale in ["en", "zh-CN", "zh-TW", "ja", "ko", "fr", "pt-BR"] {
+    // The generated catalog initializer only fits the preload worker's stack.
+    nyaterm_i18n::preload().expect("catalog");
+    for locale in nyaterm_i18n::available_locales()
+        .iter()
+        .map(|id| id.as_ref())
+    {
         for key in [
             "menu.services",
             "menu.hide",

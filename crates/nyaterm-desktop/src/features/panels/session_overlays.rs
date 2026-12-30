@@ -127,7 +127,7 @@ impl NyaTermApp {
                     .child(
                         div()
                             .text_sm()
-                            .font_weight(FontWeight(800.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text))
                             .child(t!("tabCtx.setColor")),
                     )
@@ -213,7 +213,7 @@ impl NyaTermApp {
                             .col_span(columns)
                             .mt_2()
                             .text_sm()
-                            .font_weight(FontWeight(700.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text))
                             .child(NyaSelectableText::new(
                                 SharedString::from(format!("session-info-section-{index}")),
@@ -369,7 +369,7 @@ impl NyaTermApp {
                                     .child(
                                         div()
                                             .text_sm()
-                                            .font_weight(FontWeight(800.))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.text))
                                             .child(t!("tabCtx.sessionInfo")),
                                     )
@@ -520,7 +520,7 @@ impl NyaTermApp {
             .when(command_draft.trim().is_empty(), |this| {
                 this.child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .text_color(rgb(palette.danger))
                         .child(t!("tabCtx.commandRequired")),
                 )
@@ -548,8 +548,8 @@ mod tests {
         let app = app_with_visible_local_session(cx, root, "remote");
         cx.update_entity(&app, |app, cx| {
             app.sync_component_theme(cx);
-            app.session.metadata_mut("remote").unwrap().launch_config =
-                SessionLaunchConfig::Rdp(RdpSessionConfig {
+            app.session.metadata_mut("remote").unwrap().launch_config = SessionLaunchConfig::Rdp(
+                RdpSessionConfig {
                     relay: None,
                     backend: Default::default(),
                     windows_authentication: None,
@@ -566,7 +566,9 @@ mod tests {
                     clipboard: Default::default(),
                     reconnect: Default::default(),
                     redirection: Default::default(),
-                });
+                }
+                .into(),
+            );
         });
         app
     }
@@ -575,7 +577,7 @@ mod tests {
         cx: &mut TestAppContext,
         app: Entity<NyaTermApp>,
         window_height: f32,
-    ) -> &mut VisualTestContext {
+    ) -> VisualTestContext {
         host_app_sized(cx, app, 760., window_height)
     }
 
@@ -584,13 +586,13 @@ mod tests {
         app: Entity<NyaTermApp>,
         window_width: f32,
         window_height: f32,
-    ) -> &mut VisualTestContext {
+    ) -> VisualTestContext {
         let window = cx.open_window(
             size(px(window_width), px(window_height)),
             move |window, cx| nyaterm_ui::nya_root(app, window, cx),
         );
         let _ = window.root(cx).expect("test window root");
-        VisualTestContext::from_window(*std::ops::Deref::deref(&window), cx).into_mut()
+        VisualTestContext::from_window(window.into(), cx)
     }
 
     fn draw(cx: &mut VisualTestContext) {
@@ -630,7 +632,7 @@ mod tests {
         let mut cx = TestAppContext::single();
         let _test_app_cleanup = TestAppCleanup::new(&cx);
         let app = rdp_session_app(&mut cx, root.path());
-        let vcx = host_app(&mut cx, app.clone(), 360.);
+        let vcx = &mut host_app(&mut cx, app.clone(), 360.);
         draw(vcx);
 
         open_session_info(vcx, &app);
@@ -689,7 +691,7 @@ mod tests {
         let mut cx = TestAppContext::single();
         let _test_app_cleanup = TestAppCleanup::new(&cx);
         let app = rdp_session_app(&mut cx, root.path());
-        let vcx = host_app(&mut cx, app.clone(), 560.);
+        let vcx = &mut host_app(&mut cx, app.clone(), 560.);
         draw(vcx);
 
         open_session_info(vcx, &app);
@@ -782,7 +784,7 @@ mod tests {
         let mut cx = TestAppContext::single();
         let _test_app_cleanup = TestAppCleanup::new(&cx);
         let app = rdp_session_app(&mut cx, root.path());
-        let vcx = host_app_sized(&mut cx, app.clone(), 1400., 800.);
+        let vcx = &mut host_app_sized(&mut cx, app.clone(), 1400., 800.);
         draw(vcx);
 
         open_session_info(vcx, &app);
@@ -808,7 +810,7 @@ mod tests {
         let _test_app_cleanup = TestAppCleanup::new(&cx);
         let app = app_with_visible_local_session(&mut cx, root.path(), "terminal");
         cx.update_entity(&app, |app, cx| app.sync_component_theme(cx));
-        let vcx = host_app(&mut cx, app.clone(), 560.);
+        let vcx = &mut host_app(&mut cx, app.clone(), 560.);
         draw(vcx);
 
         open_session_info(vcx, &app);
@@ -831,7 +833,7 @@ mod tests {
         let mut cx = TestAppContext::single();
         let _test_app_cleanup = TestAppCleanup::new(&cx);
         let app = rdp_session_app(&mut cx, root.path());
-        let vcx = host_app(&mut cx, app.clone(), 700.);
+        let vcx = &mut host_app(&mut cx, app.clone(), 700.);
         draw(vcx);
 
         open_session_info(vcx, &app);
@@ -856,7 +858,7 @@ mod tests {
         vcx.simulate_keystrokes(copy_shortcut);
         draw(vcx);
         let copied = vcx
-            .update(|_, cx| cx.read_from_clipboard())
+            .update(|_, cx| cx.read_clipboard(gpui::ClipboardKind::Standard))
             .and_then(|item| item.text());
         assert!(
             copied
@@ -872,7 +874,7 @@ mod tests {
         let mut cx = TestAppContext::single();
         let _cleanup = TestAppCleanup::new(&cx);
         let app = rdp_session_app(&mut cx, root.path());
-        let vcx = host_app(&mut cx, app.clone(), 560.);
+        let vcx = &mut host_app(&mut cx, app.clone(), 560.);
         draw(vcx);
         open_session_info(vcx, &app);
         let header = vcx.debug_bounds("session-info-header").unwrap();

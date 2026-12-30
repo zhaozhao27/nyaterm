@@ -1,4 +1,4 @@
-﻿use gpui::{
+use gpui::{
     Context, FontWeight, IntoElement, MouseButton, SharedString, div, prelude::*, px, rgb, rgba,
     svg,
 };
@@ -59,11 +59,16 @@ impl NyaTermApp {
         } else {
             title.clone()
         };
+        let is_drag_source = self.session.tab_drag_source_is(&key);
+        let motion = self
+            .shell
+            .tab_strip_motion(self.shell.terminal_group_for_tab(&key));
+        let has_local_preview = motion.borrow().preview(&key).is_some();
         let tab = div()
             .id(SharedString::from("settings-tab"))
             .debug_selector(|| "settings-tab".into())
             .group(tab_group.clone())
-            .h(px(36.))
+            .h(px(self.workspace_tab_height()))
             .min_w(px(118.))
             .max_w(px(236.))
             .flex_none()
@@ -74,14 +79,20 @@ impl NyaTermApp {
             .gap_2()
             .relative()
             .border_r_1()
-            .border_color(rgb(palette.border))
-            .when(!selected, |this| this.border_b_1())
+            .border_color(rgba(palette.hairline_border_rgba()))
+            .when(
+                !selected && !self.workspace_title_tabs_integrated(),
+                |this| this.border_b_1(),
+            )
             .bg(if selected {
                 self.shell_surface_color(palette.bg)
             } else {
                 rgba(0x00000000)
             })
             .cursor_default()
+            .when(is_drag_source, |this| {
+                this.opacity(if has_local_preview { 0. } else { 0.55 })
+            })
             .hover(move |this| this.bg(hover_bg))
             .tooltip(move |window, cx| NyaTooltip::new(tooltip.clone()).build(window, cx))
             .on_click(cx.listener(move |app, _, _, cx| app.activate_workspace_tab(&click_key, cx)))
@@ -93,10 +104,17 @@ impl NyaTermApp {
                 }),
             )
             .on_drag(payload, move |payload, position, window, cx| {
+                let width = motion
+                    .borrow()
+                    .width(&payload.tab_id.layout_key())
+                    .unwrap_or(118.);
+                window.defer(cx, |window, cx| {
+                    cx.set_active_drag_cursor_style(gpui::CursorStyle::ClosedHand, window);
+                });
                 let _ = drag_app.update(cx, |app, cx| {
                     app.begin_session_tab_drag(payload, position, window, cx)
                 });
-                cx.new(|_| SessionTabDragPreview::new(payload.clone(), position))
+                cx.new(|_| SessionTabDragPreview::new(payload.clone(), position).with_width(width))
             })
             .on_drop(
                 cx.listener(move |app, payload: &WorkspaceTabDragPayload, _, cx| {
@@ -152,8 +170,8 @@ impl NyaTermApp {
                 div()
                     .min_w(px(12.))
                     .flex_none()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight(700.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.text_dimmed))
                     .child(number.to_string()),
             )
@@ -162,12 +180,8 @@ impl NyaTermApp {
                     .flex_1()
                     .min_w_0()
                     .max_w(px(160.))
-                    .text_size(px(12.))
-                    .font_weight(if selected {
-                        FontWeight(700.)
-                    } else {
-                        FontWeight(500.)
-                    })
+                    .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(if selected {
                         palette.text
                     } else {

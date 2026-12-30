@@ -1,7 +1,7 @@
 //! Connection editor groups presentation.
 
 use crate::features::NyaTermApp;
-use crate::features::pages::connections::list::{ConnectionEditorFields, EDITOR_CONTROL_HEIGHT_PX};
+use crate::features::pages::connections::list::ConnectionEditorFields;
 use crate::features::selects::PENDING_CONNECTION_GROUP_VALUE;
 use crate::features::text_inputs::{
     ORDINARY_INPUT_SHELL_PADDING_X_PX, ordinary_input_focus_ring, ordinary_input_shell_border_color,
@@ -103,14 +103,14 @@ pub(super) fn connection_editor_group_control(
                     }
                 })
                 .id("connection-editor-group-row")
-                .h(px(EDITOR_CONTROL_HEIGHT_PX))
+                .h(px(fields.control_height))
                 .min_w_0()
                 .flex()
                 .items_center()
                 .child(
                     div()
                         .id("connection-editor-group-trigger")
-                        .h(px(EDITOR_CONTROL_HEIGHT_PX))
+                        .h(px(fields.control_height))
                         .min_w_0()
                         .flex_1()
                         .px_2()
@@ -268,7 +268,7 @@ pub(super) fn connection_editor_group_control(
                                             div()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_size(px(10.))
+                                                .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                                                 .text_color(rgb(palette.text_dimmed))
                                                 .child(parent_hint),
                                         ),

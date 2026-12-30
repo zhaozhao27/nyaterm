@@ -5,6 +5,10 @@ mod commands;
 pub mod error;
 #[cfg(target_os = "macos")]
 mod host_macos;
+// Only the in-process WKWebView host uses this, but the mapping is pure and is
+// tested on every platform.
+#[cfg(any(target_os = "macos", test))]
+mod macos_accelerators;
 pub mod process;
 pub mod profile;
 pub mod protocol;
@@ -20,7 +24,7 @@ pub use protocol::{
     BrowserCommand, BrowserEvent, FrameError, MAX_FRAME_BYTES, MAX_VIEWPORT_EDGE, PROTOCOL_VERSION,
     PhysicalRect, read_frame, write_frame,
 };
-pub use supervisor::BrowserHelper;
+pub use supervisor::{BrowserHelper, DEFAULT_LIVE_BUDGET, MAX_LIVE_BUDGET};
 pub use viewport::{DEFAULT_HEARTBEAT, SurfaceState, SurfaceSync};
 
 /// The macOS version this process runs on, `0` elsewhere.

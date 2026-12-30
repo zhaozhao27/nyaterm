@@ -270,10 +270,15 @@ def helper_binary_paths(target: str) -> list[Path]:
 
 
 def build_binary(package: str, name: str, target: str) -> Path:
-    command = [
-        "cargo", "build", "-p", package, "--bin", name,
-        "--release", "--target", target, "--locked",
-    ]
+    return build_binaries(((package, name),), target)[0]
+
+
+def build_binaries(binaries: tuple[tuple[str, str], ...], target: str) -> list[Path]:
+    command = ["cargo", "build", "--release", "--target", target, "--locked"]
+    for package, name in binaries:
+        command.extend(("-p", package, "--bin", name))
+    if os.environ.get("NYATERM_CARGO_TIMINGS") == "1":
+        command.append("--timings")
     environment = os.environ.copy()
     environment["NYATERM_COMPONENT_TARGET"] = target
     if target.endswith("-windows-msvc"):
@@ -286,17 +291,20 @@ def build_binary(package: str, name: str, target: str) -> Path:
             filter(None, [flags, "-C", "target-feature=+crt-static"])
         )
     run(command, env=environment)
-    binary = release_binary_path(target, name)
-    if not binary.is_file():
-        raise FileNotFoundError(f"release executable not found: {binary}")
-    return binary
+    paths = []
+    for _, name in binaries:
+        binary = release_binary_path(target, name)
+        if not binary.is_file():
+            raise FileNotFoundError(f"release executable not found: {binary}")
+        paths.append(binary)
+    return paths
 
 
 def build_application(target: str) -> Path:
-    binary = build_binary("nyaterm-app", APP_BIN, target)
-    for name in helper_bins(target):
-        build_binary(name, name, target)
-    return binary
+    binaries = (("nyaterm-app", APP_BIN), *(
+        (name, name) for name in helper_bins(target)
+    ))
+    return build_binaries(binaries, target)[0]
 
 
 def make_executable(path: Path) -> None:
@@ -546,6 +554,40 @@ def create_windows_packages(
             !insertmacro MUI_UNPAGE_CONFIRM
             !insertmacro MUI_UNPAGE_INSTFILES
             !insertmacro MUI_LANGUAGE "English"
+
+            Function .onInit
+              ; Older updaters passed verbatim paths via /D= and persisted them in InstallDir.
+              StrCpy $0 "$INSTDIR" 4
+              StrCmp $0 "\\?\" 0 done
+              StrCpy $0 "$INSTDIR" 4 4
+              StrCmp $0 "UNC\" unc
+              StrCpy $0 "$INSTDIR" "" 4
+              System::Call 'shlwapi::PathGetDriveNumberW(w r0) i.r1'
+              StrCmp $1 -1 done
+              StrCpy $1 "$0" 1 2
+              StrCmp $1 "\" check_path done
+            unc:
+              StrCpy $0 "$INSTDIR" "" 8
+              StrCpy $0 "\\$0"
+            check_path:
+              ; Preserve long paths and components ending in a dot or space.
+              StrLen $1 $0
+              IntCmp $1 260 done 0 done
+            component_end:
+              IntOp $1 $1 - 1
+              StrCpy $2 $0 1 $1
+              StrCmp $2 "." done
+              StrCmp $2 " " done
+            scan:
+              IntCmp $1 0 convert
+              StrCmp $2 "\" component_end
+              IntOp $1 $1 - 1
+              StrCpy $2 $0 1 $1
+              Goto scan
+            convert:
+              StrCpy $INSTDIR "$0"
+            done:
+            FunctionEnd
 
             Section "{identity.display_name}" SecMain
               SetOutPath "$INSTDIR"

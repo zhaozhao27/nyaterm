@@ -391,6 +391,18 @@ class FocalOpenGLCacheTests(unittest.TestCase):
         return subprocess.run(["bash", str(self.scripts / "prepare-opengl.sh")],
                               env=dict(self.env, **settings), text=True, capture_output=True)
 
+    def test_invalid_micromamba_archive_leaves_no_cached_tool(self):
+        tools = self.root / "target/linux-focal/opengl-tools/x86_64"
+        (tools / "micromamba").unlink()
+        curl = self.root / "bin/curl"
+        curl.write_text('#!/bin/sh\nfor arg do output="$arg"; done\nprintf corrupt > "$output"\n')
+        curl.chmod(0o755)
+        result = self.prepare()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("micromamba.tar.bz2: FAILED", result.stdout)
+        self.assertEqual(list(tools.iterdir()), [])
+        self.assertFalse(self.log.exists())
+
     def test_both_locks_invalidate_only_the_corresponding_cached_environment(self):
         for changed, count in ((None, 2), (None, 2), ("opengl-lock.txt", 3),
                                ("opengl-tools-lock.txt", 4)):
@@ -425,6 +437,20 @@ class FocalOpenGLCacheTests(unittest.TestCase):
         result = self.prepare(FAKE_MACHINE="armv7l")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Unsupported", result.stderr)
+
+    def test_external_opengl_cache_persists_tools_outside_checkout_output(self):
+        external_cache = self.root / "persistent-opengl-cache"
+        tools = external_cache / "opengl-tools/x86_64"
+        tools.mkdir(parents=True)
+        shutil.copy2(self.root / "target/linux-focal/opengl-tools/x86_64/micromamba", tools / "micromamba")
+        result = self.prepare(NYATERM_FOCAL_OPENGL_CACHE=str(external_cache))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "target/linux-focal/opengl/lib/libEGL.so.1").is_file())
+        self.assertTrue(any(external_cache.glob("opengl-env-*")))
+        self.assertEqual(len(self.log.read_text().splitlines()), 2)
+        second = self.prepare(NYATERM_FOCAL_OPENGL_CACHE=str(external_cache))
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(len(self.log.read_text().splitlines()), 2)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ use nyaterm_remote_desktop::activex::{
 use nyaterm_remote_desktop::{RdpError, RdpErrorKind, RemoteDesktopViewState};
 use nyaterm_windows_rdp::NativeRdpControl;
 use raw_window_handle::RawWindowHandle;
+use rust_i18n::t;
 
 use crate::features::NyaTermApp;
 
@@ -16,6 +17,15 @@ use super::runtime::fit_window_display_metrics;
 use super::state::{RemoteDesktopSessionState, native_rdp_state_is_displayable};
 
 impl NyaTermApp {
+    pub(in crate::features) fn hide_native_rdp_for_lock(&mut self) {
+        for session in self.remote_desktop.sessions.values_mut() {
+            if let Some(native) = session.native_rdp.as_mut() {
+                native.set_local_input(true, false);
+                native.set_visible(false);
+            }
+        }
+    }
+
     pub(super) fn native_rdp_view(
         &mut self,
         session_id: String,
@@ -74,7 +84,7 @@ impl NyaTermApp {
         overlay: NativeRdpOverlayState,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_desktop.native_shutting_down {
+        if self.security.screen_locked() || self.remote_desktop.native_shutting_down {
             return;
         }
         let Some(session) = self.remote_desktop.sessions.get_mut(session_id) else {
@@ -100,13 +110,13 @@ impl NyaTermApp {
                 native.set_visible(true);
                 native.set_local_input(overlay.obscured, overlay.restore_focus);
                 session.native_rdp = Some(native);
-                session.state = RemoteDesktopViewState::Connecting;
+                session.set_state(RemoteDesktopViewState::Connecting);
                 session.native_surface_ready = false;
                 session.error = None;
                 self.ensure_presentation_clock(cx);
             }
             Err(message) => {
-                session.state = RemoteDesktopViewState::Failed;
+                session.set_state(RemoteDesktopViewState::Failed);
                 session.error = Some(RdpError::new(RdpErrorKind::Unsupported, message).into());
             }
         }
@@ -137,6 +147,9 @@ impl NyaTermApp {
     }
 
     pub(in crate::features) fn native_rdp_visible_tab_roots(&self) -> HashSet<String> {
+        if self.security.screen_locked() {
+            return HashSet::new();
+        }
         if self.shell.pane_focus_mode() {
             return self
                 .active_workspace_tab()
@@ -156,15 +169,19 @@ impl NyaTermApp {
     pub(in crate::features) fn sync_native_child_surface_scope(
         &mut self,
         window: &mut gpui::Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> bool {
         let needs_native = self.native_surface_needed();
         if needs_native {
             if let Err(error) = nyaterm_ui::enable_native_child_overlays(window) {
+                tracing::warn!(
+                    %error,
+                    "native child surface overlays unavailable"
+                );
                 for session in self.remote_desktop.sessions.values_mut() {
                     if session.native_rdp_config.take().is_some() || session.native_rdp.is_some() {
                         session.native_rdp = None;
-                        session.state = RemoteDesktopViewState::Failed;
+                        session.set_state(RemoteDesktopViewState::Failed);
                         session.error = Some(RdpError::new(RdpErrorKind::Unsupported,
                             format!("Windows Native presentation unavailable: {error}. Switch to Builtin manually.")).into());
                     }
@@ -172,8 +189,14 @@ impl NyaTermApp {
                 // Builtin and ordinary GPUI presentation remain usable after a
                 // composition failure. Native owners are retired outside this borrow.
                 let _ = window.set_native_child_surface_mode(false);
+                // Menus go back to the window scene: an overlay layer without an
+                // overlay window is a menu nobody can see.
+                self.set_title_menu_above_native(false, cx);
                 return true;
             }
+            // The scope is up, so a menu can be presented above the child instead
+            // of forcing the page to step aside for it.
+            self.set_title_menu_above_native(true, cx);
         } else {
             // A native presentation scope must not outlive the surfaces that need
             // it. Left on, it keeps the owned input popup (raised to `HWND_TOP` on
@@ -186,6 +209,7 @@ impl NyaTermApp {
             // drops the popup and the hook and restores ordinary GPUI
             // composition for the next session.
             let _ = window.set_native_child_surface_mode(false);
+            self.set_title_menu_above_native(false, cx);
         }
         false
     }
@@ -376,21 +400,21 @@ pub(super) fn apply_native_connection_event(
                 session.state,
                 RemoteDesktopViewState::Connecting | RemoteDesktopViewState::Reconnecting
             ) {
-                session.state = RemoteDesktopViewState::Connected;
+                session.set_state(RemoteDesktopViewState::Connected);
                 session.native_surface_ready = true;
             }
         }
         NativeRdpConnectionEvent::Connected => {
-            session.state = RemoteDesktopViewState::Connected;
+            session.set_state(RemoteDesktopViewState::Connected);
             session.native_surface_ready = true;
             session.error = None;
         }
         NativeRdpConnectionEvent::Reconnecting => {
-            session.state = RemoteDesktopViewState::Reconnecting;
+            session.set_state(RemoteDesktopViewState::Reconnecting);
             session.native_surface_ready = false;
         }
         NativeRdpConnectionEvent::Disconnected(info) => {
-            session.state = RemoteDesktopViewState::Failed;
+            session.set_state(RemoteDesktopViewState::Failed);
             session.error = Some(
                 RdpError::new(
                     native_disconnect_error_kind(&info),
@@ -401,7 +425,7 @@ pub(super) fn apply_native_connection_event(
             session.native_surface_ready = false;
         }
         NativeRdpConnectionEvent::Failed(error) => {
-            session.state = RemoteDesktopViewState::Failed;
+            session.set_state(RemoteDesktopViewState::Failed);
             session.error = Some(error.into());
             session.native_surface_ready = false;
         }
@@ -447,20 +471,18 @@ fn native_disconnect_message(info: &NativeRdpDisconnectInfo) -> String {
         return description.to_string();
     }
     match info.extended_reason {
-        Some(5) => "The remote session was taken over by another connection.".to_string(),
-        Some(3 | 4) => "The remote session timed out.".to_string(),
-        Some(12) => "The remote session was logged off.".to_string(),
-        Some(7..=9) => "The server denied the remote connection.".to_string(),
+        Some(5) => t!("remoteDesktop.nativeTakenOver").to_string(),
+        Some(3 | 4) => t!("remoteDesktop.nativeTimedOut").to_string(),
+        // ActiveX reports API-initiated logoff as 2 and user logoff as 12.
+        Some(2 | 12) => t!("remoteDesktop.nativeLoggedOff").to_string(),
+        Some(7..=9) => t!("remoteDesktop.nativeDenied").to_string(),
         Some(0) | None => match info.basic_reason {
-            Some(3) => {
-                "The server ended the remote session; it may have been taken over by another connection."
-                    .to_string()
-            }
-            Some(2) => "The remote session was ended by the remote user.".to_string(),
-            Some(0) | None => "The remote session ended unexpectedly.".to_string(),
-            Some(code) => format!("The remote session was disconnected (reason {code})."),
+            Some(3) => t!("remoteDesktop.nativeTakenOverByServer").to_string(),
+            Some(2) => t!("remoteDesktop.nativeEndedByRemoteUser").to_string(),
+            Some(0) | None => t!("remoteDesktop.nativeEndedUnexpectedly").to_string(),
+            Some(code) => t!("remoteDesktop.nativeDisconnectedReason", code = code).to_string(),
         },
-        Some(code) => format!("The remote session ended (reason {code})."),
+        Some(code) => t!("remoteDesktop.nativeEndedReason", code = code).to_string(),
     }
 }
 
@@ -507,7 +529,100 @@ mod tests {
             extended_reason: Some(5),
             ..Default::default()
         };
-        assert!(native_disconnect_message(&info).contains("taken over"));
+        assert_eq!(
+            native_disconnect_message(&info),
+            rust_i18n::t!("remoteDesktop.nativeTakenOver").to_string()
+        );
+    }
+
+    #[test]
+    fn api_and_user_logoff_override_basic_reasons_and_blank_descriptions() {
+        for extended_reason in [2, 12] {
+            let info = NativeRdpDisconnectInfo {
+                basic_reason: Some(516),
+                extended_reason: Some(extended_reason),
+                description: Some("  \t ".into()),
+            };
+            assert_eq!(
+                native_disconnect_message(&info),
+                rust_i18n::t!("remoteDesktop.nativeLoggedOff")
+            );
+            assert!(!super::retryable_native_error_kind(
+                super::native_disconnect_error_kind(&info)
+            ));
+        }
+    }
+
+    #[test]
+    fn disconnect_messages_localize_every_reason_branch() {
+        for (info, expected) in [
+            (
+                NativeRdpDisconnectInfo {
+                    extended_reason: Some(3),
+                    ..Default::default()
+                },
+                rust_i18n::t!("remoteDesktop.nativeTimedOut").to_string(),
+            ),
+            (
+                NativeRdpDisconnectInfo {
+                    extended_reason: Some(4),
+                    ..Default::default()
+                },
+                rust_i18n::t!("remoteDesktop.nativeTimedOut").to_string(),
+            ),
+            (
+                NativeRdpDisconnectInfo {
+                    extended_reason: Some(8),
+                    ..Default::default()
+                },
+                rust_i18n::t!("remoteDesktop.nativeDenied").to_string(),
+            ),
+            (
+                NativeRdpDisconnectInfo {
+                    basic_reason: Some(3),
+                    ..Default::default()
+                },
+                rust_i18n::t!("remoteDesktop.nativeTakenOverByServer").to_string(),
+            ),
+            (
+                NativeRdpDisconnectInfo {
+                    basic_reason: Some(2),
+                    extended_reason: Some(0),
+                    ..Default::default()
+                },
+                rust_i18n::t!("remoteDesktop.nativeEndedByRemoteUser").to_string(),
+            ),
+            (
+                NativeRdpDisconnectInfo {
+                    basic_reason: Some(0),
+                    ..Default::default()
+                },
+                rust_i18n::t!("remoteDesktop.nativeEndedUnexpectedly").to_string(),
+            ),
+            (
+                NativeRdpDisconnectInfo {
+                    basic_reason: Some(99),
+                    ..Default::default()
+                },
+                rust_i18n::t!("remoteDesktop.nativeDisconnectedReason", code = 99).to_string(),
+            ),
+            (
+                NativeRdpDisconnectInfo {
+                    extended_reason: Some(99),
+                    ..Default::default()
+                },
+                rust_i18n::t!("remoteDesktop.nativeEndedReason", code = 99).to_string(),
+            ),
+        ] {
+            assert_eq!(native_disconnect_message(&info), expected, "{info:?}");
+        }
+
+        let described = NativeRdpDisconnectInfo {
+            description: Some("server detail".into()),
+            extended_reason: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(native_disconnect_message(&described), "server detail");
     }
 
     #[test]

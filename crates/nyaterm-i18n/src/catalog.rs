@@ -16,7 +16,7 @@ macro_rules! catalogs {
     };
 }
 
-catalogs!("en", "zh-CN", "zh-TW", "ja", "ko", "fr", "pt-BR");
+catalogs!("en", "zh-CN", "zh-TW", "ja", "ko", "fr", "pt-BR", "ru");
 
 const I18N_PRELOAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 static I18N_PRELOAD_RESULT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
@@ -50,15 +50,23 @@ pub fn preload() -> Result<(), String> {
 pub struct SharedCatalogBackend;
 impl rust_i18n::Backend for SharedCatalogBackend {
     fn available_locales(&self) -> Vec<std::borrow::Cow<'_, str>> {
+        // The generated rust-i18n backend has a large one-time initializer.
+        // Callers can reach this bridge directly (for example, presentation
+        // crate tests or plugin hosts) before the application bootstrap has
+        // had a chance to preload it. Keep that first call on the dedicated
+        // larger-stack worker as well.
+        let _ = crate::preload();
         crate::_rust_i18n_backend().available_locales()
     }
     fn translate(&self, locale: &str, key: &str) -> Option<std::borrow::Cow<'_, str>> {
+        let _ = crate::preload();
         crate::_rust_i18n_backend().translate(locale, key)
     }
     fn messages_for_locale(
         &self,
         locale: &str,
     ) -> Option<Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)>> {
+        let _ = crate::preload();
         crate::_rust_i18n_backend().messages_for_locale(locale)
     }
 }

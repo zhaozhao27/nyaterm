@@ -56,6 +56,7 @@ pub enum ConnectionBatchKind {
     Vnc,
     Spice,
     Ftp,
+    Sftp,
     Browser,
 }
 
@@ -73,13 +74,14 @@ impl ConnectionBatchKind {
             ConnectionType::Vnc { .. } => Self::Vnc,
             ConnectionType::Spice { .. } => Self::Spice,
             ConnectionType::Ftp { .. } => Self::Ftp,
+            ConnectionType::Sftp { .. } => Self::Sftp,
             ConnectionType::Browser { .. } => Self::Browser,
         }
     }
 
     pub fn default_port(self) -> u16 {
         match self {
-            Self::Ssh | Self::Mosh | Self::Et => default_ssh_port(),
+            Self::Ssh | Self::Mosh | Self::Et | Self::Sftp => default_ssh_port(),
             Self::Telnet => super::default_telnet_port(),
             Self::Rdp => super::default_rdp_port(),
             Self::Vnc => super::default_vnc_port(),
@@ -132,6 +134,7 @@ pub struct ConnectionBatchEdit {
 
     pub post_login_enabled: BatchField<bool>,
     pub post_login_command: BatchField<String>,
+    pub post_login_interpret_escapes: BatchField<bool>,
     pub post_login_delay_ms: BatchField<u64>,
 
     pub ssh_algorithm_mode: BatchField<SshAlgorithmMode>,
@@ -276,6 +279,7 @@ impl ConnectionBatchEdit {
             && self.agent_forwarding_enabled.is_unchanged()
             && self.post_login_enabled.is_unchanged()
             && self.post_login_command.is_unchanged()
+            && self.post_login_interpret_escapes.is_unchanged()
             && self.post_login_delay_ms.is_unchanged()
             && self.ssh_algorithm_mode.is_unchanged()
             && self.ssh_kex.is_unchanged()
@@ -515,9 +519,10 @@ impl ConnectionBatchApplyReport {
 
 fn endpoint_user_default(config: &ConnectionType) -> String {
     match config {
-        ConnectionType::Et { .. } | ConnectionType::Mosh { .. } | ConnectionType::Ssh { .. } => {
-            default_ssh_user()
-        }
+        ConnectionType::Et { .. }
+        | ConnectionType::Mosh { .. }
+        | ConnectionType::Ssh { .. }
+        | ConnectionType::Sftp { .. } => default_ssh_user(),
         _ => String::new(),
     }
 }
@@ -525,9 +530,10 @@ fn endpoint_user_default(config: &ConnectionType) -> String {
 fn endpoint_port_default(config: &ConnectionType) -> u16 {
     match config {
         ConnectionType::Adb { .. } => 0,
-        ConnectionType::Ssh { .. } | ConnectionType::Et { .. } | ConnectionType::Mosh { .. } => {
-            default_ssh_port()
-        }
+        ConnectionType::Ssh { .. }
+        | ConnectionType::Et { .. }
+        | ConnectionType::Mosh { .. }
+        | ConnectionType::Sftp { .. } => default_ssh_port(),
         ConnectionType::Telnet { .. } => super::default_telnet_port(),
         ConnectionType::Rdp { .. } => super::default_rdp_port(),
         ConnectionType::Vnc { .. } => super::default_vnc_port(),
@@ -561,6 +567,7 @@ fn supports_endpoint(config: &ConnectionType) -> bool {
         ConnectionType::Et { .. }
             | ConnectionType::Mosh { .. }
             | ConnectionType::Ssh { .. }
+            | ConnectionType::Sftp { .. }
             | ConnectionType::Telnet { .. }
             | ConnectionType::Rdp { .. }
             | ConnectionType::Vnc { .. }
@@ -610,8 +617,11 @@ pub fn apply_connection_batch_edit(
         );
     };
 
+    let is_local = matches!(connection.config, ConnectionType::LocalTerminal { .. });
     let is_ssh = connection.config.is_ssh_backed();
     let is_ssh_terminal = matches!(connection.config, ConnectionType::Ssh { .. });
+    let is_sftp = matches!(connection.config, ConnectionType::Sftp { .. });
+    // SFTP has no shell, so a post-login command would be discarded at start.
     let is_rdp = matches!(connection.config, ConnectionType::Rdp { .. });
     let is_vnc = matches!(connection.config, ConnectionType::Vnc { .. });
     let is_ftp = matches!(connection.config, ConnectionType::Ftp { .. });
@@ -680,7 +690,8 @@ pub fn apply_connection_batch_edit(
                 | ConnectionType::Telnet { port: slot, .. }
                 | ConnectionType::Rdp { port: slot, .. }
                 | ConnectionType::Vnc { port: slot, .. }
-                | ConnectionType::Ftp { port: slot, .. } => *slot = port,
+                | ConnectionType::Ftp { port: slot, .. }
+                | ConnectionType::Sftp { port: slot, .. } => *slot = port,
                 ConnectionType::Spice {
                     endpoint, settings, ..
                 } => {
@@ -710,7 +721,8 @@ pub fn apply_connection_batch_edit(
                 | ConnectionType::Rdp { username: slot, .. }
                 | ConnectionType::Vnc { username: slot, .. }
                 | ConnectionType::Spice { username: slot, .. }
-                | ConnectionType::Ftp { username: slot, .. } => *slot = username,
+                | ConnectionType::Ftp { username: slot, .. }
+                | ConnectionType::Sftp { username: slot, .. } => *slot = username,
                 _ => {}
             }
         }
@@ -897,17 +909,20 @@ pub fn apply_connection_batch_edit(
 
     if !edit.post_login_enabled.is_unchanged()
         || !edit.post_login_command.is_unchanged()
+        || !edit.post_login_interpret_escapes.is_unchanged()
         || !edit.post_login_delay_ms.is_unchanged()
     {
         let touched = [
             !edit.post_login_enabled.is_unchanged(),
             !edit.post_login_command.is_unchanged(),
+            !edit.post_login_interpret_escapes.is_unchanged(),
             !edit.post_login_delay_ms.is_unchanged(),
         ];
+        let supported = (is_ssh && !is_sftp) || is_local;
         for touched in touched {
-            apply(is_ssh, touched, &mut report);
+            apply(supported, touched, &mut report);
         }
-        if is_ssh {
+        if supported {
             apply_post_login(&mut connection.post_login, edit);
         }
     }
@@ -985,7 +1000,6 @@ pub fn apply_connection_batch_edit(
     }
 
     let is_telnet = matches!(connection.config, ConnectionType::Telnet { .. });
-    let is_local = matches!(connection.config, ConnectionType::LocalTerminal { .. });
     let is_serial = matches!(connection.config, ConnectionType::Serial { .. });
 
     if !edit.tags.is_unchanged() {
@@ -1170,6 +1184,10 @@ pub fn apply_connection_batch_edit(
             ..
         }
         | ConnectionType::Mosh {
+            auth_agent_endpoint,
+            ..
+        }
+        | ConnectionType::Sftp {
             auth_agent_endpoint,
             ..
         }
@@ -1914,6 +1932,7 @@ fn apply_post_login(post_login: &mut Option<ConnectionPostLogin>, edit: &Connect
 
     let needs_object = !edit.post_login_enabled.is_unchanged()
         || !edit.post_login_command.is_unchanged()
+        || !edit.post_login_interpret_escapes.is_unchanged()
         || !edit.post_login_delay_ms.is_unchanged();
     if !needs_object {
         return;
@@ -1922,6 +1941,9 @@ fn apply_post_login(post_login: &mut Option<ConnectionPostLogin>, edit: &Connect
     let object = post_login.get_or_insert_with(ConnectionPostLogin::default);
     if !edit.post_login_enabled.is_unchanged() {
         object.enabled = flag_value(&edit.post_login_enabled, false);
+    }
+    if !edit.post_login_interpret_escapes.is_unchanged() {
+        object.interpret_escapes = flag_value(&edit.post_login_interpret_escapes, false);
     }
     if !edit.post_login_command.is_unchanged() {
         object.command = match &edit.post_login_command {

@@ -1,5 +1,8 @@
+use gpui::Window;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use x11rb::connection::Connection;
+
+use super::privacy_lock::WindowConcealment;
 
 /// Subscribe to systemd-logind's sleep signal on the system bus.
 ///
@@ -95,10 +98,48 @@ pub(crate) fn observe_system_power() -> Option<(
     None
 }
 
-use x11rb::errors::ConnectionError;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask, UNMAP_NOTIFY_EVENT, UnmapNotifyEvent};
+use x11rb::errors::{ConnectionError, ReplyOrIdError};
+use x11rb::protocol::xproto::{
+    AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, MapState, UNMAP_NOTIFY_EVENT,
+    UnmapNotifyEvent,
+};
+use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::xcb_ffi::XCBConnection;
+
+/// Resolve the server-wide atom off the UI thread. The borrowed GPUI
+/// connection below must never block waiting for an InternAtom reply.
+pub(super) fn window_icon_atom() -> Option<u32> {
+    std::env::var_os("DISPLAY")?;
+    let (connection, _) = x11rb::connect(None).ok()?;
+    Some(
+        connection
+            .intern_atom(false, b"_NET_WM_ICON")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom,
+    )
+}
+
+pub(super) fn set_window_icon(
+    window: &(impl HasDisplayHandle + HasWindowHandle),
+    atom: u32,
+    pixels: &[u32],
+) {
+    with_x11_window(window, |connection, window, _| {
+        connection
+            .change_property32(
+                x11rb::protocol::xproto::PropMode::REPLACE,
+                window,
+                atom,
+                x11rb::protocol::xproto::AtomEnum::CARDINAL,
+                pixels,
+            )?
+            .ignore_error();
+        connection.flush()
+    });
+}
 
 pub(crate) fn set_window_class(
     window: &(impl HasDisplayHandle + HasWindowHandle),
@@ -122,17 +163,48 @@ pub(crate) fn set_window_class(
     });
 }
 
-pub(crate) fn hide_to_tray(window: &(impl HasDisplayHandle + HasWindowHandle)) -> bool {
+pub(crate) fn hide_to_tray(window: &Window) -> bool {
+    if is_x11_window(window) {
+        hide_x11_to_tray(window)
+    } else {
+        window.set_concealed(true)
+    }
+}
+
+pub(crate) fn restore_from_tray(window: &Window) {
+    if !is_x11_window(window) {
+        let _ = window.set_concealed(false);
+        return;
+    }
+    // _NET_ACTIVE_WINDOW alone cannot restore a withdrawn window. Map it first,
+    // on GPUI's connection, so its subsequent activation request stays ordered.
+    restore_x11_from_tray(window);
+}
+
+fn hide_x11_to_tray(window: &(impl HasDisplayHandle + HasWindowHandle)) -> bool {
     with_x11_window(window, withdraw_window)
 }
 
-pub(crate) fn restore_from_tray(window: &(impl HasDisplayHandle + HasWindowHandle)) {
+fn restore_x11_from_tray(window: &(impl HasDisplayHandle + HasWindowHandle)) {
     // _NET_ACTIVE_WINDOW alone cannot restore a withdrawn window. Map it first,
     // on GPUI's connection, so its subsequent activation request stays ordered.
     with_x11_window(window, |connection, window, _| {
         connection.map_window(window)?.ignore_error();
         connection.flush()
     });
+}
+
+fn is_x11_window(window: &(impl HasDisplayHandle + HasWindowHandle)) -> bool {
+    matches!(
+        (
+            window.display_handle().ok().map(|handle| handle.as_raw()),
+            window.window_handle().ok().map(|handle| handle.as_raw()),
+        ),
+        (
+            Some(RawDisplayHandle::Xcb(_)),
+            Some(RawWindowHandle::Xcb(_)),
+        )
+    )
 }
 
 fn with_x11_window(
@@ -145,8 +217,8 @@ fn with_x11_window(
     let (RawDisplayHandle::Xcb(display), RawWindowHandle::Xcb(handle)) =
         (display.as_raw(), handle.as_raw())
     else {
-        // Native Wayland has no general window-withdrawal request. The caller
-        // may fall back to minimization if the compositor advertises support.
+        // Native Wayland uses GPUI's xdg-shell concealment path instead of
+        // this X11 withdrawal helper.
         return false;
     };
     let Some(pointer) = display.connection else {
@@ -193,9 +265,302 @@ fn withdraw_window(
     connection.flush()
 }
 
+// A malformed property must not cause unbounded allocation.
+const MAX_SAVED_WM_STATES: u32 = 256;
+
+/// The native state a revealed Linux window has to return to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NativeWindowState {
+    X11Withdrawn {
+        saved: X11SavedState,
+    },
+    /// Wayland withdrew the surface buffer; the next draw maps it again.
+    WaylandConcealed,
+}
+
+/// The native X11 state the privacy lock has to restore on unlock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct X11SavedState {
+    net_wm_state_atom: u32,
+    net_wm_state: Vec<u32>,
+    net_wm_desktop_atom: u32,
+    net_wm_desktop: Option<u32>,
+}
+
+/// The window's own X11 mapped/iconic state, independent of what covers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presence {
+    /// Mapped and not iconified. A sibling may still cover it.
+    OnScreen,
+    /// Iconified by the user or already in the tray; the lock must not reveal it.
+    UserMinimized,
+    /// Withdrawn (`MapState::UNMAPPED` or ICCCM `WithdrawnState`).
+    OffScreen,
+}
+
+struct X11Atoms {
+    wm_state: u32,
+    net_wm_state: u32,
+    net_wm_state_hidden: u32,
+    net_wm_state_focused: u32,
+    net_wm_desktop: u32,
+}
+
+impl X11Atoms {
+    fn intern(connection: &impl Connection) -> Result<Self, ReplyOrIdError> {
+        Ok(Self {
+            wm_state: connection.intern_atom(false, b"WM_STATE")?.reply()?.atom,
+            net_wm_state: connection
+                .intern_atom(false, b"_NET_WM_STATE")?
+                .reply()?
+                .atom,
+            net_wm_state_hidden: connection
+                .intern_atom(false, b"_NET_WM_STATE_HIDDEN")?
+                .reply()?
+                .atom,
+            net_wm_state_focused: connection
+                .intern_atom(false, b"_NET_WM_STATE_FOCUSED")?
+                .reply()?
+                .atom,
+            net_wm_desktop: connection
+                .intern_atom(false, b"_NET_WM_DESKTOP")?
+                .reply()?
+                .atom,
+        })
+    }
+}
+
+/// Open a separate connection for read-only state queries.
+///
+/// Reading a reply on GPUI's borrowed connection would consume events that
+/// belong to GPUI's event queue, so all queries go over their own connection.
+fn query_connection() -> Option<RustConnection> {
+    std::env::var_os("DISPLAY")?;
+    Some(x11rb::connect(None).ok()?.0)
+}
+
+pub(crate) fn x11_window_id(window: &(impl HasDisplayHandle + HasWindowHandle)) -> Option<u32> {
+    let (Ok(display), Ok(handle)) = (window.display_handle(), window.window_handle()) else {
+        return None;
+    };
+    let (RawDisplayHandle::Xcb(_), RawWindowHandle::Xcb(handle)) =
+        (display.as_raw(), handle.as_raw())
+    else {
+        return None;
+    };
+    Some(handle.window.get())
+}
+
+fn query_presence(
+    connection: &impl Connection,
+    window: u32,
+    atoms: &X11Atoms,
+) -> Result<Presence, ReplyOrIdError> {
+    let attributes = connection.get_window_attributes(window)?.reply()?;
+    if attributes.map_state == MapState::UNMAPPED {
+        return Ok(Presence::OffScreen);
+    }
+    // ICCCM `WM_STATE`: [state, icon_window]; IconicState = 3, WithdrawnState = 0.
+    let wm_state = connection
+        .get_property(false, window, atoms.wm_state, atoms.wm_state, 0, 2)?
+        .reply()?;
+    if wm_state
+        .value32()
+        .is_some_and(|values| values.into_iter().next() == Some(3))
+    {
+        return Ok(Presence::UserMinimized);
+    }
+    // EWMH: `_NET_WM_STATE_HIDDEN` is set by the WM for iconified windows,
+    // including compositing WMs that minimize without unmapping the client.
+    let wm_states = connection
+        .get_property(false, window, atoms.net_wm_state, AtomEnum::ATOM, 0, 64)?
+        .reply()?;
+    if wm_states
+        .value32()
+        .is_some_and(|mut values| values.any(|atom| atom == atoms.net_wm_state_hidden))
+    {
+        return Ok(Presence::UserMinimized);
+    }
+    Ok(Presence::OnScreen)
+}
+
+fn snapshot_state(
+    connection: &impl Connection,
+    window: u32,
+    atoms: &X11Atoms,
+) -> Result<X11SavedState, ReplyOrIdError> {
+    let mut saved = X11SavedState {
+        net_wm_state_atom: atoms.net_wm_state,
+        net_wm_state: Vec::new(),
+        net_wm_desktop_atom: atoms.net_wm_desktop,
+        net_wm_desktop: None,
+    };
+    let wm_states = connection
+        .get_property(
+            false,
+            window,
+            atoms.net_wm_state,
+            AtomEnum::ATOM,
+            0,
+            MAX_SAVED_WM_STATES,
+        )?
+        .reply()?;
+    if wm_states.bytes_after > 0 {
+        tracing::warn!("oversized X11 window state property truncated");
+    }
+    if let Some(values) = wm_states.value32() {
+        for atom in values {
+            // `HIDDEN` is WM-owned and `FOCUSED` must not be forced back onto
+            // whichever window holds focus after the unlock.
+            if atom == atoms.net_wm_state_hidden || atom == atoms.net_wm_state_focused {
+                continue;
+            }
+            saved.net_wm_state.push(atom);
+        }
+    }
+    let desktop = connection
+        .get_property(
+            false,
+            window,
+            atoms.net_wm_desktop,
+            AtomEnum::CARDINAL,
+            0,
+            1,
+        )?
+        .reply()?;
+    saved.net_wm_desktop = desktop.value32().and_then(|mut values| values.next());
+    Ok(saved)
+}
+
+fn send_client_message(
+    connection: &XCBConnection,
+    window: u32,
+    root: u32,
+    message_type: u32,
+    data: [u32; 5],
+) -> Result<(), ConnectionError> {
+    connection
+        .send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ClientMessageEvent::new(32, window, message_type, data),
+        )?
+        .ignore_error();
+    Ok(())
+}
+
+fn restore_saved_state(
+    connection: &XCBConnection,
+    window: u32,
+    root: u32,
+    saved: X11SavedState,
+) -> Result<(), ConnectionError> {
+    // EWMH carries at most two state atoms per `_NET_WM_STATE` message.
+    for pair in saved.net_wm_state.chunks(2) {
+        let mut data = [0u32; 5];
+        data[0] = 1; // _NET_WM_STATE_ADD
+        data[1] = pair[0];
+        if let Some(second) = pair.get(1) {
+            data[2] = *second;
+        }
+        data[3] = 1; // source indication: client
+        send_client_message(connection, window, root, saved.net_wm_state_atom, data)?;
+    }
+    if let Some(desktop) = saved.net_wm_desktop {
+        send_client_message(
+            connection,
+            window,
+            root,
+            saved.net_wm_desktop_atom,
+            [desktop, 2, 0, 0, 0],
+        )?;
+    }
+    Ok(())
+}
+
+/// Poll the X server for `expected` with a short bounded retry. `flush()` on
+/// GPUI's connection has already written the request, and each round trip here
+/// gives the server a chance to process it before we decide concealment failed.
+#[cfg(test)]
+fn wait_for_map_state(window: u32, expected: impl Fn(MapState) -> bool) -> bool {
+    let Some(connection) = query_connection() else {
+        return false;
+    };
+    for attempt in 0..4 {
+        if let Some(state) = connection
+            .get_window_attributes(window)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            && expected(state.map_state)
+        {
+            return true;
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    false
+}
+
+pub(crate) fn is_on_screen(window: &Window) -> bool {
+    window.is_visible()
+}
+
+pub(crate) fn conceal(window: &Window) -> WindowConcealment {
+    if window.set_concealed(true) {
+        WindowConcealment::Hidden(NativeWindowState::WaylandConcealed)
+    } else {
+        WindowConcealment::Unsupported
+    }
+}
+
+/// Resolve all X11 state on a worker over one connection. Only the GPUI
+/// connection issues map/unmap requests, keeping them ordered with tray actions.
+pub(crate) fn prepare_withdrawals(ids: Vec<u32>) -> Option<Vec<(u32, X11SavedState)>> {
+    let connection = query_connection()?;
+    let atoms = X11Atoms::intern(&connection).ok()?;
+    Some(
+        ids.into_iter()
+            .filter_map(|id| {
+                if query_presence(&connection, id, &atoms).ok()? != Presence::OnScreen {
+                    return None;
+                }
+                Some((id, snapshot_state(&connection, id, &atoms).ok()?))
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn withdraw(window: &Window, id: u32, saved: X11SavedState) -> WindowConcealment {
+    if x11_window_id(window) == Some(id) && with_x11_window(window, withdraw_window) {
+        WindowConcealment::Hidden(NativeWindowState::X11Withdrawn { saved })
+    } else {
+        WindowConcealment::Unsupported
+    }
+}
+
+/// Bring one withdrawn X11 window back without taking focus from the lock
+/// screen, restoring the EWMH state it carried before the withdrawal.
+pub(crate) fn reveal(window: &Window, state: NativeWindowState) -> bool {
+    let saved = match state {
+        NativeWindowState::WaylandConcealed => return window.set_concealed(false),
+        NativeWindowState::X11Withdrawn { saved } => saved,
+    };
+    with_x11_window(window, |connection, window, root| {
+        connection.map_window(window)?.ignore_error();
+        restore_saved_state(connection, window, root, saved)?;
+        connection.flush()
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{hide_to_tray, restore_from_tray, set_window_class};
+    use super::{
+        X11Atoms, hide_x11_to_tray, query_presence, restore_saved_state, restore_x11_from_tray,
+        set_window_class, set_window_icon, snapshot_state, wait_for_map_state, window_icon_atom,
+        with_x11_window, withdraw_window,
+    };
     use raw_window_handle::{
         DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
         XcbDisplayHandle, XcbWindowHandle,
@@ -255,7 +620,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires an X11 display"]
-    fn startup_class_matches_desktop_entry_without_changing_the_instance() {
+    fn startup_class_and_runtime_icon_are_applied_to_the_same_window() {
         let (connection, screen_index) = XCBConnection::connect(None).unwrap();
         let screen = &connection.setup().roots[screen_index];
         let window = NativeWindow {
@@ -280,6 +645,17 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
+        let atom = window_icon_atom().unwrap();
+        for color in [0xffff0000, 0xff0000ff] {
+            let pixels = [1, 1, color];
+            set_window_icon(&window, atom, &pixels);
+            let property = connection
+                .get_property(false, window.id, atom, AtomEnum::CARDINAL, 0, 3)
+                .unwrap()
+                .reply()
+                .unwrap();
+            assert_eq!(property.value32().unwrap().collect::<Vec<_>>(), pixels);
+        }
         for (instance, class) in [
             ("nyaterm", "NyaTerm"),
             ("nyaterm-preview", "NyaTerm Preview"),
@@ -367,7 +743,7 @@ mod tests {
                 == MapState::VIEWABLE
         };
 
-        restore_from_tray(&window);
+        restore_x11_from_tray(&window);
         wait_until(|| is_viewable() && is_managed());
         for iconified in [false, true, false] {
             if iconified {
@@ -387,14 +763,98 @@ mod tests {
                     "iconified windows still appear in the taskbar"
                 );
             }
-            assert!(hide_to_tray(&window));
+            assert!(hide_x11_to_tray(&window));
             wait_until(|| !is_viewable() && !is_managed());
-            restore_from_tray(&window);
+            restore_x11_from_tray(&window);
             wait_until(|| is_viewable() && is_managed());
             let geometry = connection.get_geometry(window.id).unwrap().reply().unwrap();
             assert_eq!((geometry.width, geometry.height), (320, 240));
         }
         // The adapter's temporary wrappers must not disconnect GPUI's connection.
         connection.get_input_focus().unwrap().reply().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display with an EWMH window manager"]
+    fn privacy_lock_sees_covered_windows_and_restores_ewmh_state() {
+        use super::Presence;
+        use x11rb::protocol::xproto::{ConfigureWindowAux, StackMode};
+
+        let (connection, screen_index) = XCBConnection::connect(None).unwrap();
+        let screen = &connection.setup().roots[screen_index];
+        let make_window = |x, y| {
+            let window = NativeWindow {
+                connection: &connection,
+                screen: screen_index,
+                id: connection.generate_id().unwrap(),
+            };
+            connection
+                .create_window(
+                    screen.root_depth,
+                    window.id,
+                    screen.root,
+                    x,
+                    y,
+                    320,
+                    240,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    screen.root_visual,
+                    &CreateWindowAux::new(),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            window
+        };
+        let back = make_window(50, 50);
+        let front = make_window(50, 50);
+        restore_x11_from_tray(&back);
+        restore_x11_from_tray(&front);
+        wait_until(|| {
+            connection
+                .get_window_attributes(front.id)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .map_state
+                == MapState::VIEWABLE
+        });
+        // `front` completely covers `back`. The lock's shown-bit query must
+        // still report `back` as on screen so it is concealed too.
+        connection
+            .configure_window(
+                front.id,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        let atoms = X11Atoms::intern(&connection).unwrap();
+        assert_eq!(
+            query_presence(&connection, back.id, &atoms).unwrap(),
+            Presence::OnScreen
+        );
+        let saved = snapshot_state(&connection, back.id, &atoms).unwrap();
+
+        // Withdraw and verify via the exact predicate the lock uses.
+        with_x11_window(&back, withdraw_window);
+        assert!(wait_for_map_state(back.id, |state| state == MapState::UNMAPPED));
+        assert_eq!(
+            query_presence(&connection, back.id, &atoms).unwrap(),
+            Presence::OffScreen
+        );
+
+        // Restore the map and re-apply the saved EWMH state.
+        with_x11_window(&back, |connection, window, root| {
+            connection.map_window(window)?.ignore_error();
+            restore_saved_state(connection, window, root, saved)?;
+            connection.flush()
+        });
+        assert!(wait_for_map_state(back.id, |state| state == MapState::VIEWABLE));
+        assert_eq!(
+            query_presence(&connection, back.id, &atoms).unwrap(),
+            Presence::OnScreen
+        );
     }
 }

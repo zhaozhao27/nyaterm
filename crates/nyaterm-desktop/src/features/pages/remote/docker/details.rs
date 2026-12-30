@@ -4,7 +4,7 @@ use crate::theme::ThemePalette;
 use crate::widgets::{small_button, status_pill};
 use gpui::{
     Context, Entity, FontWeight, IntoElement, Render, SharedString, Subscription, Window, div,
-    prelude::*, px, rgb,
+    prelude::*, rgb,
 };
 use nyaterm_remote_ops::docker::{DockerContainer, DockerContainerDetails};
 use nyaterm_ui::{NyaButton, NyaDialogHandle, NyaDialogWindowExt};
@@ -469,8 +469,8 @@ fn docker_detail_line(
                 .min_w_0()
                 .whitespace_normal()
                 .font_family(gpui_code_font_family())
-                .text_size(px(12.))
-                .line_height(px(18.))
+                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                .line_height(gpui::rems(1.125))
                 .text_color(rgb(palette.text))
                 .child(if value.trim().is_empty() {
                     "-".to_string()
@@ -619,7 +619,7 @@ mod tests {
         let mut cx = TestAppContext::single();
         let _cleanup = TestAppCleanup::new(&cx);
         let app = app(&mut cx, &dir);
-        let (_, vcx) = cx.add_window_view(move |window, cx| {
+        let (_, ref mut vcx) = cx.add_window_view(move |window, cx| {
             let host = cx.new(|_| Host { app });
             nyaterm_ui::nya_root(host, window, cx)
         });
@@ -647,7 +647,7 @@ mod tests {
         let _cleanup = TestAppCleanup::new(&cx);
         let app = app(&mut cx, &dir);
         let host_app = app.clone();
-        let (_, vcx) = cx.add_window_view(move |window, cx| {
+        let (_, ref mut vcx) = cx.add_window_view(move |window, cx| {
             let host = cx.new(|_| Host { app: host_app });
             nyaterm_ui::nya_root(host, window, cx)
         });

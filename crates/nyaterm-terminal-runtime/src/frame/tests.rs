@@ -767,7 +767,8 @@ fn terminal_frame_pipeline_background_chunks_are_deterministic_after_priority_sn
             | TerminalFrameEvent::ClearExceptInput(_)
             | TerminalFrameEvent::Search(_)
             | TerminalFrameEvent::Rekeyed { .. }
-            | TerminalFrameEvent::CommandNavigation { .. } => None,
+            | TerminalFrameEvent::CommandNavigation { .. }
+            | TerminalFrameEvent::TriggerMatched { .. } => None,
         })
         .expect("visible priority request should emit a snapshot");
     let expected = terminal_frame_snapshot_with_scroll_window(&reference, 0, true);
@@ -2245,6 +2246,30 @@ fn find_search_counts_logical_matches_and_reports_truncation_only_above_limit() 
 }
 
 #[test]
+fn find_search_consumes_a_long_wrapped_history_line_in_one_chunk() {
+    let mut session = selected_occurrence_test_session(5, 3, "plain");
+    session.screen = TerminalScreen::new(5, 3);
+    session.screen.set_scrollback_limit(1500);
+    let output = format!(
+        "{}abcde12345\r\n{}",
+        "x".repeat(5 * 600),
+        "tail\r\n".repeat(300)
+    );
+    session.screen.advance(output.as_bytes());
+    let mut job = FindSearchJob::new(
+        "s1".into(),
+        selected_occurrence_test_key("de12", 1000, 0),
+        &session,
+    );
+    assert!(!job.process_chunk(&session).unwrap());
+    assert_eq!(job.next_absolute_row, 602);
+    assert_eq!(job.occurrences.len(), 1);
+    assert_eq!(job.occurrences[0].segments.len(), 2);
+    while !job.process_chunk(&session).unwrap() {}
+    assert_eq!(job.occurrences.len(), 1);
+}
+
+#[test]
 fn find_search_keeps_soft_wrapped_match_together_across_chunks() {
     let mut session = selected_occurrence_test_session(5, 260, "plain");
     session.screen = TerminalScreen::new(5, 3);
@@ -3038,6 +3063,10 @@ fn synthetic_command_blocks_preserve_order_without_recording_or_output_observers
                 host: None,
                 port: None,
                 username: None,
+                cols: 80,
+                rows: 24,
+                term_type: Some("xterm-256color".into()),
+                encoding: "UTF-8".into(),
                 started_at: time::OffsetDateTime::now_utc(),
             },
             RecordingProfile {

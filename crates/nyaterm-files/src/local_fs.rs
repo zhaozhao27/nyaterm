@@ -3,11 +3,13 @@ use crate::remote_file::{
     RemoteTextDocument, RemoteTextMetadata, RemoteTextRevision, RemoteTextWriteResult,
 };
 use crate::sftp::{
-    RemoteBinaryFile, SftpFileEntry, SftpFileProperties, SftpFileType, SftpRemoteTextFile,
-    SftpWriteTextResult,
+    RemoteBinaryFile, RemoteFilePrefix, SftpFileEntry, SftpFileProperties, SftpFileType,
+    SftpRemoteTextFile, SftpWriteTextResult,
 };
 use anyhow::{Context as _, anyhow, bail};
+use sha2::{Digest as _, Sha256};
 use std::fs;
+use std::io::{self, Read as _};
 use std::path::{Component, Path};
 use std::time::UNIX_EPOCH;
 
@@ -154,17 +156,23 @@ impl LocalFileService {
         max_bytes: u64,
     ) -> anyhow::Result<RemoteBinaryFile> {
         let path = path.as_ref();
-        let metadata = fs::metadata(path)
+        let file = fs::File::open(path)
+            .with_context(|| format!("failed to open local file '{}'", path.display()))?;
+        let metadata = file
+            .metadata()
             .with_context(|| format!("failed to inspect local file '{}'", path.display()))?;
         if metadata.is_dir() {
             bail!("cannot read a directory as bytes");
         }
-        if metadata.len() > max_bytes {
+        let read_limit = max_bytes;
+        if metadata.len() > read_limit {
             bail!("file is too large to preview ({} bytes)", metadata.len());
         }
-        let content_bytes = fs::read(path)
+        let mut content_bytes = Vec::new();
+        file.take(read_limit.saturating_add(1))
+            .read_to_end(&mut content_bytes)
             .with_context(|| format!("failed to read local file '{}'", path.display()))?;
-        if content_bytes.len() as u64 > max_bytes {
+        if content_bytes.len() as u64 > read_limit {
             bail!("file grew beyond the preview limit while being read");
         }
         Ok(RemoteBinaryFile {
@@ -172,6 +180,30 @@ impl LocalFileService {
             size: content_bytes.len() as u64,
             content_bytes,
             modified_at: modified_time_secs(&metadata),
+        })
+    }
+
+    pub(crate) fn read_file_prefix(
+        &self,
+        path: impl AsRef<Path>,
+        max_bytes: u64,
+    ) -> anyhow::Result<RemoteFilePrefix> {
+        let path = path.as_ref();
+        let file = fs::File::open(path)
+            .with_context(|| format!("failed to open local file '{}'", path.display()))?;
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("failed to inspect local file '{}'", path.display()))?;
+        if metadata.is_dir() {
+            bail!("cannot inspect a directory as a file");
+        }
+        let read_limit = max_bytes;
+        let mut prefix = Vec::new();
+        file.take(read_limit).read_to_end(&mut prefix)?;
+        Ok(RemoteFilePrefix {
+            prefix,
+            size: metadata.len(),
+            modified_at: Some(modified_time_secs(&metadata)),
         })
     }
 
@@ -184,16 +216,23 @@ impl LocalFileService {
         if file.content_bytes.contains(&0) {
             bail!("binary files are not supported by the built-in editor");
         }
-        let content = String::from_utf8(file.content_bytes.clone())
-            .map_err(|_| anyhow!("file is not valid UTF-8 text"))?;
+        let RemoteBinaryFile {
+            path,
+            content_bytes,
+            size,
+            modified_at,
+        } = file;
         let metadata = RemoteTextMetadata {
-            size: file.size,
-            modified_at: Some(file.modified_at),
+            size,
+            modified_at: Some(modified_at),
         };
+        let revision = RemoteTextRevision::from_bytes(&content_bytes, metadata);
+        let content = String::from_utf8(content_bytes)
+            .map_err(|_| anyhow!("file is not valid UTF-8 text"))?;
         Ok(RemoteTextDocument {
-            path: file.path,
+            path,
             content,
-            revision: RemoteTextRevision::from_bytes(&file.content_bytes, metadata),
+            revision,
         })
     }
 
@@ -224,16 +263,34 @@ impl LocalFileService {
             if metadata.is_dir() {
                 bail!("cannot write a directory as text");
             }
-            let bytes = fs::read(path)
-                .with_context(|| format!("failed to read local file '{}'", path.display()))?;
-            let current = RemoteTextRevision::from_bytes(
-                &bytes,
-                RemoteTextMetadata {
-                    size: bytes.len() as u64,
-                    modified_at: Some(modified_time_secs(&metadata)),
-                },
-            );
-            if expected_revision != Some(&current) {
+            let current_metadata = RemoteTextMetadata {
+                size: metadata.len(),
+                modified_at: Some(modified_time_secs(&metadata)),
+            };
+            let Some(expected_revision) = expected_revision else {
+                bail!("local text revision is required for a safe save");
+            };
+            // Metadata mismatches are the common conflict path. Avoid reading
+            // the whole existing document in that case, and hash matching
+            // metadata through a fixed-size buffer instead of allocating a
+            // second copy of a potentially large editor document.
+            if expected_revision.metadata != current_metadata {
+                return Ok(RemoteTextWriteResult::Conflict);
+            }
+            let digest = hash_file(path)
+                .with_context(|| format!("failed to hash local file '{}'", path.display()))?;
+            let after_metadata = fs::metadata(path)
+                .with_context(|| format!("failed to re-inspect local file '{}'", path.display()))?;
+            if after_metadata.len() != current_metadata.size
+                || modified_time_secs(&after_metadata) != current_metadata.modified_at.unwrap_or(0)
+            {
+                return Ok(RemoteTextWriteResult::Conflict);
+            }
+            let current = RemoteTextRevision {
+                content_sha256: digest,
+                metadata: current_metadata,
+            };
+            if &current != expected_revision {
                 return Ok(RemoteTextWriteResult::Conflict);
             }
         }
@@ -262,24 +319,14 @@ impl LocalFileService {
         path: impl AsRef<Path>,
         max_bytes: u64,
     ) -> anyhow::Result<SftpRemoteTextFile> {
-        let path = path.as_ref();
-        let metadata = fs::metadata(path)
-            .with_context(|| format!("failed to inspect local file '{}'", path.display()))?;
-        if metadata.is_dir() {
-            bail!("cannot read a directory as text");
-        }
-        if metadata.len() > max_bytes {
-            bail!("file is too large to open ({} bytes)", metadata.len());
-        }
-        let bytes = fs::read(path)
-            .with_context(|| format!("failed to read local file '{}'", path.display()))?;
-        let content =
-            String::from_utf8(bytes).map_err(|_| anyhow!("file is not valid UTF-8 text"))?;
+        let file = self.read_file_bytes(path, max_bytes)?;
+        let content = String::from_utf8(file.content_bytes)
+            .map_err(|_| anyhow!("file is not valid UTF-8 text"))?;
         Ok(SftpRemoteTextFile {
-            path: path_to_string(path),
+            path: file.path,
             content,
-            size: metadata.len(),
-            modified_at: modified_time_secs(&metadata),
+            size: file.size,
+            modified_at: file.modified_at,
         })
     }
 
@@ -314,6 +361,20 @@ impl LocalFileService {
             size: next_metadata.len(),
         })
     }
+}
+
+fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(hasher.finalize().into())
 }
 
 fn ensure_safe_local_target(path: &Path) -> anyhow::Result<()> {
@@ -533,6 +594,24 @@ mod tests {
 
     fn temp_dir(name: &str) -> nyaterm_core::test_support::TestTempDir {
         nyaterm_core::test_support::TestTempDir::new(&format!("nyaterm-local-fs-{name}"))
+    }
+
+    #[test]
+    fn local_probe_reads_only_the_prefix_without_changing_full_file_limits() {
+        use crate::file_browser::FileBrowserService;
+        use crate::sftp::{RemoteFilePath, SftpTransferControl};
+        let temp = temp_dir("probe");
+        std::fs::create_dir_all(&temp).unwrap();
+        let path = temp.path().join("sample");
+        std::fs::write(&path, vec![42; 9000]).unwrap();
+        let path = RemoteFilePath::new(path.to_string_lossy().into_owned());
+        let service = FileBrowserService::local();
+        let sample = service
+            .read_file_prefix_path(&path, &SftpTransferControl::new())
+            .unwrap();
+        assert_eq!(sample.prefix, vec![42; 8192]);
+        assert_eq!(sample.size, 9000);
+        assert!(service.read_file_bytes_path(&path, 8192).is_err());
     }
 
     #[test]

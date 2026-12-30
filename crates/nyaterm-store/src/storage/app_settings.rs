@@ -7,7 +7,7 @@
 
 use nyaterm_core::models::settings::{
     TERMINAL_LETTER_SPACING_TENTHS, TERMINAL_LINE_HEIGHT_PERCENT, TerminalWrapMode,
-    default_terminal_line_height_percent,
+    default_terminal_line_height_percent, normalize_terminal_scrollback_lines,
 };
 use nyaterm_core::models::window_decoration::WindowDecoration;
 use nyaterm_core::models::window_material::{WindowMaterial, default_window_background_opacity};
@@ -25,11 +25,11 @@ use super::{
 use nyaterm_core::models::workspace_manifest::DeviceWindowManifest;
 use nyaterm_core::{
     AppSettingsSummary, CredentialCrypto, DEFAULT_RECORDING_PATH_TEMPLATE,
-    DEFAULT_TERMINAL_TIMESTAMP_FORMAT, ExistingFileBehavior, FileManagerUiSettings,
-    InternalEditorDisplay, RecordingMode, RecordingRotationPolicy, SearchEngineConfig,
-    TerminalRightClickAction, TransferBrowserViewMode, WorkspaceId, WorkspaceRestoreManifest,
-    WorkspaceRestoreState, WorkspaceSessionState, WorkspaceUiState, default_panel_open_mode,
-    default_search_engines, normalize_panel_open_mode,
+    DEFAULT_TERMINAL_TIMESTAMP_FORMAT, ExistingFileBehavior, FileExplorerTypingMode,
+    FileManagerUiSettings, InternalEditorDisplay, RecordingMode, RecordingRotationPolicy,
+    SearchEngineConfig, TerminalRightClickAction, TransferBrowserViewMode, WorkspaceId,
+    WorkspaceRestoreManifest, WorkspaceRestoreState, WorkspaceSessionState, WorkspaceUiState,
+    default_panel_open_mode, default_search_engines, normalize_panel_open_mode,
 };
 
 /// Read-only provenance for startup; never serialized into user settings.
@@ -49,6 +49,18 @@ fn startup_mode_from_document(
             serde_json::Value::Bool(json_bool(value, &["general", "startup_restore"], false))
         })
         .into()
+}
+
+fn read_app_icon_color(
+    value: &serde_json::Value,
+) -> Result<nyaterm_core::themes::appearance::AppIconColor, StorageError> {
+    match json_path(value, &["appearance", "app_icon_color"]) {
+        None => Ok(Default::default()),
+        Some(serde_json::Value::String(raw)) => Ok(raw.clone().into()),
+        Some(_) => Err(StorageError::InvalidData(
+            "appearance.app_icon_color must be a string".into(),
+        )),
+    }
 }
 
 pub(super) fn read_theme_preferences(
@@ -126,6 +138,7 @@ impl ConnectionStore {
             read_window_appearance(&value)?;
         let (theme_mode, light_theme, dark_theme) = read_theme_preferences(&value)?;
         Ok(AppSettingsSummary {
+            app_icon_color: read_app_icon_color(&value)?,
             theme_mode,
             light_theme,
             dark_theme,
@@ -254,6 +267,13 @@ impl ConnectionStore {
                 false,
             ),
             font_smoothing: json_bool(&value, &["appearance", "font_smoothing"], false),
+            default_local_shell: json_string(&value, &["terminal", "default_local_shell"], ""),
+            default_local_shell_args: json_string(
+                &value,
+                &["terminal", "default_local_shell_args"],
+                "",
+            )
+            .into(),
             x11_display: json_string(&value, &["terminal", "x11_display"], ""),
             x11_mode: nyaterm_core::x11::X11Mode::parse(&json_string(
                 &value,
@@ -261,8 +281,11 @@ impl ConnectionStore {
                 "auto",
             )),
             x11_clipboard: json_bool(&value, &["terminal", "x11_clipboard"], false),
-            terminal_scrollback_lines: json_u32(&value, &["terminal", "scrollback_lines"], 5000)
-                .clamp(100, 100_000),
+            terminal_scrollback_lines: normalize_terminal_scrollback_lines(json_u32(
+                &value,
+                &["terminal", "scrollback_lines"],
+                5000,
+            )),
             terminal_bell_enabled: json_bool(&value, &["terminal", "bell_enabled"], true),
             terminal_tab_bell_enabled: json_bool(&value, &["terminal", "tab_bell_enabled"], true),
             terminal_tab_activity_enabled: json_bool(
@@ -445,6 +468,11 @@ impl ConnectionStore {
                 &["ui", "file_explorer_view_mode"],
                 "list",
             )),
+            ui_file_explorer_typing_mode: FileExplorerTypingMode::from_compat_value(&json_string(
+                &value,
+                &["ui", "file_explorer_typing_mode"],
+                "search",
+            )),
             ui_file_explorer_auto_sync_cwd_connection_ids: json_string_vec(
                 &value,
                 &["ui", "file_explorer_auto_sync_cwd_connection_ids"],
@@ -540,7 +568,7 @@ impl ConnectionStore {
             interaction_allow_osc52_clipboard_write: json_bool(
                 &value,
                 &["interaction", "allow_osc52_clipboard_write"],
-                false,
+                true,
             ),
             interaction_right_click_paste: json_path(
                 &value,
@@ -773,6 +801,8 @@ impl ConnectionStore {
                 true,
             ),
             minimize_to_tray: json_bool(&value, &["general", "minimize_to_tray"], false),
+            launch_at_login: json_bool(&value, &["general", "launch_at_login"], false),
+            quake_mode_hotkey: json_string(&value, &["general", "quake_mode_hotkey"], ""),
             confirm_on_close: json_bool(&value, &["general", "confirm_on_close"], true),
             action_layouts: json_path(&value, &["general", "action_layouts"])
                 .cloned()
@@ -788,6 +818,16 @@ impl ConnectionStore {
                 &value,
                 &["general", "open_new_connection_after_save"],
                 false,
+            ),
+            // Missing in older configs: the shipped default is what a user who
+            // never touched the setting should get.
+            browser_max_live_tabs: nyaterm_core::models::settings::normalize_browser_max_live_tabs(
+                json_u16(
+                    &value,
+                    &["browser", "max_live_tabs"],
+                    u16::from(nyaterm_core::models::settings::DEFAULT_BROWSER_MAX_LIVE_TABS),
+                )
+                .min(u16::from(u8::MAX)) as u8,
             ),
             enable_screen_lock: json_bool(
                 &value,
@@ -1103,6 +1143,14 @@ impl ConnectionStore {
                 .compat_value()
                 .to_string(),
         );
+        set_nested_json_string(
+            &mut value,
+            &["ui", "file_explorer_typing_mode"],
+            settings
+                .ui_file_explorer_typing_mode
+                .compat_value()
+                .to_string(),
+        );
         set_nested_json_value(
             &mut value,
             &["ui", "file_explorer_auto_sync_cwd_connection_ids"],
@@ -1368,6 +1416,7 @@ impl ConnectionStore {
         let mut value = self.load_settings_value()?;
         read_window_appearance(&value)?;
         read_theme_preferences(&value)?;
+        read_app_icon_color(&value)?;
         // Preserve a newer representation when the safe default is unchanged.
         let unsupported_line_roles =
             json_path(&value, &["ui", "highlight_line_roles"]).is_some_and(|raw| !raw.is_boolean());
@@ -1384,6 +1433,11 @@ impl ConnectionStore {
             settings.window_decorations.as_str().to_owned(),
         );
         set_nested_json_string(&mut value, &["appearance", "theme"], settings.theme.clone());
+        set_nested_json_string(
+            &mut value,
+            &["appearance", "app_icon_color"],
+            settings.app_icon_color.as_str().to_owned(),
+        );
         set_nested_json_string(
             &mut value,
             &["appearance", "theme_mode"],
@@ -1608,6 +1662,18 @@ impl ConnectionStore {
         settings: &AppSettingsSummary,
     ) -> Result<AppSettingsSummary, StorageError> {
         let mut value = self.load_settings_value()?;
+        for (key, text) in [
+            ("default_local_shell", settings.default_local_shell.as_str()),
+            (
+                "default_local_shell_args",
+                settings.default_local_shell_args.expose_secret(),
+            ),
+        ] {
+            let path = ["terminal", key];
+            if !text.is_empty() || json_path(&value, &path).is_some_and(|raw| raw.is_string()) {
+                set_nested_json_string(&mut value, &path, text.to_owned());
+            }
+        }
         // An unsupported future value must survive unrelated terminal edits.
         for (key, enabled, default) in [
             ("bell_enabled", settings.terminal_bell_enabled, true),
@@ -1646,7 +1712,9 @@ impl ConnectionStore {
         set_nested_json_value(
             &mut value,
             &["terminal", "scrollback_lines"],
-            serde_json::Value::from(settings.terminal_scrollback_lines.clamp(100, 100_000)),
+            serde_json::Value::from(normalize_terminal_scrollback_lines(
+                settings.terminal_scrollback_lines,
+            )),
         );
         set_nested_json_string(
             &mut value,
@@ -1984,6 +2052,16 @@ impl ConnectionStore {
         );
         set_nested_json_value(
             &mut value,
+            &["general", "launch_at_login"],
+            serde_json::Value::Bool(settings.launch_at_login),
+        );
+        set_nested_json_string(
+            &mut value,
+            &["general", "quake_mode_hotkey"],
+            settings.quake_mode_hotkey.trim().to_string(),
+        );
+        set_nested_json_value(
+            &mut value,
             &["general", "confirm_on_close"],
             serde_json::Value::Bool(settings.confirm_on_close),
         );
@@ -2012,6 +2090,18 @@ impl ConnectionStore {
             &mut value,
             &["general", "connection_type_layout"],
             serde_json::to_value(&settings.connection_type_layout)?,
+        );
+        // Embedded browser live pages. A user-chosen budget must survive the
+        // round trip, so it is written here (general settings) instead of being
+        // derived at launch time.
+        set_nested_json_value(
+            &mut value,
+            &["browser", "max_live_tabs"],
+            serde_json::Value::from(
+                nyaterm_core::models::settings::normalize_browser_max_live_tabs(
+                    settings.browser_max_live_tabs,
+                ),
+            ),
         );
         // UI language lives under ui.language (Tauri UiConfig.language).
         // Persist the caller's id verbatim instead of whitelisting a few locales:
@@ -2513,16 +2603,25 @@ impl ConnectionStore {
         };
         let mut seen = std::collections::HashSet::new();
         for (kind, settings) in settings {
-            if !seen.insert(kind)
-                || !settings.is_object()
-                || settings.get("type").and_then(serde_json::Value::as_str) != Some(kind.as_str())
-            {
+            if !seen.insert(kind) || !settings.is_object() {
                 return Err(StorageError::InvalidData(
                     "invalid or duplicate default session protocol".into(),
                 ));
             }
+            // The catalog key is the connection-kind id (`local`), not the
+            // serde discriminator (`local_terminal`), so the decoded protocol
+            // decides ownership instead of the raw `type` string.
             let mut updated: nyaterm_core::SavedConnection =
-                serde_json::from_value(settings.clone())?;
+                serde_json::from_value(settings.clone()).map_err(|_| {
+                    StorageError::InvalidData(
+                        "invalid or duplicate default session protocol".into(),
+                    )
+                })?;
+            if updated.protocol_id() != kind.as_str() {
+                return Err(StorageError::InvalidData(
+                    "invalid or duplicate default session protocol".into(),
+                ));
+            }
             if let Some(previous) = entry.get(kind) {
                 let previous: nyaterm_core::SavedConnection =
                     serde_json::from_value(previous.clone())?;
@@ -2828,6 +2927,7 @@ fn normalize_recording_path_template(template: &str) -> String {
 fn load_recording_mode(value: &serde_json::Value) -> RecordingMode {
     match json_string(value, &["recording", "default_mode"], "transcript").as_str() {
         "raw" => RecordingMode::Raw,
+        "asciicast" => RecordingMode::Asciicast,
         _ => RecordingMode::Transcript,
     }
 }
@@ -2836,6 +2936,7 @@ fn recording_mode_value(mode: RecordingMode) -> &'static str {
     match mode {
         RecordingMode::Transcript => "transcript",
         RecordingMode::Raw => "raw",
+        RecordingMode::Asciicast => "asciicast",
     }
 }
 
@@ -2895,11 +2996,9 @@ fn normalize_host_key_policy(policy: &str) -> String {
 }
 
 fn normalize_interaction_encoding(encoding: &str) -> String {
-    if encoding.eq_ignore_ascii_case("gbk") {
-        "GBK".to_string()
-    } else {
-        "UTF-8".to_string()
-    }
+    nyaterm_core::character_encoding::CharacterEncoding::parse(encoding)
+        .map(|encoding| encoding.label().to_string())
+        .unwrap_or_else(|_| "UTF-8".to_string())
 }
 
 fn normalize_quick_cmd_sort_mode(value: &str) -> String {
@@ -3237,5 +3336,129 @@ mod language_tests {
         assert!(!language_configured(&json!({"ui": {"language": 1}})));
         assert!(language_configured(&json!({"ui": {"language": "en"}})));
         assert!(language_configured(&json!({"ui": {"language": "zh-CN"}})));
+    }
+}
+
+#[cfg(test)]
+mod local_shell_tests {
+    use super::ConnectionStore;
+    use nyaterm_core::portable_snapshot::{
+        preserve_device_local_sync_settings, project_sync_settings,
+    };
+    use nyaterm_core::test_support::TestTempDir;
+
+    #[test]
+    fn icon_colors_default_on_legacy_settings_and_survive_appearance_edits() {
+        use nyaterm_core::themes::appearance::AppIconColor;
+        let dir = TestTempDir::new("nyaterm-icon-color");
+        let store = ConnectionStore::open(dir.path()).unwrap();
+        store
+            .save_settings_value(&serde_json::json!({"appearance":{"theme":"github-dark"}}))
+            .unwrap();
+        let mut settings = store.load_app_settings_summary().unwrap();
+        assert_eq!(settings.app_icon_color, AppIconColor::Theme);
+        for color in AppIconColor::CHOICES
+            .into_iter()
+            .chain([AppIconColor::Unknown("future".into())])
+        {
+            settings.app_icon_color = color.clone();
+            store.save_appearance_settings(&settings).unwrap();
+            assert_eq!(
+                store.load_app_settings_summary().unwrap().app_icon_color,
+                color
+            );
+        }
+        let malformed = serde_json::json!({"appearance":{"app_icon_color":{"version":2}}});
+        store.save_settings_value(&malformed).unwrap();
+        assert!(store.save_appearance_settings(&settings).is_err());
+        assert_eq!(store.load_settings_value().unwrap(), malformed);
+    }
+
+    #[test]
+    fn default_local_shell_is_device_local_and_survives_a_native_backup() {
+        let source = TestTempDir::new("nyaterm-shell-settings");
+        let target = TestTempDir::new("nyaterm-shell-restored");
+        let backup = TestTempDir::new("nyaterm-shell-backup");
+        let path = backup.path().join("settings.nya");
+        {
+            let store = ConnectionStore::open(source.path()).unwrap();
+            store
+                .save_settings_value(&serde_json::json!({"terminal":{"future":42}}))
+                .unwrap();
+            let mut settings = store.load_app_settings_summary().unwrap();
+            assert!(settings.default_local_shell.is_empty());
+            assert!(settings.default_local_shell_args.is_empty());
+            settings.default_local_shell = r"C:\Program Files\PowerShell\7\pwsh.exe".into();
+            settings.default_local_shell_args = "-NoLogo".into();
+            store.save_terminal_settings(&settings).unwrap();
+            let current = store.load_settings_value().unwrap();
+            assert_eq!(current["terminal"]["future"], 42);
+            let mut sync = current.clone();
+            project_sync_settings(&mut sync);
+            for key in ["default_local_shell", "default_local_shell_args"] {
+                assert!(sync["terminal"].get(key).is_none());
+                sync["terminal"][key] = "remote".into();
+            }
+            let mut legacy = sync.clone();
+            preserve_device_local_sync_settings(&mut legacy, &serde_json::json!({}));
+            assert!(legacy["terminal"].get("default_local_shell").is_none());
+            assert!(legacy["terminal"].get("default_local_shell_args").is_none());
+            preserve_device_local_sync_settings(&mut sync, &current);
+            assert_eq!(sync["terminal"], current["terminal"]);
+        }
+        ConnectionStore::export_config_database(source.path(), None, &path).unwrap();
+        ConnectionStore::import_config_database(target.path(), None, &path).unwrap();
+        let restored = ConnectionStore::open(target.path()).unwrap();
+        let mut settings = restored.load_app_settings_summary().unwrap();
+        assert_eq!(
+            settings.default_local_shell,
+            r"C:\Program Files\PowerShell\7\pwsh.exe"
+        );
+        assert_eq!(settings.default_local_shell_args, "-NoLogo");
+        assert!(!format!("{settings:?}").contains("-NoLogo"));
+        settings.default_local_shell.clear();
+        settings.default_local_shell_args = Default::default();
+        let cleared = restored.save_terminal_settings(&settings).unwrap();
+        assert!(cleared.default_local_shell.is_empty());
+        assert!(cleared.default_local_shell_args.is_empty());
+    }
+
+    #[test]
+    fn browser_live_tabs_default_to_eight_and_round_trip_through_general_settings() {
+        let dir = TestTempDir::new("nyaterm-browser-tabs");
+        let store = ConnectionStore::open(dir.path()).unwrap();
+        // A config written before the setting existed must read the shipped
+        // default rather than one or an unbounded value.
+        store
+            .save_settings_value(&serde_json::json!({"general":{"future":1}}))
+            .unwrap();
+        let mut settings = store.load_app_settings_summary().unwrap();
+        assert_eq!(settings.browser_max_live_tabs, 8);
+
+        settings.browser_max_live_tabs = 3;
+        let saved = store.save_general_settings(&settings).unwrap();
+        assert_eq!(saved.browser_max_live_tabs, 3);
+        assert_eq!(
+            store.load_settings_value().unwrap()["browser"]["max_live_tabs"],
+            serde_json::json!(3)
+        );
+
+        // Out-of-range values are normalised at the boundary, not stored.
+        settings.browser_max_live_tabs = 99;
+        assert_eq!(
+            store
+                .save_general_settings(&settings)
+                .unwrap()
+                .browser_max_live_tabs,
+            16
+        );
+        settings.browser_max_live_tabs = 0;
+        assert_eq!(
+            store
+                .save_general_settings(&settings)
+                .unwrap()
+                .browser_max_live_tabs,
+            1
+        );
     }
 }

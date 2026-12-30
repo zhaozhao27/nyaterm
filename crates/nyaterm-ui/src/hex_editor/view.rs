@@ -175,13 +175,13 @@ impl RenderOnce for NyaHexEditor {
             .when(!self.compact, |editor| {
                 editor.child(
                     div()
-                        .h(px(22.))
+                        .h(gpui::rems(1.375))
                         .flex_none()
                         .px_2()
                         .flex()
                         .gap_3()
                         .items_center()
-                        .text_size(px(10.))
+                        .text_size(crate::typography::UI_MICRO_REMS)
                         .text_color(rgb(palette.text_dimmed))
                         .border_b_1()
                         .border_color(rgb(palette.border))
@@ -230,7 +230,10 @@ impl RenderOnce for NyaHexEditor {
         let paste_state = state.clone();
         items.push(
             NyaMenuItem::action(self.labels[5].clone()).on_click(move |_, window, cx| {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                if let Some(text) = cx
+                    .read_clipboard(gpui::ClipboardKind::Standard)
+                    .and_then(|item| item.text())
+                {
                     paste_state.update(cx, |state, cx| state.paste(&text, cx));
                 }
                 window.focus(&paste_state.read(cx).focus_handle(cx), cx);

@@ -57,9 +57,7 @@ pub fn connection_spinner(
                     animation_id,
                     gpui::Animation::new(Duration::from_secs(1)).repeat(),
                     |svg, delta| {
-                        svg.with_transformation(gpui::Transformation::rotate(gpui::percentage(
-                            delta,
-                        )))
+                        svg.with_transformation(gpui::Transformation::rotate(gpui::turns(delta)))
                     },
                 ),
         )
@@ -79,8 +77,14 @@ pub fn color_icon(path: &'static str, size_px: f32) -> Img {
     img(path).size(px(size_px)).flex_none()
 }
 
-/// Theme-colored NyaTerm application icon, matching the Tauri logo composition.
-pub fn nyaterm_app_icon(palette: ThemePalette, size_px: f32) -> impl IntoElement {
+/// The same gradient stops and mark color are used by native window and tray artwork.
+pub fn nyaterm_app_icon(
+    palette: ThemePalette,
+    color: &nyaterm_core::themes::appearance::AppIconColor,
+    size_px: f32,
+) -> impl IntoElement + use<> {
+    let colors = color.colors([palette.primary, palette.primary_hover]);
+    let [start, end] = colors.gradient;
     div()
         .size(px(size_px))
         .flex_none()
@@ -91,15 +95,15 @@ pub fn nyaterm_app_icon(palette: ThemePalette, size_px: f32) -> impl IntoElement
         .justify_center()
         .bg(linear_gradient(
             135.,
-            linear_color_stop(rgb(palette.primary), 0.),
-            linear_color_stop(rgb(palette.primary_hover), 1.),
+            linear_color_stop(rgb(start), 0.),
+            linear_color_stop(rgb(end), 1.),
         ))
         .child(
             svg()
                 .size(px(size_px))
                 .flex_none()
                 .path("icons/logo.svg")
-                .text_color(rgb(0xffffff)),
+                .text_color(rgb(colors.mark)),
         )
 }
 
@@ -126,9 +130,8 @@ pub fn nyaterm_logo_mark(palette: ThemePalette, size_px: f32, opacity: f32) -> i
 
 /// Paint a resolved [`IconDef`], honoring whichever element the asset needs.
 ///
-/// `selected` only reaches monochrome icons: a full-color logo cannot be tinted,
-/// so selection has to be carried by the row's own background. That matches the
-/// pre-GPUI UI, where these were `<img>` tags and the configured color was inert.
+/// `selected` only changes monochrome icons. A full-color logo cannot be tinted,
+/// so its selection state has to be carried by the surrounding chrome.
 pub fn themed_icon(
     palette: ThemePalette,
     def: IconDef,
@@ -144,18 +147,24 @@ pub fn themed_icon(
     }
 }
 
-/// Connection / OS icon for saved connection rows, tabs and the session header.
+/// Connection / OS icon for saved connection rows and drag previews.
+///
+/// Saved connections retain their configured monochrome tint when selected.
+/// The row background and label provide the selection feedback, while full-color
+/// custom and OS icons remain unchanged.
 pub fn saved_connection_icon(
     palette: ThemePalette,
     def: IconDef,
     custom: Option<Arc<gpui::RenderImage>>,
-    selected: bool,
+    _selected: bool,
     size_px: f32,
 ) -> AnyElement {
     if let Some(image) = custom {
         img(image).size(px(size_px)).flex_none().into_any_element()
     } else {
-        connection_type_icon(palette, def, selected, size_px)
+        // Keep the configured tint while the saved connection row is selected.
+        // The row background and label already provide selection feedback.
+        connection_type_icon(palette, def, false, size_px)
     }
 }
 

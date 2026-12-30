@@ -22,9 +22,12 @@ pub use runtime::{
 };
 
 pub use storage::{
-    ConfigBackupInfo, ConnectionStore, KnownHostCheck, KnownHostEntry, PreparedPortableImport,
+    BackupImportError, BackupImportSource, ConfigBackupInfo, ConnectionStore, ImportCommitReport,
+    ImportCommitSummary, ImportOutcome, ImportOutcomeResult, ImportOutcomeTarget, ImportProgress,
+    ImportProgressPhase, KnownHostCheck, KnownHostEntry, PreparedPortableImport,
     RdpCertificateMetadata, RdpKnownHostCheck, RemoteFileBackendCache, RemoteFileBackendCacheEntry,
     SkippedConnectionRecord, StorageError, ThemeCommitOutcome, WorkspaceStartupRestore,
+    prepare_backup_import_source,
 };
 
 pub use nyaterm_core::{

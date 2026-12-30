@@ -39,8 +39,25 @@ impl NyaTermApp {
         let session = self.tab_action_session_capability(session_id)?;
         let is_busy = self.session.session_is_busy(session_id);
         let is_disconnected = self.session.is_disconnected(session_id);
-        let tab_sessions = self.ordered_tab_sessions();
-        let tab_index = tab_sessions.iter().position(|tab| tab.id == tab_root_id);
+        let pending = self.session.start_reconnect_is_pending(session_id)
+            || self.remote_desktop.start_is_pending(session_id);
+        let rdp_actions = self
+            .workspace_title_tabs_integrated()
+            .then(|| self.rdp_session_actions(session_id, pending))
+            .flatten();
+        // A failed or pending connection attempt occupies a real slot in the tab
+        // strip, so batch-close enablement must follow strip positions rather
+        // than the real-session list alone (#1622). The strip the user sees is
+        // the tab's own terminal group, so resolve that group first (R1).
+        let group = self.shell.terminal_group_for_tab(tab_root_id);
+        let strip = self.session_strip_tabs(&group);
+        let tab_index = strip.iter().position(|tab| {
+            matches!(
+                &tab.id,
+                crate::features::shell::session_tabs::SessionStripTabId::Workspace(id)
+                    if id.layout_key() == tab_root_id
+            )
+        });
         let terminal_available = session.supports_terminal_actions()
             && self.terminal.session_output(session_id).is_some();
 
@@ -50,15 +67,19 @@ impl NyaTermApp {
             has_source_connection: self.tab_action_can_show_session_info(session_id),
             is_busy,
             is_disconnected,
-            reconnect_pending: self.session.start_reconnect_is_pending(session_id)
-                || self.remote_desktop.start_is_pending(session_id),
+            reconnect_pending: pending,
             // Session registration creates a terminal frame for launch configs with an
             // encoding. Check the in-memory view so a transiently unavailable terminal keeps
             // the AI submenu visible while its actions remain disabled.
             terminal_available,
             locked: self.tab_tree_is_locked(tab_root_id),
-            tab_count: tab_sessions.len(),
+            tab_count: strip.len(),
             tab_index,
+            // The unified interrupted-sessions entry is a global condition,
+            // independent of the anchored tab's strip position (#1622 B2).
+            has_interrupted_sessions: self.has_interrupted_sessions(),
+            rdp_fullscreen: rdp_actions.and_then(|actions| actions.fullscreen),
+            rdp_refit: rdp_actions.and_then(|actions| actions.refit),
         });
         policy.availability.android_screen &= self
             .android_config_for_session(session_id)
@@ -107,6 +128,7 @@ impl NyaTermApp {
         };
         let active_color = self.session.tab_color(&tab_root_id);
         let locked = self.tab_tree_is_locked(&tab_root_id);
+        let rdp_fullscreen_active = self.is_remote_desktop_fullscreen(&session_id);
 
         let (visible_for_ai, buffer_for_ai) = if policy.availability.use_ai {
             let scroll_offset = self.terminal.session_scroll_offset(&session_id);
@@ -140,6 +162,7 @@ impl NyaTermApp {
                 active_color,
                 locked,
                 policy,
+                rdp_fullscreen_active,
                 visible_for_ai,
                 buffer_for_ai,
             },

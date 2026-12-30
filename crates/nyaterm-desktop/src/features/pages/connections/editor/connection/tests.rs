@@ -1,5 +1,6 @@
 use std::{collections::HashMap, path::Path, sync::Arc};
 
+use gpui::TestBackgroundExecutorExt as _;
 use gpui::{
     AppContext as _, Entity, InteractiveElement as _, IntoElement, Modifiers, ParentElement as _,
     Render, RenderImage, ScrollDelta, ScrollEvent, Styled as _, TestAppContext, VisualTestContext,
@@ -104,13 +105,13 @@ fn test_app(cx: &mut TestAppContext, root: &Path) -> Entity<NyaTermApp> {
     cx.new(|cx| NyaTermApp::new(runtime, stores, cx))
 }
 
-fn hosted_editor<'a>(
-    cx: &'a mut TestAppContext,
+fn hosted_editor(
+    cx: &mut TestAppContext,
     root: &Path,
     width: f32,
     height: f32,
     font_size: f32,
-) -> (Entity<NyaTermApp>, &'a mut VisualTestContext) {
+) -> (Entity<NyaTermApp>, VisualTestContext) {
     let app = test_app(cx, root);
     cx.update_entity(&app, |app, cx| {
         app.sync_component_theme(cx);
@@ -118,17 +119,16 @@ fn hosted_editor<'a>(
         app.connection_state.build_editor_fields(cx);
     });
     let host_app = app.clone();
-    let (_, vcx) = cx.add_window_view(move |_, _| EditorHost {
+    let (_, mut vcx) = cx.add_window_view(move |_, _| EditorHost {
         app: host_app,
         width,
         height,
         font_size,
         native_window: false,
     });
-    let vcx: &mut VisualTestContext = vcx;
     vcx.run_until_parked();
     for _ in 0..3 {
-        draw_editor(&app, vcx);
+        draw_editor(&app, &mut vcx);
     }
     (app, vcx)
 }
@@ -137,7 +137,7 @@ fn draw_editor(app: &Entity<NyaTermApp>, vcx: &mut VisualTestContext) {
     vcx.update(|window, cx| {
         app.update(cx, |_, cx| cx.notify());
         _ = window.draw(cx);
-        window.simulate_next_frame(cx);
+        window.run_next_frame_callbacks(cx);
     });
     vcx.run_until_parked();
 }
@@ -147,7 +147,7 @@ fn connection_type_layout_clicks_reordered_tabs_and_keeps_narrow_selection(
     cx: &mut TestAppContext,
 ) {
     let test_dir = TestConfigDir::new("nyaterm-connection-type-layout-view");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             for kind in ConnectionKindTab::ALL {
@@ -184,10 +184,120 @@ fn connection_type_layout_clicks_reordered_tabs_and_keeps_narrow_selection(
 }
 
 #[gpui::test]
+fn rdp_display_presets_and_positive_polarity_switches_update_underlying_flags(
+    cx: &mut TestAppContext,
+) {
+    use crate::models::ConnectionEditorSection;
+    let test_dir = TestConfigDir::new("nyaterm-rdp-display-presets");
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            let mut draft = editor(None, None);
+            draft.kind = ConnectionKindTab::Rdp;
+            draft.rdp_display.graphics_pipeline = true;
+            app.connection_state.begin_editor(draft);
+            app.connection_state.build_editor_fields(cx);
+            app.set_connection_editor_section(ConnectionEditorSection::Display, cx);
+        });
+    });
+    draw_editor(&app, vcx);
+
+    let perf = vcx
+        .debug_bounds("connection-rdp-preset-performance")
+        .expect("performance preset button");
+    vcx.simulate_click(perf.center(), Modifiers::default());
+    draw_editor(&app, vcx);
+    vcx.update(|_, cx| {
+        let display = &app
+            .read(cx)
+            .connection_state
+            .active_editor_draft()
+            .unwrap()
+            .rdp_display;
+        assert!(!display.display_wallpaper);
+        assert!(display.disable_cursor_shadow);
+        assert!(display.graphics_pipeline);
+    });
+
+    let high = vcx
+        .debug_bounds("connection-rdp-preset-high-quality")
+        .expect("high-quality preset button");
+    vcx.simulate_click(high.center(), Modifiers::default());
+    draw_editor(&app, vcx);
+    vcx.update(|_, cx| {
+        let display = &app
+            .read(cx)
+            .connection_state
+            .active_editor_draft()
+            .unwrap()
+            .rdp_display;
+        assert!(display.enable_desktop_composition);
+        assert!(!display.disable_full_window_drag);
+        assert!(!display.disable_menu_animations);
+        assert!(display.graphics_pipeline);
+    });
+
+    let row = vcx
+        .debug_bounds("connection-rdp-full-window-drag-row")
+        .expect("full window drag row");
+    vcx.simulate_click(
+        point(row.right() - px(16.), row.top() + px(18.)),
+        Modifiers::default(),
+    );
+    draw_editor(&app, vcx);
+    vcx.update(|_, cx| {
+        let display = &app
+            .read(cx)
+            .connection_state
+            .active_editor_draft()
+            .unwrap()
+            .rdp_display;
+        assert!(display.disable_full_window_drag);
+    });
+    assert!(vcx.debug_bounds("connection-rdp-preset-custom").is_some());
+}
+
+#[gpui::test]
+fn serial_positive_raw_colors_switch_inverts_disable_raw_colors(cx: &mut TestAppContext) {
+    use crate::models::ConnectionEditorSection;
+    let test_dir = TestConfigDir::new("nyaterm-serial-positive-raw-colors");
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            let mut draft = editor(None, None);
+            draft.kind = ConnectionKindTab::Serial;
+            draft.disable_raw_colors = false;
+            app.connection_state.begin_editor(draft);
+            app.connection_state.build_editor_fields(cx);
+            app.set_connection_editor_section(ConnectionEditorSection::Terminal, cx);
+        });
+    });
+    draw_editor(&app, vcx);
+
+    let row = vcx
+        .debug_bounds("connection-editor-serial-raw-colors-row")
+        .expect("serial raw colors row");
+    vcx.simulate_click(
+        point(row.right() - px(16.), row.top() + px(18.)),
+        Modifiers::default(),
+    );
+    draw_editor(&app, vcx);
+    vcx.update(|_, cx| {
+        assert!(
+            app.read(cx)
+                .connection_state
+                .active_editor_draft()
+                .unwrap()
+                .disable_raw_colors
+        );
+    });
+}
+
+#[gpui::test]
 fn telnet_network_page_and_select_focus_work_in_raw_tcp_mode(cx: &mut TestAppContext) {
     use crate::models::ConnectionEditorSection;
     let test_dir = TestConfigDir::new("nyaterm-telnet-network-editor");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 900., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 900., 12.);
     for raw in [false, true] {
         vcx.update(|_, cx| {
             app.update(cx, |app, cx| {
@@ -223,7 +333,7 @@ fn mstsc_editor_hides_unused_controls_and_restores_them_when_switching_back(
 ) {
     use crate::models::ConnectionEditorSection;
     let test_dir = TestConfigDir::new("nyaterm-mstsc-editor-layout");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             let mut draft = editor(None, None);
@@ -290,8 +400,8 @@ fn ssh_algorithm_lists_keep_rows_full_height_and_scroll_inside_the_viewport() {
         let app = test_app(&mut cx, test_dir.path());
         cx.update_entity(&app, |app, cx| app.sync_component_theme(cx));
         let host_app = app.clone();
-        let (_, vcx) = cx.add_window_view(move |_, _| AlgorithmListHost { app: host_app, tab });
-        let vcx: &mut VisualTestContext = vcx;
+        let (_, ref mut vcx) =
+            cx.add_window_view(move |_, _| AlgorithmListHost { app: host_app, tab });
         draw_editor(&app, vcx);
 
         let viewport = vcx
@@ -329,7 +439,10 @@ fn protocol_selectors(kind: ConnectionKindTab) -> (&'static str, &'static str) {
             "connection-editor-adb-section",
             "connection-editor-adb-advanced",
         ),
-        ConnectionKindTab::Et | ConnectionKindTab::Mosh | ConnectionKindTab::Ssh => (
+        ConnectionKindTab::Et
+        | ConnectionKindTab::Mosh
+        | ConnectionKindTab::Sftp
+        | ConnectionKindTab::Ssh => (
             "connection-editor-ssh-section",
             "connection-editor-ssh-advanced",
         ),
@@ -398,6 +511,7 @@ fn editor(group_id: Option<&str>, pending_group_name: Option<&str>) -> Connectio
         icon: None,
         icon_auto_detect: false,
         recording: None,
+        disable_raw_colors: false,
         group_id: group_id.map(ToOwned::to_owned),
         new_group_name: String::new(),
         pending_group_name: pending_group_name.map(ToOwned::to_owned),
@@ -419,12 +533,15 @@ fn editor(group_id: Option<&str>, pending_group_name: Option<&str>) -> Connectio
         ftp_security_mode: "none".to_string(),
         ftp_tls_version: "auto".to_string(),
         ftp_connect_timeout_ms: "15000".to_string(),
+        sftp_initial_directory: String::new(),
+        sftp_local_initial_directory: String::new(),
         rdp_backend: "builtin".to_string(),
         rdp_security: Default::default(),
         rdp_display: Default::default(),
         rdp_clipboard: Default::default(),
         rdp_redirection: Default::default(),
         rdp_reconnect: Default::default(),
+        rdp_swap_control_command: false,
 
         vnc_security: Default::default(),
         vnc_display: Default::default(),
@@ -508,8 +625,11 @@ fn editor(group_id: Option<&str>, pending_group_name: Option<&str>) -> Connectio
         telnet_auto_login_failure_prompt_regex: String::new(),
         telnet_auto_login_max_retries: "0".to_string(),
         post_login_enabled: false,
+        post_login_interactive_enabled: false,
+        post_login_interpret_escapes: false,
         post_login_command: String::new(),
         post_login_delay_ms: "0".to_string(),
+        post_login_steps: Vec::new(),
 
         forwarding_tab: ConnectionEditorForwardingTab::Agent,
 
@@ -618,7 +738,7 @@ fn saved_connection_password_supports_typing_paste_clear_and_locked_delete(
 ) {
     use crate::models::ConnectionPasswordEdit;
     let test_dir = TestConfigDir::new("nyaterm-single-password-input");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 900., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 900., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             let mut draft = editor(None, None);
@@ -677,7 +797,12 @@ fn saved_connection_password_supports_typing_paste_clear_and_locked_delete(
             &app.read(cx).connection_state.editor_fields()[&ConnectionEditorField::Password];
         input.read(cx).component_focus_handle(cx).is_focused(window)
     }));
-    vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(" pasted ".into())));
+    vcx.update(|_, cx| {
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            gpui::ClipboardItem::new_string(" pasted ".into()),
+        )
+    });
     vcx.simulate_keystrokes("secondary-a secondary-v");
     draw_editor(&app, vcx);
     assert!(vcx.update(|_, cx| {
@@ -752,7 +877,7 @@ fn draft_password_eye_does_not_unlock_stored_secrets(cx: &mut TestAppContext) {
     use crate::models::ConnectionPasswordEdit;
 
     let test_dir = TestConfigDir::new("nyaterm-draft-password-eye");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 900., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 900., 12.);
     for kind in [
         ConnectionKindTab::Ssh,
         ConnectionKindTab::Telnet,
@@ -784,7 +909,10 @@ fn draft_password_eye_does_not_unlock_stored_secrets(cx: &mut TestAppContext) {
                 let input = &app.read(cx).connection_state.editor_fields()
                     [&ConnectionEditorField::Password];
                 window.focus(&input.read(cx).component_focus_handle(cx), cx);
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(" new draft ".into()));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    gpui::ClipboardItem::new_string(" new draft ".into()),
+                );
             });
             vcx.simulate_keystrokes("secondary-v");
             draw_editor(&app, vcx);
@@ -836,7 +964,7 @@ fn password_eye_unlock_failure_cancel_and_success_preserve_the_saved_password(
         app.connection_state.build_editor_fields(cx);
     });
     let host_app = app.clone();
-    let (_, vcx) = cx.add_window_view(move |window, cx| {
+    let (_, ref mut vcx) = cx.add_window_view(move |window, cx| {
         let content = cx.new(|_| EditorHost {
             app: host_app,
             width: 640.,
@@ -846,7 +974,6 @@ fn password_eye_unlock_failure_cancel_and_success_preserve_the_saved_password(
         });
         nyaterm_ui::nya_root(content, window, cx)
     });
-    let vcx: &mut VisualTestContext = vcx;
     draw_editor(&app, vcx);
     app.update(vcx, |app, _| {
         let mut summary = app.settings.summary().clone();
@@ -937,7 +1064,7 @@ fn account_password_input_rejects_typing_and_paste_and_unlink_restores_editing(
 ) {
     use crate::models::{ConnectionEditorSelect, ConnectionPasswordEdit};
     let test_dir = TestConfigDir::new("nyaterm-account-readonly-password");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 900., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 900., 12.);
     for kind in [
         ConnectionKindTab::Ssh,
         ConnectionKindTab::Telnet,
@@ -970,7 +1097,10 @@ fn account_password_input_rejects_typing_and_paste_and_unlink_restores_editing(
             let input =
                 &app.read(cx).connection_state.editor_fields()[&ConnectionEditorField::Password];
             window.focus(&input.read(cx).component_focus_handle(cx), cx);
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string("paste".into()));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                gpui::ClipboardItem::new_string("paste".into()),
+            );
         });
         draw_editor(&app, vcx);
         vcx.simulate_keystrokes("secondary-a x secondary-v backspace delete");
@@ -1023,11 +1153,12 @@ fn post_login_editor_preserves_edits_across_navigation_and_saves_only_with_short
     use crate::models::ConnectionEditorSection;
 
     let test_dir = TestConfigDir::new("nyaterm-post-login-editor");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             let mut draft = editor(None, None);
             draft.post_login_enabled = true;
+            draft.post_login_interpret_escapes = true;
             draft.post_login_command = "echo hello".into();
             app.connection_state.begin_editor(draft);
             app.connection_state.build_editor_fields(cx);
@@ -1055,6 +1186,7 @@ fn post_login_editor_preserves_edits_across_navigation_and_saves_only_with_short
         let draft = app.read(cx).connection_state.active_editor_draft().unwrap();
         assert_eq!(draft.section, ConnectionEditorSection::PostLogin);
         assert!(draft.field_errors.is_empty());
+        assert!(draft.post_login_interpret_escapes);
         assert_eq!(draft.post_login_command, "echo hello\n\n");
     });
     for section in [
@@ -1091,6 +1223,7 @@ fn post_login_editor_preserves_edits_across_navigation_and_saves_only_with_short
     draw_editor(&app, vcx);
     vcx.update(|_, cx| {
         let draft = app.read(cx).connection_state.active_editor_draft().unwrap();
+        assert!(draft.post_login_interpret_escapes);
         assert_eq!(draft.post_login_command, "echo hello\n\n");
         assert!(
             draft
@@ -1105,7 +1238,7 @@ fn post_login_editor_preserves_edits_across_navigation_and_saves_only_with_short
 #[gpui::test]
 fn connection_editor_enter_creates_inline_tags_and_keeps_input_focus(cx: &mut TestAppContext) {
     let test_dir = TestConfigDir::new("nyaterm-connection-inline-tags");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
 
     for id in [None, Some("saved-local")] {
         vcx.update(|_, cx| {
@@ -1167,7 +1300,7 @@ fn connection_editor_enter_creates_inline_tags_and_keeps_input_focus(cx: &mut Te
 #[gpui::test]
 fn serial_custom_baud_accepts_pointer_focus_and_keyboard_edits(cx: &mut TestAppContext) {
     let test_dir = TestConfigDir::new("nyaterm-serial-custom-baud-input");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
 
     for (id, seed, defaults_mode) in [
         (None, "115200", false),
@@ -1275,7 +1408,7 @@ fn connection_editor_icon_picker_matches_protocol_defaults_and_explicit_icons(
     cx: &mut TestAppContext,
 ) {
     let test_dir = TestConfigDir::new("nyaterm-connection-icon-picker-selection");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
     for (kind, key, selector) in [
         (
             ConnectionKindTab::Ssh,
@@ -1385,7 +1518,7 @@ fn connection_editor_icon_picker_scrolls_custom_icons_without_moving_actions(
     cx: &mut TestAppContext,
 ) {
     let test_dir = TestConfigDir::new("nyaterm-connection-icon-picker-scroll");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.set_connection_icon_picker_open(true, cx);
@@ -1508,8 +1641,10 @@ fn connection_editor_icon_picker_scrolls_custom_icons_without_moving_actions(
 
 #[gpui::test]
 fn vnc_credential_manager_blocks_editor_clicks_and_closes(cx: &mut TestAppContext) {
+    // Opening and closing the overlay refreshes the catalog on the store worker.
+    cx.executor().allow_parking();
     let test_dir = TestConfigDir::new("nyaterm-vnc-credential-overlay");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.set_connection_editor_kind(ConnectionKindTab::Vnc, cx);
@@ -1560,10 +1695,69 @@ fn vnc_credential_manager_blocks_editor_clicks_and_closes(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn network_pickers_commit_to_the_draft_and_escape_keeps_the_editor_open(cx: &mut TestAppContext) {
+    use crate::models::{ConnectionEditorSection, ConnectionEditorSelect};
+    let test_dir = TestConfigDir::new("nyaterm-network-pickers");
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 14.);
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.tunnel_state
+                .commit_proxies(vec![nyaterm_core::ProxyConfig {
+                    id: "office".into(),
+                    name: "Office".into(),
+                    ..Default::default()
+                }]);
+            let jump = serde_json::from_value(serde_json::json!({
+                "id": "bastion", "name": "Bastion", "type": "ssh", "host": "jump.example"
+            }))
+            .unwrap();
+            app.connection_state.replace_loaded(vec![jump], Vec::new());
+            app.set_connection_editor_section(ConnectionEditorSection::Network, cx);
+        });
+    });
+    draw_editor(&app, vcx);
+    for (key, query) in [
+        (ConnectionEditorSelect::Proxy, "o f f i c e"),
+        (ConnectionEditorSelect::ProxyJump, "b a s t i o n"),
+    ] {
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                assert!(app.focus_connection_editor_select(key, window, cx))
+            });
+        });
+        draw_editor(&app, vcx);
+        vcx.simulate_keystrokes("enter");
+        draw_editor(&app, vcx);
+        assert!(vcx.update(|window, cx| {
+            app.read(cx)
+                .connection_editor_select_menu_is_focused(window, cx)
+        }));
+        vcx.simulate_keystrokes(query);
+        draw_editor(&app, vcx);
+        let row = vcx.debug_bounds("grouped-row-0").unwrap();
+        assert!(row.size.width > px(320.));
+        vcx.simulate_click(row.center(), Modifiers::default());
+        draw_editor(&app, vcx);
+        vcx.simulate_keystrokes("enter escape");
+        draw_editor(&app, vcx);
+        vcx.update(|window, cx| {
+            let app = app.read(cx);
+            let draft = app.connection_state.active_editor_draft().unwrap();
+            assert_eq!(draft.proxy_id.as_deref(), Some("office"));
+            if key == ConnectionEditorSelect::ProxyJump {
+                assert_eq!(draft.proxy_jump_id.as_deref(), Some("bastion"));
+            }
+            assert!(app.connection_editor_select_is_focused(window, cx));
+            assert!(!app.connection_editor_select_menu_is_focused(window, cx));
+        });
+    }
+}
+
+#[gpui::test]
 fn account_dropdown_escape_closes_the_menu_before_the_connection_editor(cx: &mut TestAppContext) {
     use crate::models::ConnectionEditorSelect;
     let test_dir = TestConfigDir::new("nyaterm-account-dropdown-escape");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             let account = nyaterm_core::SavedPassword {
@@ -1612,7 +1806,7 @@ fn account_dropdown_escape_closes_the_menu_before_the_connection_editor(cx: &mut
 #[gpui::test]
 fn ftp_passive_mode_select_routes_to_the_editor_draft(cx: &mut TestAppContext) {
     let test_dir = TestConfigDir::new("nyaterm-ftp-passive-select");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.set_connection_editor_kind(ConnectionKindTab::Ftp, cx);
@@ -1631,7 +1825,7 @@ fn ftp_passive_mode_select_routes_to_the_editor_draft(cx: &mut TestAppContext) {
 #[gpui::test]
 fn browser_editor_shows_the_address_and_routes_the_open_mode(cx: &mut TestAppContext) {
     let test_dir = TestConfigDir::new("nyaterm-browser-editor");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.set_connection_editor_kind(ConnectionKindTab::Browser, cx);
@@ -1678,7 +1872,7 @@ fn browser_editor_shows_the_address_and_routes_the_open_mode(cx: &mut TestAppCon
 #[gpui::test]
 fn vnc_no_authentication_hides_password_controls_without_losing_the_draft(cx: &mut TestAppContext) {
     let test_dir = TestConfigDir::new("nyaterm-vnc-auth-draft");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.set_connection_editor_kind(ConnectionKindTab::Vnc, cx);
@@ -1735,7 +1929,7 @@ fn account_dialog_returns_to_the_same_connection_and_preserves_its_drafts() {
         app.set_connection_editor_section(crate::models::ConnectionEditorSection::Basic, cx);
     });
     let host_app = app.clone();
-    let (_, vcx) = cx.add_window_view(move |window, cx| {
+    let (_, ref mut vcx) = cx.add_window_view(move |window, cx| {
         let content = cx.new(|_| EditorHost {
             app: host_app,
             width: 640.,
@@ -1745,7 +1939,6 @@ fn account_dialog_returns_to_the_same_connection_and_preserves_its_drafts() {
         });
         nyaterm_ui::nya_root(content, window, cx)
     });
-    let vcx: &mut VisualTestContext = vcx;
     draw_editor(&app, vcx);
     vcx.update(|window, cx| {
         app.update(cx, |app, cx| {
@@ -1870,7 +2063,7 @@ fn username_ime_composition_survives_editor_renders_and_replaces_the_selection(
         app.set_connection_editor_section(crate::models::ConnectionEditorSection::Basic, cx);
     });
     let host_app = app.clone();
-    let (_, vcx) = cx.add_window_view(move |window, cx| {
+    let (_, ref mut vcx) = cx.add_window_view(move |window, cx| {
         let content = cx.new(|_| EditorHost {
             app: host_app,
             width: 900.,
@@ -1880,7 +2073,6 @@ fn username_ime_composition_survives_editor_renders_and_replaces_the_selection(
         });
         nyaterm_ui::nya_root(content, window, cx)
     });
-    let vcx: &mut VisualTestContext = vcx;
     draw_editor(&app, vcx);
 
     let field = vcx.update(|_, cx| {
@@ -1950,7 +2142,7 @@ fn password_ime_composition_survives_editor_renders(cx: &mut TestAppContext) {
         app.set_connection_editor_section(crate::models::ConnectionEditorSection::Basic, cx);
     });
     let host_app = app.clone();
-    let (_, vcx) = cx.add_window_view(move |window, cx| {
+    let (_, ref mut vcx) = cx.add_window_view(move |window, cx| {
         let content = cx.new(|_| EditorHost {
             app: host_app,
             width: 900.,
@@ -1960,7 +2152,6 @@ fn password_ime_composition_survives_editor_renders(cx: &mut TestAppContext) {
         });
         nyaterm_ui::nya_root(content, window, cx)
     });
-    let vcx: &mut VisualTestContext = vcx;
     draw_editor(&app, vcx);
 
     let field = vcx.update(|_, cx| {
@@ -2045,7 +2236,7 @@ fn ending_account_follow_restores_the_connection_username(cx: &mut TestAppContex
         app.set_connection_editor_section(crate::models::ConnectionEditorSection::Basic, cx);
     });
     let host_app = app.clone();
-    let (_, vcx) = cx.add_window_view(move |window, cx| {
+    let (_, ref mut vcx) = cx.add_window_view(move |window, cx| {
         let content = cx.new(|_| EditorHost {
             app: host_app,
             width: 900.,
@@ -2055,7 +2246,6 @@ fn ending_account_follow_restores_the_connection_username(cx: &mut TestAppContex
         });
         nyaterm_ui::nya_root(content, window, cx)
     });
-    let vcx: &mut VisualTestContext = vcx;
     draw_editor(&app, vcx);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
@@ -2107,7 +2297,7 @@ fn draft_sync_preserves_an_uncommitted_ime_preedit(cx: &mut TestAppContext) {
     use gpui::EntityInputHandler as _;
 
     let test_dir = TestConfigDir::new("nyaterm-draft-sync-ime");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 720., 12.);
     let field = vcx.update(|_, cx| {
         app.read(cx).connection_state.editor_fields()[&ConnectionEditorField::Host].clone()
     });
@@ -2161,7 +2351,7 @@ fn draft_sync_reconciles_a_skipped_value_on_blur(cx: &mut TestAppContext) {
     use gpui::EntityInputHandler as _;
 
     let test_dir = TestConfigDir::new("nyaterm-draft-sync-blur");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 720., 12.);
     let host = vcx.update(|_, cx| {
         app.read(cx).connection_state.editor_fields()[&ConnectionEditorField::Host].clone()
     });
@@ -2209,7 +2399,7 @@ fn draft_sync_reconciles_a_skipped_value_on_blur(cx: &mut TestAppContext) {
 #[gpui::test]
 fn draft_sync_applies_a_deferred_value_on_blur(cx: &mut TestAppContext) {
     let test_dir = TestConfigDir::new("nyaterm-draft-sync-deferred");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 720., 12.);
     let host = vcx.update(|_, cx| {
         app.read(cx).connection_state.editor_fields()[&ConnectionEditorField::Host].clone()
     });
@@ -2250,7 +2440,7 @@ fn draft_sync_applies_a_deferred_value_on_blur(cx: &mut TestAppContext) {
 #[gpui::test]
 fn draft_sync_clears_a_reverted_pending_value(cx: &mut TestAppContext) {
     let test_dir = TestConfigDir::new("nyaterm-draft-sync-revert");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 720., 12.);
     let host = vcx.update(|_, cx| {
         app.read(cx).connection_state.editor_fields()[&ConnectionEditorField::Host].clone()
     });
@@ -2290,7 +2480,7 @@ fn draft_sync_applies_a_value_hidden_behind_an_equal_preedit(cx: &mut TestAppCon
     use gpui::EntityInputHandler as _;
 
     let test_dir = TestConfigDir::new("nyaterm-draft-sync-equal-preedit");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 720., 12.);
     let host = vcx.update(|_, cx| {
         app.read(cx).connection_state.editor_fields()[&ConnectionEditorField::Host].clone()
     });
@@ -2365,7 +2555,8 @@ fn connection_editor_categories_fit_wide_and_compact_viewports() {
             let test_dir = TestConfigDir::new("nyaterm-connection-editor-layout");
             let mut cx = TestAppContext::single();
             let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
-            let (app, vcx) = hosted_editor(&mut cx, test_dir.path(), width, height, font_size);
+            let (app, ref mut vcx) =
+                hosted_editor(&mut cx, test_dir.path(), width, height, font_size);
             vcx.update(|window, cx| {
                 let host = window.root::<EditorHost>().unwrap().unwrap();
                 host.update(cx, |host, cx| {
@@ -2404,6 +2595,7 @@ fn connection_editor_categories_fit_wide_and_compact_viewports() {
                             },
                         ];
                         draft.post_login_enabled = true;
+                        draft.post_login_interpret_escapes = true;
                         draft.ssh_algorithm_mode = "custom".into();
                         draft.rdp_display.mode = "custom".into();
                         app.connection_state.begin_editor(draft);
@@ -2498,7 +2690,7 @@ fn connection_editor_test_button_probes_a_telnet_draft_without_saving(cx: &mut T
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listener");
     let port = listener.local_addr().expect("listener address").port();
     let test_dir = TestConfigDir::new("nyaterm-connection-editor-test-button");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
     let _ = &listener;
 
     vcx.update(|_, cx| {
@@ -2548,12 +2740,15 @@ fn connection_editor_test_button_probes_a_telnet_draft_without_saving(cx: &mut T
 #[gpui::test]
 fn category_navigation_keeps_the_hand_cursor_across_each_button(cx: &mut TestAppContext) {
     let test_dir = TestConfigDir::new("nyaterm-editor-navigation-cursor");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
-    let nav = vcx.debug_bounds("connection-editor-navigation").unwrap();
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
     // Move from the label into the empty part of the selected and next rows.
-    for y in [32., 76.] {
-        for x in [30., 130.] {
-            let position = nav.origin + point(px(x), px(y));
+    for selector in [
+        "connection-editor-nav-basic",
+        "connection-editor-nav-network",
+    ] {
+        let button = vcx.debug_bounds(selector).unwrap();
+        for x in [24., 120.] {
+            let position = point(button.left() + px(x), button.center().y);
             let assert_hand = |vcx: &VisualTestContext| {
                 vcx.cx.read(|cx| {
                     assert_eq!(
@@ -2566,8 +2761,7 @@ fn category_navigation_keeps_the_hand_cursor_across_each_button(cx: &mut TestApp
             vcx.simulate_mouse_move(position, None, Modifiers::default());
             assert_hand(vcx);
             vcx.run_until_parked();
-            vcx.executor()
-                .advance_clock(std::time::Duration::from_millis(800));
+            vcx.advance_clock(std::time::Duration::from_millis(800));
             draw_editor(&app, vcx);
             assert_hand(vcx);
         }
@@ -2578,7 +2772,7 @@ fn category_navigation_keeps_the_hand_cursor_across_each_button(cx: &mut TestApp
 fn category_navigation_preserves_input_entities_and_keyboard_focus(cx: &mut TestAppContext) {
     use crate::models::ConnectionEditorSection;
     let test_dir = TestConfigDir::new("nyaterm-editor-navigation-entities");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
     let original = vcx.update(|_, cx| {
         app.read(cx).connection_state.editor_fields()[&ConnectionEditorField::Name].clone()
     });
@@ -2649,7 +2843,7 @@ fn category_navigation_preserves_input_entities_and_keyboard_focus(cx: &mut Test
 fn save_reveals_focuses_and_scrolls_to_an_invalid_hidden_field(cx: &mut TestAppContext) {
     use crate::models::ConnectionEditorSection;
     let test_dir = TestConfigDir::new("nyaterm-editor-validation-navigation");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 420., 480., 24.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 420., 480., 24.);
     vcx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.connection_state
@@ -2702,7 +2896,7 @@ fn save_reveals_focuses_and_scrolls_to_an_invalid_hidden_field(cx: &mut TestAppC
 fn save_returns_to_basic_and_scrolls_to_an_invalid_authentication_field(cx: &mut TestAppContext) {
     use crate::models::ConnectionEditorSection;
     let test_dir = TestConfigDir::new("nyaterm-editor-auth-validation");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 420., 480., 24.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 420., 480., 24.);
     vcx.update(|window, cx| {
         app.update(cx, |app, cx| {
             let mut draft = app.connection_state.active_editor_draft().unwrap();
@@ -2746,7 +2940,7 @@ fn save_returns_to_basic_and_scrolls_to_an_invalid_authentication_field(cx: &mut
 #[gpui::test]
 fn agent_identity_picker_escape_preserves_the_connection_editor(cx: &mut TestAppContext) {
     let test_dir = TestConfigDir::new("nyaterm-editor-agent-picker-escape");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
     vcx.update(|window, cx| {
         app.update(cx, |app, cx| {
             let input = &app.connection_state.editor_fields()[&ConnectionEditorField::Name];
@@ -2768,7 +2962,7 @@ fn agent_identity_picker_escape_preserves_the_connection_editor(cx: &mut TestApp
 fn invalid_hidden_baud_rate_opens_its_picker_and_focuses_the_custom_input(cx: &mut TestAppContext) {
     use crate::models::ConnectionEditorSection;
     let test_dir = TestConfigDir::new("nyaterm-editor-baud-validation");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 420., 480., 24.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 420., 480., 24.);
     vcx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.set_connection_editor_kind(ConnectionKindTab::Serial, cx);
@@ -2799,7 +2993,7 @@ fn invalid_hidden_baud_rate_opens_its_picker_and_focuses_the_custom_input(cx: &m
 fn android_editor_uses_responsive_numeric_port_and_preserves_screen_draft(cx: &mut TestAppContext) {
     use crate::models::ConnectionEditorSection;
     let test_dir = TestConfigDir::new("nyaterm-android-editor-layout");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 900., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 900., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             let mut draft = editor(None, None);
@@ -2869,7 +3063,7 @@ fn android_editor_uses_responsive_numeric_port_and_preserves_screen_draft(cx: &m
 #[gpui::test]
 fn android_numeric_fields_accept_integer_bounds_and_apply_their_steps(cx: &mut TestAppContext) {
     let test_dir = TestConfigDir::new("nyaterm-android-numeric-input");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 900., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 900., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             let mut draft = editor(None, None);
@@ -2926,7 +3120,10 @@ fn android_numeric_fields_accept_integer_bounds_and_apply_their_steps(cx: &mut T
             },
         ] {
             vcx.update(|_, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(invalid));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    gpui::ClipboardItem::new_string(invalid),
+                );
             });
             vcx.simulate_keystrokes("secondary-a secondary-v");
             vcx.run_until_parked();
@@ -2938,7 +3135,7 @@ fn android_numeric_fields_accept_integer_bounds_and_apply_their_steps(cx: &mut T
 #[gpui::test]
 fn android_editor_stacks_host_and_numeric_port_in_narrow_windows(cx: &mut TestAppContext) {
     let test_dir = TestConfigDir::new("nyaterm-android-editor-narrow");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 620., 900., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 620., 900., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             let mut draft = editor(None, None);
@@ -2959,7 +3156,7 @@ fn android_editor_stacks_host_and_numeric_port_in_narrow_windows(cx: &mut TestAp
 fn android_save_focuses_invalid_screen_setting_from_basic_page(cx: &mut TestAppContext) {
     use crate::models::ConnectionEditorSection;
     let test_dir = TestConfigDir::new("nyaterm-android-validation-focus");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 900., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 900., 12.);
     vcx.update(|window, cx| {
         app.update(cx, |app, cx| {
             let mut draft = editor(None, None);
@@ -2996,7 +3193,7 @@ fn android_select_escape_closes_popup_before_editor(cx: &mut TestAppContext) {
     // Selecting Android starts discovery on the real blocking worker pool.
     cx.executor().allow_parking();
     let test_dir = TestConfigDir::new("nyaterm-android-select-escape");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.set_connection_editor_kind(ConnectionKindTab::Adb, cx);
@@ -3039,7 +3236,7 @@ fn android_select_escape_closes_popup_before_editor(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_baud_popover_defers_the_rate_without_losing_the_saved_one(cx: &mut TestAppContext) {
     let test_dir = TestConfigDir::new("nyaterm-serial-baud-ask");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 640., 720., 12.);
 
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
@@ -3091,7 +3288,7 @@ fn login_identity_picker_keeps_policies_separate_and_discards_stale_previews(
     use crate::models::ConnectionEditorSelect;
     use crate::models::connections::AgentIdentityPickerPurpose;
     let test_dir = TestConfigDir::new("nyaterm-editor-login-identities");
-    let (app, vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, test_dir.path(), 900., 680., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.set_connection_editor_kind(ConnectionKindTab::Ssh, cx);
@@ -3163,7 +3360,7 @@ fn login_identity_picker_keeps_policies_separate_and_discards_stale_previews(
 #[gpui::test]
 fn et_editor_displays_distinct_ssh_and_et_endpoints(cx: &mut TestAppContext) {
     let root = TestConfigDir::new("nyaterm-et-editor-endpoints");
-    let (app, vcx) = hosted_editor(cx, root.path(), 760., 1000., 12.);
+    let (app, ref mut vcx) = hosted_editor(cx, root.path(), 760., 1000., 12.);
     vcx.update(|_, cx| {
         app.update(cx, |app, cx| {
             let mut draft = editor(None, None);
@@ -3286,12 +3483,111 @@ fn browser_editor_native_probe() {
                     std::path::Path::new(&output).join(format!("browser-{width}x{height}.png"));
                 cx.background_executor()
                     .spawn(async move {
-                        image.save(file).unwrap();
+                        crate::test_support::save_screenshot(image, file).unwrap();
                     })
                     .await;
             }
             cx.update(|cx| cx.quit());
         })
         .detach();
+    });
+}
+
+#[gpui::test]
+fn local_post_login_editor_shows_the_shared_command_field(cx: &mut TestAppContext) {
+    use crate::models::ConnectionEditorSection;
+    let dir = TestConfigDir::new("nyaterm-local-post-login-editor");
+    let (app, ref mut vcx) = hosted_editor(cx, dir.path(), 640., 720., 12.);
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            let mut draft = editor(None, None);
+            draft.kind = ConnectionKindTab::Local;
+            draft.post_login_enabled = true;
+            app.connection_state.begin_editor(draft);
+            app.connection_state.build_editor_fields(cx);
+            app.set_connection_editor_section(ConnectionEditorSection::PostLogin, cx);
+        });
+    });
+    draw_editor(&app, vcx);
+    assert!(
+        vcx.debug_bounds("connection-editor-post-login-command")
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn interactive_post_login_pipeline_seeds_reorders_guards_and_updates_selects(
+    cx: &mut TestAppContext,
+) {
+    use crate::models::ConnectionEditorSection;
+    let dir = TestConfigDir::new("nyaterm-interactive-post-login-pipeline");
+    let (app, ref mut vcx) = hosted_editor(cx, dir.path(), 860., 720., 12.);
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            let mut draft = editor(None, None);
+            draft.post_login_enabled = true;
+            app.connection_state.begin_editor(draft);
+            app.connection_state.build_editor_fields(cx);
+            app.set_connection_editor_section(ConnectionEditorSection::PostLogin, cx);
+            app.set_connection_editor_post_login_interactive(true, cx);
+        });
+    });
+    draw_editor(&app, vcx);
+    assert!(vcx.debug_bounds("post-login-step-card-0").is_some());
+
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            // Single step and single branch cannot be removed into an empty invalid shell.
+            app.remove_connection_editor_post_login_step(0, cx);
+            app.remove_connection_editor_post_login_candidate(0, 0, cx);
+            assert_eq!(
+                app.connection_state
+                    .active_editor_draft()
+                    .unwrap()
+                    .post_login_steps
+                    .len(),
+                1
+            );
+
+            // Inline toggles and select routing update the underlying candidate.
+            app.on_select_changed(
+                "connection-editor-post-login-step-0-candidate-0-match",
+                Some("regex"),
+                cx,
+            );
+            app.toggle_connection_editor_post_login_interpret_escapes(0, 0, cx);
+            app.toggle_connection_editor_post_login_append_enter(0, 0, cx);
+            app.apply_connection_editor_post_login_field(
+                "post-login-step-0-candidate-0-pattern",
+                "(?i)password:\\s*$".into(),
+                cx,
+            );
+            app.add_connection_editor_post_login_step(cx);
+            app.apply_connection_editor_post_login_field(
+                "post-login-step-1-candidate-0-pattern",
+                "$ ".into(),
+                cx,
+            );
+            app.move_connection_editor_post_login_step(1, -1, cx);
+        });
+    });
+    draw_editor(&app, vcx);
+    vcx.update(|_, cx| {
+        let draft = app.read(cx).connection_state.active_editor_draft().unwrap();
+        assert_eq!(draft.post_login_steps.len(), 2);
+        assert_eq!(draft.post_login_steps[0].candidates[0].pattern, "$ ");
+        assert_eq!(
+            draft.post_login_steps[1].candidates[0].match_mode,
+            nyaterm_core::PostLoginMatchMode::Regex
+        );
+        assert!(draft.post_login_steps[1].candidates[0].interpret_escapes);
+        assert!(!draft.post_login_steps[1].candidates[0].append_enter);
+        assert_eq!(
+            app.read(cx).connection_state.editor_post_login_fields()
+                ["post-login-step-0-candidate-0-pattern"]
+                .read(cx)
+                .value(cx),
+            "$ "
+        );
     });
 }

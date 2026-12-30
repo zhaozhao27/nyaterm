@@ -526,6 +526,83 @@ fn local_terminal_endpoint_uses_shell_and_working_dir() {
 }
 
 #[test]
+fn persisted_protocol_id_matches_the_serde_discriminator_for_every_connection_kind() {
+    // `type` is the serde discriminator; `protocol_id` is the default-session
+    // catalog key. Only local terminals differ, and that difference has to
+    // stay explicit: a catalog save compares the decoded protocol against its
+    // key, so a silent rename here would reject `local` again.
+    let cases = [
+        (r#"{"id":"c","name":"","type":"et","host":"h"}"#, "et", "et"),
+        (
+            r#"{"id":"c","name":"","type":"mosh","host":"h"}"#,
+            "mosh",
+            "mosh",
+        ),
+        (
+            r#"{"id":"c","name":"","type":"ssh","host":"h"}"#,
+            "ssh",
+            "ssh",
+        ),
+        (
+            r#"{"id":"c","name":"","type":"local_terminal","shell_path":"zsh"}"#,
+            "local_terminal",
+            "local",
+        ),
+        (
+            r#"{"id":"c","name":"","type":"telnet","host":"h"}"#,
+            "telnet",
+            "telnet",
+        ),
+        (
+            r#"{"id":"c","name":"","type":"serial","port_name":"COM1"}"#,
+            "serial",
+            "serial",
+        ),
+        (
+            r#"{"id":"c","name":"","type":"rdp","host":"h"}"#,
+            "rdp",
+            "rdp",
+        ),
+        (
+            r#"{"id":"c","name":"","type":"vnc","host":"h"}"#,
+            "vnc",
+            "vnc",
+        ),
+        (
+            r#"{"id":"c","name":"","type":"spice","endpoint":{"host":"h","port":5900,"tls_port":null}}"#,
+            "spice",
+            "spice",
+        ),
+        (
+            r#"{"id":"c","name":"","type":"adb","device":{"kind":"usb","serial":"dev"}}"#,
+            "adb",
+            "adb",
+        ),
+        (
+            r#"{"id":"c","name":"","type":"ftp","host":"h"}"#,
+            "ftp",
+            "ftp",
+        ),
+        (
+            r#"{"id":"c","name":"","type":"browser","url":"https://example.test/"}"#,
+            "browser",
+            "browser",
+        ),
+    ];
+
+    for (raw, type_tag, protocol_id) in cases {
+        let connection: SavedConnection = serde_json::from_str(raw).unwrap();
+        assert_eq!(connection.protocol_id(), protocol_id, "{raw}");
+        let serialized = serde_json::to_value(&connection).unwrap();
+        assert_eq!(
+            serialized.get("type").and_then(|value| value.as_str()),
+            Some(type_tag),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
 fn icon_auto_detect_defaults_to_filling_in_a_blank_only() {
     let mut connection: SavedConnection = serde_json::from_str(
         r#"{"id":"c1","name":"Box","type":"ssh","host":"h","port":22,"username":"root"}"#,
@@ -842,6 +919,7 @@ fn quick_command(id: &str, category: Option<&str>, pinned: bool, order: i32) -> 
         id: id.to_string(),
         label: id.to_string(),
         command: id.to_string(),
+        shortcut: None,
         category_id: category.map(ToString::to_string),
         description: None,
         color_tag: None,
@@ -1467,6 +1545,48 @@ fn serial_flow_control_preserves_legacy_and_round_trips_supported_values() {
 }
 
 #[test]
+fn serial_raw_color_switch_defaults_off_and_round_trips_when_enabled() {
+    use crate::models::connection::ConnectionType;
+
+    let legacy = serde_json::json!({"type":"serial", "port_name":"COM3"});
+    let decoded: ConnectionType = serde_json::from_value(legacy).unwrap();
+    assert!(matches!(
+        decoded,
+        ConnectionType::Serial {
+            disable_raw_colors: false,
+            ..
+        }
+    ));
+
+    assert!(
+        serde_json::to_value(&decoded)
+            .unwrap()
+            .get("disable_raw_colors")
+            .is_none()
+    );
+
+    let enabled = ConnectionType::Serial {
+        port_name: "COM3".to_string(),
+        baud_rate: 115_200,
+        data_bits: 8,
+        parity: "none".to_string(),
+        flow_control: Default::default(),
+        stop_bits: "1".to_string(),
+        connect_prompt: Default::default(),
+        ai_execution_profile: Default::default(),
+        backspace_mode: "ctrl_h".to_string(),
+        encoding: String::new(),
+        disable_raw_colors: true,
+    };
+    let encoded = serde_json::to_value(&enabled).unwrap();
+    assert_eq!(encoded["disable_raw_colors"], true);
+    assert_eq!(
+        serde_json::from_value::<ConnectionType>(encoded).unwrap(),
+        enabled
+    );
+}
+
+#[test]
 fn serial_connect_prompt_defaults_off_and_round_trips_independent_switches() {
     use crate::models::connection::{ConnectionType, SerialConnectPrompt};
 
@@ -1500,6 +1620,7 @@ fn serial_connect_prompt_defaults_off_and_round_trips_independent_switches() {
     ] {
         let deployed = ConnectionType::Serial {
             connect_prompt: prompt,
+            disable_raw_colors: false,
             port_name: String::new(),
             baud_rate: 9_600,
             data_bits: 8,
@@ -1719,4 +1840,21 @@ fn gm_preferences_round_trip_as_existing_custom_connection_format() {
     let restored: SavedConnection = serde_json::from_str(&encoded).unwrap();
     assert_eq!(restored, connection);
     assert_eq!(restored.ssh_algorithms.unwrap().host_keys, ["sm2"]);
+}
+
+#[test]
+fn quick_command_shortcut_round_trips_and_legacy_data_defaults() {
+    let config: QuickCommandsConfig = serde_json::from_value(serde_json::json!({
+        "commands": [{"id": "id", "label": "Label", "command": "echo ok", "shortcut": "Ctrl+Alt+1"}],
+        "categories": []
+    })).expect("shortcut config parses");
+    assert_eq!(config.commands[0].shortcut.as_deref(), Some("Ctrl+Alt+1"));
+    let encoded = serde_json::to_value(&config).expect("shortcut config serializes");
+    assert_eq!(encoded["commands"][0]["shortcut"], "Ctrl+Alt+1");
+    let legacy: QuickCommandsConfig = serde_json::from_value(serde_json::json!({
+        "commands": [{"id": "legacy", "label": "Legacy", "command": "echo legacy"}],
+        "categories": []
+    }))
+    .expect("legacy config parses");
+    assert_eq!(legacy.commands[0].shortcut, None);
 }

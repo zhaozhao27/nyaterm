@@ -80,8 +80,12 @@ mod tests {
     const MAX_COLOR_INTRINSIC_PX: f32 = 64.0;
 
     fn parse(path: &str, bytes: &[u8]) -> usvg::Tree {
-        usvg::Tree::from_data(bytes, &usvg::Options::default())
-            .unwrap_or_else(|err| panic!("{path} is not parseable by usvg: {err}"))
+        usvg::Tree::from_data(
+            bytes,
+            &usvg::Options::default(),
+            &usvg::Resolvers::default(),
+        )
+        .unwrap_or_else(|err| panic!("{path} is not parseable by usvg: {err}"))
     }
 
     #[test]
@@ -227,6 +231,21 @@ mod tests {
             assert!(
                 EmbeddedAssets::get(path).is_some(),
                 "{path} is referenced by the Notes panel but is not embedded"
+            );
+        }
+    }
+
+    #[test]
+    fn assets_and_nyaterm_import_icons_are_embedded() {
+        const REQUIRED: &[&str] = &[
+            "icons/assets.svg",
+            "color/brand/nyaterm-json.svg",
+            "color/brand/nyaterm-backup.svg",
+        ];
+        for path in REQUIRED {
+            assert!(
+                EmbeddedAssets::get(path).is_some(),
+                "{path} is referenced by Assets or import flows but is not embedded"
             );
         }
     }

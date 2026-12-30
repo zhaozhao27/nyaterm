@@ -18,7 +18,7 @@ fn choice_options(choices: Vec<ConnectionEditorChoice>) -> Vec<NyaSelectOption> 
             if value.is_empty() {
                 return None;
             }
-            let mut option = NyaSelectOption::new(value, choice.label);
+            let mut option = NyaSelectOption::new(value, choice.label).group_id(choice.group_id);
             if let Some(search_text) = choice.search_text {
                 option = option.search_text(search_text);
             }
@@ -177,12 +177,11 @@ pub(super) fn proxy_select_options(
 
 pub(super) fn proxy_jump_select_options(
     connections: &[SavedConnection],
-    groups: &[Group],
     selected: &str,
     selected_ids: &[String],
 ) -> Vec<NyaSelectOption> {
     let selected = (!selected.trim().is_empty()).then_some(selected);
-    let mut choices = options::proxy_jump_choices(connections, groups, None, selected);
+    let mut choices = options::proxy_jump_choices(connections, None, selected);
     choices.retain(|choice| {
         choice
             .value
@@ -235,10 +234,10 @@ pub(super) fn vnc_scale_select_options(selected: &str) -> Vec<NyaSelectOption> {
 }
 
 pub(super) fn recording_mode_select_options(selected: &str) -> Vec<NyaSelectOption> {
-    let mode = if selected == "raw" {
-        RecordingMode::Raw
-    } else {
-        RecordingMode::Transcript
+    let mode = match selected {
+        "raw" => RecordingMode::Raw,
+        "asciicast" => RecordingMode::Asciicast,
+        _ => RecordingMode::Transcript,
     };
     choice_options(options::recording_mode_choices(mode))
 }
@@ -278,6 +277,7 @@ pub(super) fn telnet_enter_select_options(selected: &str) -> Vec<NyaSelectOption
 pub(super) fn batch_kind_label(kind: ConnectionBatchKind) -> SharedString {
     match kind {
         ConnectionBatchKind::Ssh => "SSH".into(),
+        ConnectionBatchKind::Sftp => "SFTP".into(),
         ConnectionBatchKind::Et => "ET".into(),
         ConnectionBatchKind::Mosh => "Mosh".into(),
         ConnectionBatchKind::Telnet => "Telnet".into(),

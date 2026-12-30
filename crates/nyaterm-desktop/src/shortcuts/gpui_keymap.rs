@@ -1,27 +1,35 @@
 use super::actions::{
-    CloseTab, CopySelectedConnections, DownloadFiles, DuplicateSession,
-    DuplicateSessionWithCommand, LockScreen, ManageSyncGroups, MultiplexSsh,
-    MultiplexSshWithCommand, NewLocalTerminal, NewSession, NextTab, NextTerminalGroup, OpenChat,
-    OpenLayoutMenu, OpenNewSessionMenu, OpenSettings, PreviousTab, PreviousTerminalGroup,
-    QuickSwitch, RenameFile, ResetZoom, SetCompactLayout, SetStandardLayout, ShowAllCommands,
-    SplitHorizontal, SplitVertical, Unsplit,
-    ShowCommandSuggestions, SwitchToTab, TemporarySshLink, TerminalClear, TerminalClearAll,
-    TerminalCommandNext, TerminalCommandPrevious, TerminalCommandSelect, TerminalCopy,
-    TerminalCopyOrInterrupt, TerminalFind, TerminalLocalMode, TerminalPaste, TerminalPasteSelected,
-    TerminalSelectAll, ToggleLeftSidebar, ToggleNativeFullscreen, TogglePaneFocus,
-    ToggleRdpFullscreen, ToggleRecording, ToggleRightSidebar, ToggleWorkspaceFocus, UploadFile,
-    ZoomIn, ZoomOut,
+    BrowserFillCredentials, CloseTab, CopySelectedConnections, DownloadFiles, DuplicateSession,
+    DuplicateSessionWithCommand, FocusTerminalCommandNotes, LockScreen, ManageSyncGroups,
+    MultiplexSsh, MultiplexSshWithCommand, NewLocalTerminal, NewSession, NextTab,
+    NextTerminalGroup, OpenChat, OpenLayoutMenu, OpenNewSessionMenu, OpenSettings, PreviousTab,
+    PreviousTerminalGroup, QuickSwitch, RenameFile, ResetZoom, SetCompactLayout, SetStandardLayout,
+    ShowAllCommands, ShowCommandSuggestions, SplitHorizontal, SplitVertical, SwitchToTab,
+    TemporarySshLink, TerminalClear, TerminalClearAll, TerminalCommandNext,
+    TerminalCommandPrevious, TerminalCommandSelect, TerminalCopy, TerminalCopyOrInterrupt,
+    TerminalFind, TerminalLocalMode, TerminalPaste, TerminalPasteSelected, TerminalSelectAll,
+    ToggleLeftSidebar, ToggleNativeFullscreen, TogglePaneFocus, ToggleRdpFullscreen,
+    ToggleRecording, ToggleRightSidebar, ToggleTerminalCommandNotesPanel, ToggleWorkspaceFocus,
+    Unsplit, UploadFile, ZoomIn, ZoomOut,
 };
 use super::binding::ShortcutChord;
+use super::browser_accelerators::BrowserBindings;
 use super::registry::{SHORTCUT_REGISTRY, ShortcutId, ShortcutKind, ShortcutScope};
 use super::resolution::{ResolvedKeymap, ShortcutInvocation, resolve_invocation};
 use gpui::{
     Action, App, Global, KeyBinding, KeyBindingContextPredicate, KeyContext, Keystroke, Modifiers,
 };
 use std::collections::HashMap;
+
+pub(crate) fn keymap_revision(cx: &App) -> u64 {
+    cx.try_global::<ShortcutKeymapGlobal>()
+        .map_or(0, |keymap| keymap.revision)
+}
+
 struct ShortcutKeymapGlobal {
     baseline: Vec<KeyBinding>,
-    #[allow(dead_code)] // Kept as the authoritative runtime resolution snapshot.
+    revision: u64,
+    browser: BrowserBindings,
     resolved: ResolvedKeymap,
 }
 
@@ -39,6 +47,8 @@ fn ensure_global(cx: &mut App) {
     cx.set_global(ShortcutKeymapGlobal {
         baseline,
         resolved: ResolvedKeymap::default(),
+        revision: 0,
+        browser: BrowserBindings::default(),
     });
 }
 
@@ -51,7 +61,14 @@ pub(crate) fn rebuild_keymap(overrides: &HashMap<String, String>, cx: &mut App) 
     cx.bind_keys(baseline.clone());
     cx.bind_keys(bindings);
     crate::features::init_protection_key_bindings(cx);
-    cx.set_global(ShortcutKeymapGlobal { baseline, resolved });
+    let revision = keymap_revision(cx).wrapping_add(1);
+    let browser = BrowserBindings::new(&resolved);
+    cx.set_global(ShortcutKeymapGlobal {
+        baseline,
+        resolved,
+        browser,
+        revision,
+    });
     crate::app_shell::native_menu::keymap_changed(cx);
 }
 
@@ -62,6 +79,11 @@ pub(crate) fn resolve_shortcut_invocation(
 ) -> Option<ShortcutInvocation> {
     let keymap = cx.try_global::<ShortcutKeymapGlobal>()?;
     resolve_invocation(&keymap.resolved, keystroke, context_stack)
+}
+
+pub(super) fn browser_bindings(cx: &App) -> Option<&BrowserBindings> {
+    cx.try_global::<ShortcutKeymapGlobal>()
+        .map(|keymap| &keymap.browser)
 }
 
 pub(super) fn gpui_bindings(resolved: &ResolvedKeymap, cx: &App) -> Vec<KeyBinding> {
@@ -164,6 +186,8 @@ fn binding_for_action(
         ShortcutId::TerminalCommandPrevious => binding!(TerminalCommandPrevious),
         ShortcutId::TerminalCommandNext => binding!(TerminalCommandNext),
         ShortcutId::TerminalCommandSelect => binding!(TerminalCommandSelect),
+        ShortcutId::FocusTerminalCommandNotes => binding!(FocusTerminalCommandNotes),
+        ShortcutId::ToggleTerminalCommandNotesPanel => binding!(ToggleTerminalCommandNotesPanel),
         ShortcutId::TerminalSelectAll => binding!(TerminalSelectAll),
         ShortcutId::TerminalLocalMode => binding!(TerminalLocalMode),
         ShortcutId::ManageSyncGroups => binding!(ManageSyncGroups),
@@ -207,5 +231,6 @@ fn binding_for_action(
         ShortcutId::DownloadFiles => binding!(DownloadFiles),
         ShortcutId::CopySelectedConnections => binding!(CopySelectedConnections),
         ShortcutId::LockScreen => binding!(LockScreen),
+        ShortcutId::BrowserFillCredentials => binding!(BrowserFillCredentials),
     }
 }

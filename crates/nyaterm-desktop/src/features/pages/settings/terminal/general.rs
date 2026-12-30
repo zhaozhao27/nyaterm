@@ -7,9 +7,10 @@ use std::borrow::Cow;
 
 use gpui::{
     App, ClickEvent, Context, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px,
-    rgb, svg,
+    rgb,
 };
-use nyaterm_ui::{NyaSelectOption, NyaTooltip};
+use nyaterm_ui::NyaSelectOption;
+use nyaterm_ui::presentation::forms::caption_with_help;
 
 use crate::features::pages::settings::panel::SettingsPanel;
 use crate::theme::ThemePalette;
@@ -47,6 +48,7 @@ impl SettingsPanel {
             .flex()
             .flex_col()
             .gap_6()
+            .child(self.local_shell_settings_section(cx))
             .child(settings_search_item(
                 "settings.sessionBehavior",
                 settings_preference_section(
@@ -60,7 +62,7 @@ impl SettingsPanel {
                                 palette,
                                 self.content_width,
                                 t!("settings.scrollbackLines"),
-                                None,
+                                Some(SharedString::from(t!("settings.scrollbackLinesDesc"))),
                                 self.existing_number_input_box(
                                     "settings.number.terminal-scrollback-lines",
                                 ),
@@ -499,7 +501,7 @@ impl SettingsPanel {
                 gpui::div().min_w_0().child(
                     settings_preference_section(
                         palette,
-                        Some(t!("settings.actionLinks")),
+                        None,
                         None,
                         settings_preference_rows(palette)
                             .child(settings_search_item(
@@ -547,7 +549,7 @@ impl SettingsPanel {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                                     .font_weight(FontWeight(500.))
                                     .text_color(rgb(palette.text))
                                     .child(t!("settings.actionLinksMatchers")),
@@ -686,33 +688,19 @@ fn terminal_settings_field_meta(
     desc: impl Into<SharedString>,
     help: impl Into<SharedString>,
 ) -> impl IntoElement {
-    let label: SharedString = label.into();
     let desc: SharedString = desc.into();
-    let help: SharedString = help.into();
     div()
         .min_w_0()
         .child(
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_size(px(13.))
+            caption_with_help(palette, id, label, help)
+                .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                 .font_weight(FontWeight(500.))
-                .text_color(rgb(palette.text))
-                .child(label)
-                .child(
-                    svg()
-                        .size(px(13.))
-                        .path("icons/menu/info.svg")
-                        .text_color(rgb(palette.text_dimmed)),
-                )
-                .tooltip(move |window, cx| NyaTooltip::new(help.clone()).build(window, cx)),
+                .text_color(rgb(palette.text)),
         )
         .child(
             div()
                 .mt_1()
-                .text_size(px(11.))
+                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                 .text_color(rgb(palette.text_dimmed))
                 .child(desc),
         )

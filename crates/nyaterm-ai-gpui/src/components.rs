@@ -1,8 +1,6 @@
 use rust_i18n::t;
 
-use gpui::{
-    App, ClickEvent, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px, rgb,
-};
+use gpui::{App, ClickEvent, IntoElement, SharedString, Window, div, prelude::*, px, rgb};
 use nyaterm_core::ai::AiCommandCard;
 use nyaterm_core::{AgentCommandExecutionMode, AiAgentKind};
 use nyaterm_ui::{NyaButton, NyaButtonVariant};
@@ -24,7 +22,7 @@ pub fn execution_mode_label(mode: &AgentCommandExecutionMode) -> String {
     t!(match mode {
         AgentCommandExecutionMode::ConfirmEach => "ai.executionModeConfirmEach",
         AgentCommandExecutionMode::Smart => "ai.executionModeSmart",
-        AgentCommandExecutionMode::Auto => "ai.executionModeAuto",
+        AgentCommandExecutionMode::Auto => "ai.executionAutoLabel",
     })
     .to_string()
 }
@@ -47,14 +45,14 @@ pub fn ai_send_button(
 ) -> impl IntoElement {
     div()
         .debug_selector(|| "ai-send-control".to_string())
-        .size(px(28.))
+        .size(crate::layout::SEND_SIZE)
         .flex_none()
         .child(
             NyaButton::new("ai-ask-run", "")
                 .radius(px(14.))
                 .small()
                 .full_width()
-                .height(px(28.))
+                .height(crate::layout::SEND_SIZE)
                 .icon(if running {
                     "icons/ai/stop.svg"
                 } else {
@@ -101,14 +99,14 @@ pub fn ai_setup_step(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(10.))
-                .font_weight(FontWeight(800.))
+                .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
+                .font_weight(nyaterm_ui::typography::UI_WEIGHT_HEADING)
                 .text_color(rgb(palette.link))
                 .child(index),
         )
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                 .text_color(rgb(palette.text))
                 .child(label),
         )

@@ -4,8 +4,7 @@ use crate::features::NyaTermApp;
 use crate::features::sync::CloudSyncLiveState;
 use crate::models::NavItem;
 use gpui::{Context, Window};
-#[cfg(target_os = "linux")]
-use std::time::Duration;
+
 use tray_icon::{
     TrayIcon, TrayIconBuilder,
     menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
@@ -16,11 +15,17 @@ use model::{
     escape_menu_text,
 };
 
+#[cfg(target_os = "linux")]
+enum TrayUpdate {
+    Menu(TraySnapshot),
+    Icon(Vec<u8>),
+}
+
 pub(crate) struct SystemTray {
     #[cfg(not(target_os = "linux"))]
     icon: TrayIcon,
     #[cfg(target_os = "linux")]
-    updates: Option<std::sync::mpsc::SyncSender<TraySnapshot>>,
+    updates: Option<futures::channel::mpsc::UnboundedSender<TrayUpdate>>,
     #[cfg(target_os = "linux")]
     installed: std::sync::mpsc::Receiver<Result<TraySnapshot, String>>,
     #[cfg(target_os = "linux")]
@@ -38,6 +43,7 @@ impl SystemTray {
         pixels: Vec<u8>,
         width: u32,
         height: u32,
+        #[cfg(target_os = "linux")] installed_notify: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
         #[cfg(not(target_os = "linux"))]
         {
@@ -50,8 +56,18 @@ impl SystemTray {
         }
         #[cfg(target_os = "linux")]
         {
-            linux_tray(snapshot, pixels, width, height)
+            linux_tray(snapshot, pixels, width, height, installed_notify)
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn set_artwork(&self, pixels: Vec<u8>) {
+        #[cfg(target_os = "linux")]
+        if let Some(updates) = &self.updates {
+            let _ = updates.unbounded_send(TrayUpdate::Icon(pixels));
+        }
+        #[cfg(not(target_os = "linux"))]
+        replace_icon(&self.icon, pixels);
     }
 
     pub(crate) fn available(&self) -> bool {
@@ -74,9 +90,12 @@ impl SystemTray {
                 match result {
                     Ok(installed) => {
                         self.snapshot = Some(installed);
-                        self.refresh_required = false;
                     }
-                    Err(_) => tracing::warn!("could not install tray menu"),
+                    Err(_) => {
+                        self.refresh_required = true;
+                        tracing::warn!("could not install tray menu");
+                        return;
+                    }
                 }
             }
             if self.update_pending || !self.available() {
@@ -93,12 +112,26 @@ impl SystemTray {
                 self.snapshot = Some(snapshot);
                 self.refresh_required = false;
             }
-            Err(_) => tracing::warn!("could not install tray menu"),
+            Err(_) => {
+                self.refresh_required = true;
+                tracing::warn!("could not install tray menu");
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some(updates) = &self.updates {
-            self.update_pending = updates.try_send(snapshot).is_ok();
+            self.update_pending = updates.unbounded_send(TrayUpdate::Menu(snapshot)).is_ok();
+            if self.update_pending {
+                self.refresh_required = false;
+            }
         }
+    }
+
+    pub(crate) fn needs_retry(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.update_pending {
+            return false;
+        }
+        self.refresh_required && self.available()
     }
 
     pub(crate) fn refresh_checkmark(&mut self) {
@@ -164,6 +197,16 @@ fn menu(snapshot: &TraySnapshot) -> Result<Menu, String> {
     Ok(menu)
 }
 
+#[cfg(not(target_os = "macos"))]
+fn replace_icon(tray: &TrayIcon, pixels: Vec<u8>) {
+    let Ok(icon) = tray_icon::Icon::from_rgba(pixels, 32, 32) else {
+        return;
+    };
+    if tray.set_icon(Some(icon)).is_err() {
+        tracing::warn!("could not update tray icon");
+    }
+}
+
 fn build_tray(
     snapshot: &TraySnapshot,
     pixels: Vec<u8>,
@@ -184,8 +227,8 @@ fn build_tray(
 }
 
 impl NyaTermApp {
-    pub(crate) fn tray_window_snapshot(&self) -> TrayWindowSnapshot {
-        let sync_state = if self.cloud_sync.job_running() {
+    fn tray_sync_state(&self) -> TraySyncState {
+        if self.cloud_sync.job_running() {
             TraySyncState::Running
         } else if self.cloud_sync.conflict().is_some() {
             TraySyncState::Conflict
@@ -206,7 +249,21 @@ impl NyaTermApp {
                     _ => TraySyncState::Idle,
                 },
             }
-        };
+        }
+    }
+
+    pub(crate) fn tray_change_key(&self) -> impl PartialEq + use<> {
+        (
+            self.session.tray_revision(),
+            self.tray_sync_state(),
+            self.tray_screen_locked(),
+            self.cloud_sync.settings().enabled,
+            self.settings.summary().minimize_to_tray,
+            self.settings.summary().enable_startup_lock || self.settings.summary().enable_idle_lock,
+        )
+    }
+
+    pub(crate) fn tray_window_snapshot(&self) -> TrayWindowSnapshot {
         TrayWindowSnapshot {
             sessions: self
                 .session
@@ -218,7 +275,7 @@ impl NyaTermApp {
                     kind: session.kind,
                 })
                 .collect(),
-            sync_state,
+            sync_state: self.tray_sync_state(),
             sync_enabled: self.cloud_sync.settings().enabled,
             minimize_to_tray: self.settings.summary().minimize_to_tray,
             lock_available: self.settings.summary().enable_startup_lock
@@ -237,15 +294,18 @@ impl NyaTermApp {
     pub(crate) fn handle_tray_action(
         &mut self,
         action: TrayAction,
+        already_revealed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // A native menu can outlive the state it described. Enforce the lock again here.
         if self.security.screen_locked() && action.requires_unlock() {
-            show_window(window, cx);
+            if !already_revealed {
+                show_window(window, cx);
+            }
             return;
         }
-        if action.shows_window() {
+        if action.shows_window() && !already_revealed {
             show_window(window, cx);
         }
         match action {
@@ -303,15 +363,12 @@ impl NyaTermApp {
         }
         #[cfg(windows)]
         {
-            if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
-                && let raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw()
-            {
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                        handle.hwnd.get() as _,
-                        windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
-                    );
-                }
+            if let Some(hwnd) = win32_window_hwnd(window) {
+                let window_handle = window.window_handle();
+                cx.spawn(async move |_, cx| {
+                    hide_native_window_when_live(window_handle, hwnd, cx);
+                })
+                .detach();
                 return true;
             }
         }
@@ -325,7 +382,18 @@ impl NyaTermApp {
         }
         #[cfg(target_os = "linux")]
         {
-            crate::platform::linux::hide_to_tray(window)
+            let hidden = crate::platform::linux::hide_to_tray(window);
+            if hidden
+                && let Some(controller) = self
+                    .desktop_controller
+                    .as_ref()
+                    .and_then(gpui::WeakEntity::upgrade)
+            {
+                controller.update(cx, |controller, _| {
+                    controller.remember_tray_hidden(window.window_handle());
+                });
+            }
+            hidden
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
@@ -338,7 +406,10 @@ impl NyaTermApp {
 pub(in crate::features) fn minimize_window_if_supported(window: &mut Window) -> bool {
     // The window option alone does not reflect Wayland compositor capabilities.
     // For example, niri accepts set_minimized but does not minimize the window.
-    if !window.is_minimizable() || !window.window_controls().minimize {
+    if !window.is_minimizable()
+        || !window.window_controls_confirmed()
+        || !window.window_controls().minimize
+    {
         return false;
     }
     // GPUI's test window does not implement native minimization.
@@ -348,20 +419,82 @@ pub(in crate::features) fn minimize_window_if_supported(window: &mut Window) -> 
 }
 
 pub(crate) fn show_window(window: &mut Window, cx: &mut gpui::App) {
+    // The privacy lock takes every other top-level window off screen. On Linux
+    // `restore_from_tray` maps the X11 window back, so a reveal path that missed
+    // the controller's lock guard would re-expose a concealed window while the
+    // lock is up. Enforce it centrally; the lock window itself is never concealed.
+    if crate::app_shell::PrivacyLockWindowGlobal::conceals(cx, window.window_handle()) {
+        return;
+    }
+    // An external activation can also reveal a workspace hidden by Quake Mode.
+    #[cfg(target_os = "macos")]
+    window.set_concealed(false);
     #[cfg(target_os = "linux")]
     crate::platform::linux::restore_from_tray(window);
 
     #[cfg(windows)]
-    if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
-        && let raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw()
-    {
-        unsafe { show_native_window(handle.hwnd.get() as _) };
-        // Native activation must finish before a tray action opens a dialog.
-        // GPUI's queued activation could otherwise run after the dialog opens.
+    if let Some(hwnd) = win32_window_hwnd(window) {
+        let window_handle = window.window_handle();
+        // Never invoke ShowWindow/SetFocus while App is mutably borrowed: Win32
+        // synchronously dispatches WM_SHOWWINDOW, WM_ACTIVATE, WM_SIZE and
+        // WM_MOVE into GPUI's window procedure, which needs a mutable App
+        // borrow to present frames and synchronize bounds.
+        cx.spawn(async move |cx| {
+            reveal_native_window_when_permitted(window_handle, hwnd, cx);
+        })
+        .detach();
         return;
     }
     cx.activate(true);
     window.activate_window();
+}
+
+#[cfg(windows)]
+pub(crate) fn win32_window_hwnd(window: &Window) -> Option<isize> {
+    let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(raw) => Some(raw.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn reveal_native_window_when_permitted(
+    window_handle: gpui::AnyWindowHandle,
+    hwnd: isize,
+    cx: &gpui::AsyncApp,
+) -> bool {
+    // Check live registration and privacy-lock concealment in a short read
+    // borrow, then drop it before Win32 messages can re-enter GPUI.
+    let should_reveal = cx
+        .try_read(|cx| {
+            !crate::app_shell::PrivacyLockWindowGlobal::conceals(cx, window_handle)
+                && cx.windows().contains(&window_handle)
+        })
+        .unwrap_or(false);
+    if should_reveal {
+        unsafe { show_native_window(hwnd as _) };
+    }
+    should_reveal
+}
+
+#[cfg(windows)]
+fn hide_native_window_when_live(
+    window_handle: gpui::AnyWindowHandle,
+    hwnd: isize,
+    cx: &gpui::AsyncApp,
+) {
+    let is_live = cx
+        .try_read(|cx| cx.windows().contains(&window_handle))
+        .unwrap_or(false);
+    if is_live {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd as _,
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -394,8 +527,11 @@ fn linux_tray(
     pixels: Vec<u8>,
     width: u32,
     height: u32,
+    installed_notify: impl Fn() + Send + 'static,
 ) -> Result<SystemTray, String> {
-    let (updates, rx) = std::sync::mpsc::sync_channel::<TraySnapshot>(1);
+    use futures::StreamExt as _;
+    // At most one outstanding update, acknowledged on the GPUI thread.
+    let (updates, mut rx) = futures::channel::mpsc::unbounded::<TrayUpdate>();
     let (installed_tx, installed) = std::sync::mpsc::channel();
     let worker = crate::thread_owner::spawn_joinable("nyaterm-tray", move || {
         let initialized = gtk::init()
@@ -405,26 +541,33 @@ fn linux_tray(
             Ok(icon) => icon,
             Err(error) => {
                 let _ = installed_tx.send(Err(error));
+                installed_notify();
                 return;
             }
         };
         let _ = installed_tx.send(Ok(snapshot));
-        loop {
-            while gtk::events_pending() {
-                gtk::main_iteration_do(false);
-            }
-            match rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(snapshot) => {
-                    let result = menu(&snapshot).map(|menu| {
-                        icon.set_menu(Some(Box::new(menu)));
-                        snapshot
-                    });
-                    let _ = installed_tx.send(result);
+        installed_notify();
+        gtk::glib::MainContext::default().spawn_local(async move {
+            while let Some(update) = rx.next().await {
+                let snapshot = match update {
+                    TrayUpdate::Icon(pixels) => {
+                        replace_icon(&icon, pixels);
+                        continue;
+                    }
+                    TrayUpdate::Menu(snapshot) => snapshot,
+                };
+                let result = menu(&snapshot).map(|menu| {
+                    icon.set_menu(Some(Box::new(menu)));
+                    snapshot
+                });
+                if installed_tx.send(result).is_err() {
+                    break;
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                installed_notify();
             }
-        }
+            gtk::main_quit();
+        });
+        gtk::main();
     })
     .map_err(|error| error.to_string())?;
     Ok(SystemTray {
@@ -538,6 +681,26 @@ mod tests {
     }
 
     #[test]
+    fn tray_changes_for_new_names_but_not_repeated_titles() {
+        let mut cx = TestAppContext::single();
+        let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let root = std::env::temp_dir().join(format!("nyaterm-tray-titles-{}", uuid()));
+        let app = app_with_visible_local_session(&mut cx, &root, "session");
+        cx.update_entity(&app, |app, _| {
+            let original = app.tray_change_key();
+            app.session
+                .set_dynamic_title("session", Some("shell".into()));
+            let titled = app.tray_change_key();
+            assert!(original != titled);
+            app.session
+                .set_dynamic_title("session", Some("shell".into()));
+            assert!(titled == app.tray_change_key());
+            app.session.set_custom_name("session".into(), "work".into());
+            assert!(titled != app.tray_change_key());
+        });
+    }
+
+    #[test]
     fn opening_tray_panels_repeatedly_keeps_them_visible_in_each_layout() {
         let mut cx = TestAppContext::single();
         let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
@@ -599,5 +762,104 @@ mod tests {
         assert!(!sync[0].as_menuitem().expect("status row").is_enabled());
         assert!(!sync[2].as_menuitem().expect("push").is_enabled());
         assert!(!sync[3].as_menuitem().expect("pull").is_enabled());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reveal_native_window_refuses_active_app_borrow_closed_windows_and_privacy_lock() {
+        use super::reveal_native_window_when_permitted;
+        use crate::app_shell::PrivacyLockWindowGlobal;
+        use gpui::{IntoElement, Render, Window, div, px, size};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, IsWindowVisible, SW_HIDE, ShowWindow,
+            WS_OVERLAPPEDWINDOW,
+        };
+
+        struct EmptyView;
+        impl Render for EmptyView {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        struct NativeWindow(windows_sys::Win32::Foundation::HWND);
+        impl Drop for NativeWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let gpui_window: gpui::AnyWindowHandle = cx
+            .open_window(size(px(320.), px(240.)), |_, _| EmptyView)
+            .into();
+        let async_cx = cx.to_async();
+
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let native = NativeWindow(unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        });
+        assert!(!native.0.is_null(), "create hidden native test window");
+        let hwnd = native.0 as isize;
+        assert_eq!(unsafe { IsWindowVisible(native.0) }, 0);
+
+        // Must refuse to call Win32 ShowWindow while App holds an active mutable borrow.
+        cx.update(|_| {
+            assert!(!reveal_native_window_when_permitted(
+                gpui_window,
+                hwnd,
+                &async_cx,
+            ));
+        });
+        assert_eq!(unsafe { IsWindowVisible(native.0) }, 0);
+
+        // Must refuse to reveal a window concealed by the privacy lock.
+        cx.update(|cx| {
+            cx.set_global(PrivacyLockWindowGlobal::for_test(None));
+        });
+        assert!(!reveal_native_window_when_permitted(
+            gpui_window,
+            hwnd,
+            &async_cx,
+        ));
+        assert_eq!(unsafe { IsWindowVisible(native.0) }, 0);
+
+        // Once unlocked and outside any App borrow, the native window is revealed.
+        cx.update(|cx| {
+            cx.remove_global::<PrivacyLockWindowGlobal>();
+        });
+        assert!(reveal_native_window_when_permitted(
+            gpui_window,
+            hwnd,
+            &async_cx,
+        ));
+        assert_ne!(unsafe { IsWindowVisible(native.0) }, 0);
+
+        // Closed GPUI windows must never reveal a stale native HWND.
+        unsafe {
+            ShowWindow(native.0, SW_HIDE);
+        }
+        let _ = gpui_window.update(&mut cx, |_, window, _| window.remove_window());
+        cx.run_until_parked();
+        assert!(!reveal_native_window_when_permitted(
+            gpui_window,
+            hwnd,
+            &async_cx,
+        ));
+        assert_eq!(unsafe { IsWindowVisible(native.0) }, 0);
     }
 }

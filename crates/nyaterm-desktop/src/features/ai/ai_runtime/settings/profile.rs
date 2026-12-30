@@ -43,7 +43,9 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         let before = self.ai_header_presentation();
-        self.ai.set_settings_command_mode(mode);
+        if !self.ai.set_settings_command_mode(mode) {
+            return;
+        }
         self.persist_ai_settings_now(cx);
         self.notify_root_if_ai_header_changed(before, cx);
     }
@@ -74,6 +76,17 @@ impl NyaTermApp {
     pub(in crate::features) fn toggle_ai_record_history(&mut self, cx: &mut Context<Self>) {
         self.ai.toggle_settings_record_history();
         self.persist_ai_settings_now(cx);
+    }
+
+    pub(in crate::features) fn toggle_ai_terminal_error_detection(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        let enabled = self.ai.toggle_settings_terminal_error_detection();
+        self.persist_ai_settings_now(cx);
+        if !enabled {
+            self.defer_ai_panel_snapshot_flush(cx);
+        }
     }
 
     pub(in crate::features) fn set_ai_context_line_limit(

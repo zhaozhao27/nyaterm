@@ -41,6 +41,8 @@ impl SendCommandLineEnding {
 pub enum TextInterpretation {
     Plain,
     Script,
+    /// The send panel groups escaped controls by editor line.
+    EscapedLines,
     Literal,
 }
 
@@ -138,6 +140,7 @@ pub fn parse_send_command_hex(value: &str) -> Result<Vec<u8>, String> {
 /// A shared payload plus line/pause boundaries, never one allocation per character.
 #[derive(Clone)]
 pub struct SendCommandPlan {
+    data_type: SendCommandDataType,
     bytes: Arc<[u8]>,
     lines: Arc<[usize]>,
     newlines: Arc<[(usize, usize)]>,
@@ -148,7 +151,8 @@ pub struct SendCommandPlan {
     line: usize,
     pause: usize,
     newline: usize,
-    first: bool,
+    physical_lines: bool,
+    skip_interval: bool,
     pending: Option<PendingUnit>,
 }
 
@@ -156,6 +160,7 @@ pub struct SendCommandPlan {
 struct PendingUnit {
     start: usize,
     end: usize,
+    completes_unit: bool,
     delay: Duration,
 }
 
@@ -173,6 +178,12 @@ impl SendCommandPlan {
         interpretation: TextInterpretation,
         interval: Duration,
     ) -> Self {
+        let physical_lines =
+            interpretation == TextInterpretation::EscapedLines && mode == SendCommandMode::Line;
+        let parse_escapes = matches!(
+            interpretation,
+            TextInterpretation::Script | TextInterpretation::EscapedLines
+        );
         let mut bytes = Vec::with_capacity(text.len());
         let mut lines = Vec::new();
         let mut newlines = Vec::new();
@@ -181,7 +192,11 @@ impl SendCommandPlan {
         let mut layout_after_pause = false;
         let mut script_ends_with_return = false;
         while let Some(ch) = chars.next() {
-            if interpretation == TextInterpretation::Script && ch == '\\' {
+            if parse_escapes && ch == '\\' {
+                if physical_lines && matches!(chars.peek(), Some('\r' | '\n')) {
+                    bytes.push(b'\\');
+                    continue;
+                }
                 match chars.next() {
                     Some('p') => {
                         if let Some((offset, delay)) = pauses
@@ -204,7 +219,7 @@ impl SendCommandPlan {
                         };
                         bytes.push(control);
                         script_ends_with_return = control == b'\r';
-                        if matches!(control, b'\r' | b'\n') {
+                        if !physical_lines && matches!(control, b'\r' | b'\n') {
                             lines.push(bytes.len());
                         }
                     }
@@ -227,11 +242,19 @@ impl SendCommandPlan {
                 if crlf {
                     chars.next();
                 }
-                if layout_after_pause && interpretation == TextInterpretation::Script {
+                if layout_after_pause && !physical_lines {
                     continue;
                 }
                 script_ends_with_return = ch == '\r' && !crlf;
                 let start = bytes.len();
+                // An empty line still submits even if the preceding line ended in CR.
+                if physical_lines
+                    && start > lines.last().copied().unwrap_or(0)
+                    && matches!(bytes.last(), Some(b'\r' | b'\n'))
+                {
+                    lines.push(start);
+                    continue;
+                }
                 if interpretation == TextInterpretation::Literal {
                     append_char(&mut bytes, ch);
                     if crlf {
@@ -251,11 +274,7 @@ impl SendCommandPlan {
             }
         }
         // Match the legacy all-pauses case instead of silently discarding its text.
-        if bytes.is_empty()
-            && !text.is_empty()
-            && interpretation == TextInterpretation::Script
-            && !pauses.is_empty()
-        {
+        if bytes.is_empty() && !text.is_empty() && parse_escapes && !pauses.is_empty() {
             bytes.extend_from_slice(text.as_bytes());
             pauses.clear();
         }
@@ -273,6 +292,7 @@ impl SendCommandPlan {
         lines.sort_unstable();
         lines.dedup();
         Self {
+            data_type: SendCommandDataType::Text,
             bytes: bytes.into(),
             lines: lines.into(),
             newlines: newlines.into(),
@@ -283,7 +303,8 @@ impl SendCommandPlan {
             line: 0,
             pause: 0,
             newline: 0,
-            first: true,
+            physical_lines,
+            skip_interval: true,
             pending: None,
         }
     }
@@ -291,6 +312,7 @@ impl SendCommandPlan {
     pub fn hex(text: &str, mode: SendCommandMode, interval: Duration) -> Result<Self, String> {
         let bytes: Arc<[u8]> = parse_send_command_hex(text)?.into();
         Ok(Self {
+            data_type: SendCommandDataType::Hex,
             lines: vec![bytes.len()].into(),
             bytes,
             newlines: Arc::from([]),
@@ -301,7 +323,8 @@ impl SendCommandPlan {
             line: 0,
             pause: 0,
             newline: 0,
-            first: true,
+            physical_lines: false,
+            skip_interval: true,
             pending: None,
         })
     }
@@ -318,6 +341,7 @@ impl SendCommandPlan {
             lines.push(bytes.len());
         }
         Self {
+            data_type: SendCommandDataType::Text,
             bytes: bytes.into(),
             lines: lines.into(),
             newlines: Arc::from([]),
@@ -328,16 +352,24 @@ impl SendCommandPlan {
             line: 0,
             pause: 0,
             newline: 0,
-            first: true,
+            physical_lines: false,
+            skip_interval: true,
             pending: None,
+        }
+    }
+
+    pub fn statistics(&self) -> SendCommandStatistics {
+        SendCommandStatistics {
+            bytes: self.bytes.len(),
+            units: self.unit_count() as usize,
         }
     }
 
     pub fn unit_count(&self) -> u64 {
         let mut plan = self.clone();
         let mut count = 0;
-        while plan.next_unit().is_some() {
-            count += 1;
+        while let Some(unit) = plan.next_unit() {
+            count += u64::from(unit.completes_unit);
         }
         count
     }
@@ -357,7 +389,8 @@ impl SendCommandPlan {
             let available = limit - result.bytes.len();
             if current.end - current.start > available {
                 let mut split = current.start + available;
-                if !matches!(self.mode, SendCommandMode::Byte | SendCommandMode::Packet) {
+                if self.data_type == SendCommandDataType::Text && self.mode != SendCommandMode::Byte
+                {
                     while split > current.start
                         && self
                             .bytes
@@ -378,7 +411,7 @@ impl SendCommandPlan {
             result
                 .bytes
                 .extend_from_slice(&self.bytes[current.start..current.end]);
-            result.units += 1;
+            result.units += u64::from(current.completes_unit);
             if result.bytes.len() == limit {
                 break;
             }
@@ -406,7 +439,7 @@ impl SendCommandPlan {
         while self.newline < self.newlines.len() && self.newlines[self.newline].0 < self.offset {
             self.newline += 1;
         }
-        let mut delay = if self.first {
+        let mut delay = if self.skip_interval {
             Duration::ZERO
         } else {
             self.interval
@@ -441,6 +474,7 @@ impl SendCommandPlan {
                 }
             }
         };
+        let unit_end = end;
         if let Some((offset, _)) = self
             .pauses
             .get(self.pause)
@@ -450,8 +484,15 @@ impl SendCommandPlan {
         }
         let start = self.offset;
         self.offset = end;
-        self.first = false;
-        Some(PendingUnit { start, end, delay })
+        // A pause splits a physical line into writes without starting another line.
+        let completes_unit = !self.physical_lines || end == unit_end;
+        self.skip_interval = !completes_unit;
+        Some(PendingUnit {
+            start,
+            end,
+            delay,
+            completes_unit,
+        })
     }
 }
 

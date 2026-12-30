@@ -13,6 +13,24 @@ use gpui::{Context, Window, prelude::*};
 use nyaterm_files::file_browser::{FileBrowserBackendKind, FileBrowserService};
 use nyaterm_files::sftp::RemoteFilePath;
 use rust_i18n::t;
+use std::time::Duration;
+
+/// Whether a listing failure is one a retry cannot fix.
+///
+/// Refused credentials and missing permissions fail the same way every time, so
+/// the retry budget is better spent on a backend that is still coming up.
+fn listing_failure_is_permanent(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "permission denied",
+        "authentication failed",
+        "authentication failures",
+        "no supported authentication",
+        "host key verification failed",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
 
 impl NyaTermApp {
     pub(in crate::features) fn file_browser_backend_for_endpoint(
@@ -90,6 +108,7 @@ impl NyaTermApp {
                     pane.disconnected = true;
                     cx.notify();
                 });
+                self.retry_file_manager_initial_listing(manager_id, pane_id, cx);
                 return;
             }
         };
@@ -152,6 +171,8 @@ impl NyaTermApp {
             };
             let missing = result.as_ref().err().is_some_and(|(missing, _)| *missing);
             let success = result.is_ok();
+            let reload_key = format!("{manager_id}/{}", pane_id.as_str());
+            let retry_manager_id = manager_id.clone();
             let _ = this.update(cx, |app, cx| {
                 let show_hidden = app.settings.summary().ui_file_explorer_show_hidden_files;
                 let changed = workspace.update(cx, |workspace, cx| {
@@ -174,7 +195,11 @@ impl NyaTermApp {
                     changed
                 });
                 if changed && success {
+                    app.file_manager.initial_reloads.remove(&reload_key);
                     app.persist_file_manager_settings(cx);
+                }
+                if !success {
+                    app.retry_file_manager_initial_listing(retry_manager_id, pane_id, cx);
                 }
                 if changed
                     && missing
@@ -218,6 +243,7 @@ impl NyaTermApp {
                     pane.error = Some(crate::features::android::labels::file_error_message(&error));
                     cx.notify();
                 });
+                self.retry_file_manager_initial_listing(manager_id, pane_id, cx);
                 return;
             }
         };
@@ -274,15 +300,80 @@ impl NyaTermApp {
                             cx,
                         );
                     }
-                    Err(error) => workspace.update(cx, |workspace, cx| {
-                        let pane = workspace.pane_mut(pane_id);
-                        pane.loading = false;
-                        pane.home_dir_pending = false;
-                        pane.error =
-                            Some(crate::features::android::labels::file_error_message(&error));
-                        cx.notify();
-                    }),
+                    Err(error) => {
+                        workspace.update(cx, |workspace, cx| {
+                            let pane = workspace.pane_mut(pane_id);
+                            pane.loading = false;
+                            pane.home_dir_pending = false;
+                            pane.error =
+                                Some(crate::features::android::labels::file_error_message(&error));
+                            cx.notify();
+                        });
+                        app.retry_file_manager_initial_listing(manager_id, pane_id, cx);
+                    }
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Give a pane whose first listing never completed one more attempt.
+    ///
+    /// A file-only session can lose its first navigation to a backend that is
+    /// still settling, and it has no shell output that would retrigger the
+    /// load. Settled panes are never retried and the per-pane budget keeps a
+    /// permanently broken endpoint from looping. The waits span the seconds a
+    /// connection handshake can take, so a retry that a frame-deferred one
+    /// would waste is still able to land after the backend comes up.
+    pub(in crate::features) fn retry_file_manager_initial_listing(
+        &mut self,
+        manager_id: String,
+        pane_id: PaneId,
+        cx: &mut Context<Self>,
+    ) {
+        const MAX_INITIAL_RELOADS: u8 = 4;
+        let Some(workspace) = self.file_manager.workspace(&manager_id) else {
+            return;
+        };
+        let endpoint = workspace.read(cx).pane(pane_id).endpoint.clone();
+        if let PaneEndpoint::Session(id) = &endpoint
+            && !self.sftp_session_ready(id)
+        {
+            // Waiting for a backend is not a failed listing: spend no budget
+            // and let the readiness confirmation start the load.
+            return;
+        }
+        if !workspace.read(cx).pane(pane_id).needs_initial_listing() {
+            return;
+        }
+        let permanent = workspace
+            .read(cx)
+            .pane(pane_id)
+            .error
+            .as_deref()
+            .is_some_and(listing_failure_is_permanent);
+        if permanent {
+            // Wrong credentials or permissions repeat identically; the pane
+            // already says why, so retrying would only delay the message.
+            return;
+        }
+        let key = format!("{manager_id}/{}", pane_id.as_str());
+        let attempts = self.file_manager.initial_reloads.entry(key).or_default();
+        if *attempts >= MAX_INITIAL_RELOADS {
+            return;
+        }
+        *attempts += 1;
+        let delay = match *attempts {
+            1 => Duration::from_millis(300),
+            2 => Duration::from_secs(1),
+            3 => Duration::from_secs(3),
+            _ => Duration::from_secs(5),
+        };
+        let app = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = app.update(cx, |app, cx| {
+                app.refresh_file_manager_pane(manager_id, pane_id, cx);
             });
         })
         .detach();
@@ -299,6 +390,11 @@ impl NyaTermApp {
         };
         let endpoint = workspace.read(cx).pane(pane_id).endpoint.clone();
         let path = workspace.read(cx).pane(pane_id).path.clone();
+        // A listing that lands while the user types a path must not close the
+        // editor or move the pane: the field stays until submit or escape.
+        if workspace.read(cx).pane(pane_id).path_editing {
+            return;
+        }
         self.transfer
             .directory_browser
             .invalidate_path(&endpoint, &path);
@@ -434,6 +530,30 @@ impl NyaTermApp {
         }
         if !disconnected {
             self.refresh_file_manager_session_panes(session_id, cx);
+        } else {
+            self.clear_file_manager_initial_reloads(session_id, cx);
+        }
+    }
+
+    /// Forget the initial-listing budget of a session's panes.
+    ///
+    /// A reconnect starts a new backend, so retries spent on the previous
+    /// connection must not keep the new one from listing.
+    fn clear_file_manager_initial_reloads(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let keys: Vec<String> = self
+            .file_manager
+            .all_workspaces()
+            .flat_map(|workspace| {
+                let manager_id = workspace.read(cx).id.clone();
+                workspace
+                    .read(cx)
+                    .pane_ids_for_session(session_id)
+                    .into_iter()
+                    .map(move |pane| format!("{manager_id}/{}", pane.as_str()))
+            })
+            .collect();
+        for key in keys {
+            self.file_manager.initial_reloads.remove(&key);
         }
     }
 

@@ -81,7 +81,7 @@ fn refit_action_is_offered_only_for_fit_window_rdp_sessions() {
         // disconnected session only offers it disabled.
         let mut remote = app.session.metadata("ssh").unwrap().clone();
         remote.ssh_config = None;
-        remote.launch_config = SessionLaunchConfig::Rdp(rdp_config());
+        remote.launch_config = SessionLaunchConfig::Rdp(rdp_config().into());
         app.session.register_session_metadata("rdp", remote);
         app.remote_desktop.insert_disconnected("rdp".into());
         app.session.select_active_session("rdp");
@@ -106,7 +106,7 @@ fn refit_action_is_offered_only_for_fit_window_rdp_sessions() {
         fixed.display.mode = RdpDisplayMode::Fixed;
         let mut remote = app.session.metadata("ssh").unwrap().clone();
         remote.ssh_config = None;
-        remote.launch_config = SessionLaunchConfig::Rdp(fixed);
+        remote.launch_config = SessionLaunchConfig::Rdp(fixed.into());
         app.session.register_session_metadata("rdp-fixed", remote);
         app.remote_desktop.insert_disconnected("rdp-fixed".into());
         app.session.select_active_session("rdp-fixed");
@@ -191,7 +191,7 @@ fn ssh_rdp_switch_restores_monitor_preference_and_demand() {
         app.settings.set_header_status_mode("resources".into());
         let mut remote = app.session.metadata("ssh").unwrap().clone();
         remote.ssh_config = None;
-        remote.launch_config = SessionLaunchConfig::Rdp(rdp_config());
+        remote.launch_config = SessionLaunchConfig::Rdp(rdp_config().into());
         remote.disconnected = true;
         app.session.register_session_metadata("rdp", remote);
         app.remote_desktop.insert_disconnected("rdp".into());
@@ -276,7 +276,7 @@ fn dates_survive_context_changes_and_hidden_toolbar_has_no_clock_demand() {
         app.settings.set_header_status_mode("datetime".into());
         assert!(app.header_status_clock_should_run());
         app.session.metadata_mut("ssh").unwrap().launch_config =
-            SessionLaunchConfig::Rdp(rdp_config());
+            SessionLaunchConfig::Rdp(rdp_config().into());
         assert!(app.header_status_clock_should_run());
         app.session.select_active_session("missing");
         assert!(app.header_status_clock_should_run());
@@ -292,7 +292,7 @@ fn menu_and_dispatch_reject_unsupported_targets_and_unavailable_fullscreen() {
     let mut cx = TestAppContext::single();
     let _cleanup = TestAppCleanup::new(&cx);
     let app = app_with_visible_ssh_session(&mut cx, root.path(), "ssh");
-    let vcx = session_focus_test_window(&mut cx, &app);
+    let vcx = &mut session_focus_test_window(&mut cx, &app);
     vcx.update(|window, cx| {
         app.update(cx, |app, cx| {
             let command = TitleMenuCommand::SessionToolbarAction {
@@ -302,7 +302,7 @@ fn menu_and_dispatch_reject_unsupported_targets_and_unavailable_fullscreen() {
             assert!(!app.title_menu_command_enabled(&command, cx));
             let mut other = app.session.metadata("ssh").unwrap().clone();
             other.ssh_config = None;
-            other.launch_config = SessionLaunchConfig::Rdp(rdp_config());
+            other.launch_config = SessionLaunchConfig::Rdp(rdp_config().into());
             app.session.register_session_metadata("other", other);
             app.remote_desktop.insert_disconnected("other".into());
             app.session.select_active_session("other");
@@ -339,7 +339,7 @@ fn show_command_restores_saved_preference_without_selecting_fallback() {
     let mut cx = TestAppContext::single();
     let _cleanup = TestAppCleanup::new(&cx);
     let app = app_with_visible_ssh_session(&mut cx, root.path(), "ssh");
-    let vcx = session_focus_test_window(&mut cx, &app);
+    let vcx = &mut session_focus_test_window(&mut cx, &app);
     vcx.update(|window, cx| {
         app.update(cx, |app, cx| {
             for value in [
@@ -374,7 +374,7 @@ fn split_pane_focus_and_settings_tab_cannot_inherit_another_panes_actions() {
         app.settings.set_header_status_mode("resources".into());
         let mut remote = app.session.metadata("ssh").unwrap().clone();
         remote.ssh_config = None;
-        remote.launch_config = SessionLaunchConfig::Rdp(rdp_config());
+        remote.launch_config = SessionLaunchConfig::Rdp(rdp_config().into());
         app.session.register_session_metadata("rdp", remote);
         app.remote_desktop.insert_disconnected("rdp".into());
         app.shell.insert_workspace_pane_root(

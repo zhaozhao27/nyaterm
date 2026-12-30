@@ -25,6 +25,7 @@ use nyaterm_transport::ssh_channel::{SshChannelConnection, SshChannelOpenError};
 use nyaterm_transport::{SshMultiplexHandle, SshSessionConfig};
 use russh::ChannelOpenFailure;
 use russh_sftp::client::{Config as SftpClientConfig, SftpSession};
+use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -38,6 +39,7 @@ use tokio::task::JoinSet;
 use tracing::Instrument as _;
 
 mod delete;
+pub(crate) mod endpoint_lane;
 mod session;
 pub mod sudo;
 use session::SftpSessionFactory;
@@ -49,9 +51,9 @@ mod path_codec;
 pub use path_codec::SftpPathCodec;
 mod contracts;
 pub use contracts::{
-    RemoteBinaryFile, RemoteFilePath, SftpAttributeUpdate, SftpFileEntry, SftpFileProperties,
-    SftpFileType, SftpRemoteTextFile, SftpTransferControl, SftpUploadDestinationExists,
-    SftpWriteTextResult,
+    RemoteBinaryFile, RemoteFilePath, RemoteFilePrefix, SftpAttributeUpdate, SftpFileEntry,
+    SftpFileProperties, SftpFileType, SftpRemoteIdentity, SftpRemoteTextFile, SftpTransferControl,
+    SftpUploadDestinationExists, SftpWriteTextResult,
 };
 mod remote_metadata;
 use remote_metadata::{
@@ -95,6 +97,7 @@ const SFTP_LARGE_FILE_CONCURRENCY: usize = 2;
 const SFTP_HANDLE_RESERVE: usize = 8;
 const SFTP_DIRECTORY_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const SFTP_PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+const SFTP_PROGRESS_CHANNEL_CAPACITY: usize = 256;
 const SFTP_CHANNEL_OPEN_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(50),
     Duration::from_millis(150),
@@ -107,9 +110,33 @@ pub struct SftpService {
     multiplex: Option<SshMultiplexHandle>,
     sudo: Option<SftpSudoLease>,
     compatibility: Option<Arc<SftpCompatibilityState>>,
+    /// One authenticated connection shared by the service's SFTP channels when
+    /// the session offers no multiplex handle. `None` when a connection is
+    /// already supplied by the caller.
+    dedicated: Option<session::DedicatedConnectionCache>,
+    /// Unique per service instance: it names both the compatibility cache and
+    /// the endpoint-lane entries this service owns.
     session_id: u64,
     export_budget: Arc<tokio::sync::Semaphore>,
     browse: Arc<browse::BrowseResources>,
+    /// Set for a service whose only job is SFTP over a connection it dials
+    /// itself: an SFTP-only session, or the companion connection of a browser
+    /// whose own SSH connection refuses extra channels.
+    companion: bool,
+    /// Kept alive for as long as this service lives, so lane entries it leaves
+    /// behind can tell that their owner is gone.
+    owner_token: Arc<()>,
+}
+
+/// The last clone owns the channel the service parked, so it takes that channel
+/// down with it instead of leaving an idle connection parked in the lane.
+impl Drop for SftpService {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.owner_token) > 1 {
+            return;
+        }
+        endpoint_lane::sweep_owner(self.session_id);
+    }
 }
 
 tokio::task_local! {
@@ -119,6 +146,7 @@ tokio::task_local! {
 static NEXT_SFTP_COMPATIBILITY_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static SFTP_COMPATIBILITY_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> =
     OnceLock::new();
+static SFTP_OPERATION_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
 
 fn compatibility_runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
     SFTP_COMPATIBILITY_RUNTIME
@@ -258,19 +286,33 @@ impl Drop for SftpCompatibilityState {
     }
 }
 
+/// Process-wide I/O pool for operations without a multiplex handle.
+///
+/// An operation-local runtime would also own the SSH session task of the
+/// connection it dials, so a connection cached for reuse would die with the
+/// first operation that opened it. One long-lived pool keeps that connection
+/// alive across directories.
+fn sftp_operation_runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
+    SFTP_OPERATION_RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .thread_name("nyaterm-sftp")
+                .build()
+                .map_err(|error| format!("failed to start SFTP runtime: {error}"))
+        })
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!(error.clone()))
+}
+
 fn run_sftp_operation<T, F>(operation: F) -> anyhow::Result<T>
 where
     T: Send + 'static,
     F: Future<Output = anyhow::Result<T>> + Send + 'static,
 {
     // Match the compatibility runtime's I/O pool instead of scaling per operation.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .thread_name("nyaterm-sftp")
-        .build()
-        .map_err(|error| anyhow::anyhow!("failed to start SFTP runtime: {error}"))?;
-    runtime.block_on(operation)
+    sftp_operation_runtime()?.block_on(operation)
 }
 
 #[derive(Clone)]
@@ -278,10 +320,32 @@ struct OpenSftpSession {
     sftp: Arc<SftpSession>,
     connection: Arc<StdMutex<Option<OpenSftpConnection>>>,
     persistent: bool,
+    /// Set for channels that may be retained by their endpoint lane between
+    /// operations; `None` when the operation owns a one-shot channel.
+    lane: Option<endpoint_lane::EndpointKey>,
+    /// Connection the channel rides on, used to reject a retained channel whose
+    /// owning session is gone before a request ever reaches it.
+    lane_handle: Option<SshMultiplexHandle>,
+    /// Held while the channel is in use so only one SFTP channel exists per
+    /// endpoint; released when the channel is parked or closed.
+    lane_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    /// Set for a channel that is the only thing keeping its SSH connection up:
+    /// the `sftp` runtime mode, and a companion connection opened for a browser
+    /// whose own SSH connection refuses extra channels. A network device may end
+    /// that whole connection once its last SFTP channel closes, so such a
+    /// channel is never closed while its connection is still in use.
+    keeps_connection: bool,
+    /// Service that owns this channel, so its lane entry can be swept once that
+    /// service is gone even though no multiplex handle reports it.
+    owner: Option<endpoint_lane::LaneOwner>,
 }
 
 enum OpenSftpConnection {
-    Dedicated(SshChannelConnection),
+    /// The operation owns this connection and closes it when it ends.
+    Dedicated(Arc<SshChannelConnection>),
+    /// The connection is owned by another operation or by the service cache and
+    /// outlives this session.
+    Shared(Arc<SshChannelConnection>),
     Multiplex,
 }
 
@@ -304,7 +368,7 @@ async fn open_sftp_session(
     config: &SshSessionConfig,
     multiplex: Option<&SshMultiplexHandle>,
 ) -> anyhow::Result<OpenSftpSession> {
-    SftpSessionFactory::new(config.clone(), multiplex.cloned(), None)
+    SftpSessionFactory::new(config.clone(), multiplex.cloned(), None, None)
         .open()
         .await
 }
@@ -354,6 +418,12 @@ async fn close_sftp_session(session: OpenSftpSession) {
     if session.persistent {
         return;
     }
+    // Retain the channel for its endpoint instead of tearing it down, so a
+    // second consumer opens no second SFTP session on a device that allows only
+    // one. Channels that are not eligible come back to be closed as before.
+    let Some(session) = endpoint_lane::retain(session) else {
+        return;
+    };
     force_close_sftp_session(session).await;
 }
 
@@ -424,14 +494,20 @@ async fn force_close_sftp_session(session: OpenSftpSession) {
 }
 
 async fn close_sftp_connection(connection: OpenSftpConnection) {
-    if let OpenSftpConnection::Dedicated(owner) = connection
-        && owner.close("sftp session closed").await.is_err()
-    {
-        tracing::warn!(
-            stage = "connection_close",
-            category = "close_failed",
-            "SFTP disconnect failed"
-        );
+    match connection {
+        OpenSftpConnection::Dedicated(owner) => {
+            if owner.close("sftp session closed").await.is_err() {
+                tracing::warn!(
+                    stage = "connection_close",
+                    category = "close_failed",
+                    "SFTP disconnect failed"
+                );
+            }
+        }
+        // The cache still owns this connection; release only this reference so
+        // the next operation can open a channel on the same authenticated peer.
+        OpenSftpConnection::Shared(owner) => drop(owner),
+        OpenSftpConnection::Multiplex => {}
     }
 }
 
@@ -556,6 +632,9 @@ impl SftpSessionPool {
         client_config: SftpClientConfig,
     ) -> anyhow::Result<Self> {
         let mut sessions = Vec::with_capacity(size);
+        // A transfer pool opens one channel per worker on purpose, so it never
+        // queues behind the endpoint's single interactive channel.
+        let factory = factory.clone().allowing_parallel_channel();
         for _ in 0..size {
             match factory.open_with_config(client_config.clone()).await {
                 Ok(session) => {
@@ -592,7 +671,9 @@ impl SftpService {
             self.config.clone(),
             self.multiplex.clone(),
             self.sudo.clone(),
+            self.dedicated.clone(),
         )
+        .owned_by(self.lane_owner(), self.companion)
     }
 
     pub(crate) fn with_sudo(
@@ -640,10 +721,22 @@ impl SftpService {
             multiplex: None,
             sudo: None,
             compatibility,
+            dedicated: Some(session::DedicatedConnectionCache::default()),
             session_id: NEXT_SFTP_COMPATIBILITY_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             export_budget,
             browse: Arc::new(browse::BrowseResources::default()),
+            companion: false,
+            owner_token: Arc::new(()),
         }
+    }
+
+    /// A service for a browser whose own SSH connection refuses to open another
+    /// channel: it dials its own connection and keeps the channel alive, because
+    /// that channel is the only reason the companion connection stays up.
+    pub(crate) fn for_companion_connection(config: SshSessionConfig) -> Self {
+        let mut service = Self::new(config);
+        service.companion = true;
+        service
     }
 
     pub fn with_multiplex(
@@ -663,10 +756,19 @@ impl SftpService {
             multiplex: Some(multiplex),
             sudo: None,
             compatibility,
+            dedicated: None,
             session_id: NEXT_SFTP_COMPATIBILITY_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             export_budget,
             browse: Arc::new(browse::BrowseResources::default()),
+            companion: false,
+            owner_token: Arc::new(()),
         })
+    }
+
+    /// Identity this service's lane entries use to outlive nothing but the
+    /// service itself.
+    fn lane_owner(&self) -> endpoint_lane::LaneOwner {
+        endpoint_lane::LaneOwner::new(self.session_id, Arc::downgrade(&self.owner_token))
     }
 
     pub(crate) fn export_runtime(&self) -> anyhow::Result<tokio::runtime::Handle> {
@@ -810,7 +912,12 @@ impl SftpService {
         let source_config = self.config.clone();
         let source_factory = self.session_factory();
         let destination_config = destination.config.clone();
-        let destination_factory = destination.session_factory();
+        let mut destination_factory = destination.session_factory();
+        // A copy inside one endpoint needs both channels at the same time; any
+        // other destination must queue for the endpoint's single one.
+        if destination_factory.shares_endpoint_with(&source_factory) {
+            destination_factory = destination_factory.allowing_parallel_channel();
+        }
         let destination_cache = destination
             .compatibility
             .as_ref()
@@ -909,6 +1016,26 @@ impl SftpService {
 
     pub fn list_dir(&self, remote_path: impl AsRef<str>) -> anyhow::Result<Vec<SftpFileEntry>> {
         self.list_dir_path(&RemoteFilePath::new(remote_path.as_ref()))
+    }
+
+    /// The server's own absolute form of `remote_path` (SFTP REALPATH).
+    ///
+    /// The file manager resolves the login directory through this instead of
+    /// reading `$HOME` over a shell: SFTP-only accounts are routinely locked to
+    /// a restricted shell that rejects every exec request.
+    pub fn canonicalize_path(&self, remote_path: impl AsRef<str>) -> anyhow::Result<String> {
+        let remote_path = RemoteFilePath::new(remote_path.as_ref());
+        let config = self.config.clone();
+        let factory = self.session_factory();
+        self.run_operation("canonicalize_path", async move {
+            let codec = SftpPathCodec::from_ssh_config(&config)?;
+            let remote_path_bytes = remote_file_path_bytes(&codec, &remote_path)?;
+            let session = factory.open().await?;
+            let resolved = session.sftp.canonicalize_bytes(remote_path_bytes).await?;
+            let resolved = codec.decode_path_lossy(&resolved);
+            close_sftp_session(session).await;
+            Ok(resolved)
+        })
     }
 
     pub fn list_dir_path(
@@ -1290,6 +1417,14 @@ impl SftpService {
         Ok(properties)
     }
 
+    pub fn list_remote_identities(
+        &self,
+        database: &'static str,
+    ) -> anyhow::Result<Vec<SftpRemoteIdentity>> {
+        anyhow::ensure!(matches!(database, "passwd" | "group"));
+        self.browse.list_identities(self, database)
+    }
+
     pub fn update_path_attributes(
         &self,
         remote_path: impl AsRef<str>,
@@ -1491,16 +1626,23 @@ impl SftpService {
                     anyhow::bail!("Directories cannot be opened as text");
                 }
                 let size = attrs.size.unwrap_or(0);
-                if size > max_bytes {
+                let read_limit = max_bytes;
+                if size > read_limit {
                     anyhow::bail!(
-                        "File is too large to open as text ({size} bytes > {max_bytes} bytes)"
+                        "File is too large to open as text ({size} bytes > {read_limit} bytes)"
                     );
                 }
                 let mut file = session.sftp.open_bytes(remote_path_bytes.clone()).await?;
-                let mut bytes = Vec::with_capacity(size as usize);
-                file.read_to_end(&mut bytes).await?;
+                let mut bytes = Vec::new();
+                (&mut file)
+                    .take(read_limit.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .await?;
                 file.shutdown().await?;
-                anyhow::ensure!(bytes.len() as u64 <= max_bytes, "File is too large to open");
+                anyhow::ensure!(
+                    bytes.len() as u64 <= read_limit,
+                    "File is too large to open"
+                );
                 let after_attrs = session.sftp.metadata_bytes(remote_path_bytes).await?;
                 let before_metadata = RemoteTextMetadata {
                     size,
@@ -1584,15 +1726,23 @@ impl SftpService {
                     anyhow::bail!("Directories cannot be previewed");
                 }
                 let size = attrs.size.unwrap_or(0);
-                if size > max_bytes {
+                let read_limit = max_bytes;
+                if size > read_limit {
                     anyhow::bail!(
-                        "File is too large to preview ({size} bytes > {max_bytes} bytes)"
+                        "File is too large to preview ({size} bytes > {read_limit} bytes)"
                     );
                 }
                 let mut file = session.sftp.open_bytes(remote_path_bytes).await?;
-                let mut content_bytes = Vec::with_capacity(size as usize);
-                file.read_to_end(&mut content_bytes).await?;
+                let mut content_bytes = Vec::new();
+                (&mut file)
+                    .take(read_limit.saturating_add(1))
+                    .read_to_end(&mut content_bytes)
+                    .await?;
                 file.shutdown().await?;
+                anyhow::ensure!(
+                    content_bytes.len() as u64 <= read_limit,
+                    "File is too large to preview"
+                );
                 Ok(RemoteBinaryFile {
                     path: remote_path.display_path,
                     size: content_bytes.len() as u64,
@@ -1603,6 +1753,49 @@ impl SftpService {
             .await;
             close_sftp_session(session).await;
             result
+        })
+    }
+
+    pub(crate) fn read_file_prefix_path(
+        &self,
+        remote_path: &RemoteFilePath,
+        max_bytes: u64,
+        control: SftpTransferControl,
+    ) -> anyhow::Result<RemoteFilePrefix> {
+        let remote_path = remote_path.clone();
+        let config = self.config.clone();
+        let factory = self.session_factory();
+        self.run_operation("read_prefix", async move {
+            let codec = SftpPathCodec::from_ssh_config(&config)?;
+            let path = remote_file_path_bytes(&codec, &remote_path)?;
+            let session = control.until_cancelled(factory.open()).await??;
+            let result = control
+                .until_cancelled(async {
+                    let attrs = session.sftp.metadata_bytes(path.clone()).await?;
+                    anyhow::ensure!(
+                        attrs.file_type() != russh_sftp::protocol::FileType::Dir,
+                        "cannot inspect a directory"
+                    );
+                    let size = attrs
+                        .size
+                        .ok_or_else(|| anyhow::anyhow!("missing file size"))?;
+                    let mut file = session.sftp.open_bytes(path).await?;
+                    let mut prefix = Vec::new();
+                    let read_limit = max_bytes;
+                    (&mut file)
+                        .take(read_limit)
+                        .read_to_end(&mut prefix)
+                        .await?;
+                    file.shutdown().await?;
+                    Ok(RemoteFilePrefix {
+                        prefix,
+                        size,
+                        modified_at: attrs.mtime.map(u64::from),
+                    })
+                })
+                .await;
+            close_sftp_session(session).await;
+            result?
         })
     }
 
@@ -1743,6 +1936,14 @@ impl SftpService {
             let remote_path_bytes = remote_file_path_bytes(&codec, &remote_path)?;
             let session = factory.open().await?;
             let result = async {
+                let (remote_path_bytes, target_display) =
+                    match editor_save_link_target(&session.sftp, &remote_path_bytes).await? {
+                        Some(target) => {
+                            let display = codec.decode_path_lossy(&target);
+                            (target, display)
+                        }
+                        None => (remote_path_bytes, remote_path.display_path),
+                    };
                 let mut temporary_path = remote_path_bytes.clone();
                 temporary_path.extend_from_slice(
                     format!(".nyaterm-edit-{}", uuid::Uuid::new_v4().simple()).as_bytes(),
@@ -1793,11 +1994,20 @@ impl SftpService {
                             .open_bytes(remote_path_bytes.clone())
                             .await
                             .map_err(|error| editor_save_error("read original file", error))?;
-                        let mut current = Vec::with_capacity(before_metadata.size as usize);
-                        current_file
-                            .read_to_end(&mut current)
-                            .await
-                            .map_err(|error| editor_save_io_error("read original file", error))?;
+                        let mut hasher = Sha256::new();
+                        let mut buffer = [0_u8; 64 * 1024];
+                        loop {
+                            let count = current_file
+                                .read(&mut buffer)
+                                .await
+                                .map_err(|error| {
+                                    editor_save_io_error("read original file", error)
+                                })?;
+                            if count == 0 {
+                                break;
+                            }
+                            hasher.update(&buffer[..count]);
+                        }
                         current_file
                             .shutdown()
                             .await
@@ -1812,20 +2022,22 @@ impl SftpService {
                             modified_at: Some(u64::from(after_attrs.mtime.unwrap_or(0))),
                         };
                         if !metadata_is_stable(&before_metadata, &after_metadata)
-                            || after_metadata.size != current.len() as u64
+                            || after_metadata.size != before_metadata.size
                         {
                             anyhow::bail!("Remote file changed while it was being verified");
                         }
-                        if RemoteTextRevision::from_bytes(&current, after_metadata) != *expected {
+                        let current = RemoteTextRevision {
+                            content_sha256: hasher.finalize().into(),
+                            metadata: after_metadata,
+                        };
+                        if current != *expected {
                             return Ok(RemoteTextWriteResult::Conflict);
                         }
                     }
 
-                    let replacement_attrs = session
-                        .sftp
-                        .metadata_bytes(remote_path_bytes.clone())
-                        .await
-                        .map_err(|error| editor_save_error("check replacement target", error))?;
+                    // STAT would follow a link installed while the upload was in progress.
+                    let replacement_attrs =
+                        editor_replacement_attrs(&session.sftp, &remote_path_bytes).await?;
                     let replacement_metadata = RemoteTextMetadata {
                         size: replacement_attrs.size.unwrap_or(0),
                         modified_at: Some(u64::from(replacement_attrs.mtime.unwrap_or(0))),
@@ -1842,7 +2054,7 @@ impl SftpService {
                     // metadata check above narrow the race to this replacement operation.
                     let backup_suffix =
                         format!(".nyaterm-backup-{}", uuid::Uuid::new_v4().simple());
-                    let backup_path = format!("{}{backup_suffix}", remote_path.display_path);
+                    let backup_path = format!("{target_display}{backup_suffix}");
                     let mut backup_path_bytes = remote_path_bytes.clone();
                     backup_path_bytes.extend_from_slice(backup_suffix.as_bytes());
                     let used_backup = match session
@@ -2782,6 +2994,28 @@ impl SftpService {
         remote_path: impl AsRef<str>,
         control: SftpTransferControl,
         path_options: SftpPathTransferOptions,
+        progress: F,
+    ) -> anyhow::Result<SftpTransferSummary>
+    where
+        F: FnMut(SftpTransferProgress) + Send + 'static,
+    {
+        self.upload_path_impl(
+            local_path,
+            remote_path,
+            control,
+            path_options,
+            true,
+            progress,
+        )
+    }
+
+    pub(crate) fn upload_path_impl<F>(
+        &self,
+        local_path: impl Into<PathBuf>,
+        remote_path: impl AsRef<str>,
+        control: SftpTransferControl,
+        path_options: SftpPathTransferOptions,
+        allow_directory: bool,
         mut progress: F,
     ) -> anyhow::Result<SftpTransferSummary>
     where
@@ -2795,6 +3029,10 @@ impl SftpService {
         self.run_operation("upload_path", async move {
             let upload_state = path_options.upload_runtime().clone();
             let metadata = tokio::fs::metadata(&local_path).await?;
+            anyhow::ensure!(
+                allow_directory || metadata.is_file(),
+                "Upload source must be a regular file"
+            );
             let remote_path = resolve_remote_upload_target(&local_path, &remote_path)?;
             let codec = SftpPathCodec::from_ssh_config(&config)?;
             codec.encode_path(&remote_path)?;
@@ -2810,6 +3048,7 @@ impl SftpService {
                         )
                         .await?;
                     let sftp = Arc::clone(&session.sftp);
+                    let mut directory_upload_started = false;
                     let result = async {
                         upload_state.validate(&sftp, &control).await?;
                         control.wait_if_paused().await?;
@@ -2834,6 +3073,7 @@ impl SftpService {
                             });
                         };
                         let bytes = if metadata.is_dir() {
+                            directory_upload_started = true;
                             let contents_options = path_options.for_directory_contents();
                             upload_local_directory(
                                 Arc::clone(&sftp),
@@ -2871,13 +3111,20 @@ impl SftpService {
                         })
                     }
                     .await;
-                    if upload_state
-                        .finish_directories(&sftp, &control)
-                        .await
-                        .is_err()
-                    {
-                        upload_state.block();
-                    }
+                    // A failed preflight did not mutate directories. Retain
+                    // their old checkpoints instead of refreshing or blocking
+                    // them because the same read-only query is still failing.
+                    let result = if directory_upload_started {
+                        match upload_state.finish_directories(&sftp, &control).await {
+                            Ok(()) => result,
+                            Err(error) => {
+                                upload_state.block();
+                                result.and_then(|_| Err(error.context(UploadRetryUnsafe)))
+                            }
+                        }
+                    } else {
+                        result
+                    };
                     close_upload_session(session, &upload_state).await;
                     if result.is_ok() && !upload_state.retry_ready() {
                         return Err(anyhow::Error::new(UploadRetryUnsafe));
@@ -2888,6 +3135,7 @@ impl SftpService {
                 match result {
                     Ok(summary) => return Ok(summary),
                     Err(error) if is_sftp_transfer_cancelled(&error) => return Err(error),
+                    Err(error) if error.is::<SftpUploadDestinationExists>() => return Err(error),
                     Err(error)
                         if error.is::<UploadRetryUnsafe>() || !upload_state.retry_ready() =>
                     {
@@ -3221,6 +3469,49 @@ fn editor_save_error(
     let category = sftp_error_category(&error);
     tracing::error!(stage, category, "SFTP editor save failed");
     error.context(format!("Remote save failed during {stage} ({category})"))
+}
+
+/// Saving replaces the file by renaming a temporary copy over it. Renaming over
+/// a symbolic link would replace the link itself with a regular file, so the
+/// save goes to the file the link resolves to instead.
+async fn editor_save_link_target(
+    sftp: &SftpSession,
+    path: &[u8],
+) -> anyhow::Result<Option<Vec<u8>>> {
+    use russh_sftp::protocol::FileType;
+
+    let attrs = sftp
+        .symlink_metadata_bytes(path)
+        .await
+        .map_err(|error| editor_save_error("inspect save target", error))?;
+    match attrs.file_type() {
+        FileType::File => Ok(None),
+        FileType::Symlink => {
+            let target = sftp
+                .canonicalize_bytes(path)
+                .await
+                .map_err(|error| editor_save_error("resolve symbolic link", error))?;
+            // Some servers only normalize the pathname in REALPATH.
+            editor_replacement_attrs(sftp, &target).await?;
+            Ok(Some(target))
+        }
+        _ => anyhow::bail!("Remote save refused: cannot verify a regular file target"),
+    }
+}
+
+async fn editor_replacement_attrs(
+    sftp: &SftpSession,
+    path: &[u8],
+) -> anyhow::Result<russh_sftp::protocol::FileAttributes> {
+    let attrs = sftp
+        .symlink_metadata_bytes(path)
+        .await
+        .map_err(|error| editor_save_error("check replacement target", error))?;
+    anyhow::ensure!(
+        attrs.file_type().is_file(),
+        "Remote save refused: cannot verify a regular file target"
+    );
+    Ok(attrs)
 }
 
 fn posix_rename_unsupported(error: &russh_sftp::client::error::Error) -> bool {
@@ -4173,7 +4464,7 @@ where
     let bytes_transferred = Arc::new(AtomicU64::new(0));
     let item_count_completed = Arc::new(AtomicU64::new(0));
     let large_lane = Arc::new(Semaphore::new(concurrency.large_file_concurrency));
-    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
+    let (progress_tx, mut progress_rx) = mpsc::channel(SFTP_PROGRESS_CHANNEL_CAPACITY);
     let mut workers = JoinSet::new();
 
     for worker_index in 0..worker_count {
@@ -4338,7 +4629,7 @@ async fn upload_local_directory_entry(
     item_count_completed: Arc<AtomicU64>,
     expected_bytes: u64,
     item_count_total: u64,
-    progress_tx: mpsc::UnboundedSender<SftpTransferProgress>,
+    progress_tx: mpsc::Sender<SftpTransferProgress>,
 ) -> anyhow::Result<()> {
     let mut last_file_bytes = 0_u64;
     let progress_remote_path = entry.remote_path.clone();
@@ -4353,7 +4644,7 @@ async fn upload_local_directory_entry(
             .fetch_add(delta, Ordering::Relaxed)
             .saturating_add(delta);
         let completed_items = item_count_completed.load(Ordering::Relaxed);
-        let _ = progress_tx.send(directory_upload_aggregate_progress(
+        let _ = progress_tx.try_send(directory_upload_aggregate_progress(
             current,
             aggregate_bytes,
             expected_bytes,
@@ -4377,15 +4668,17 @@ async fn upload_local_directory_entry(
         .saturating_add(1)
         .min(item_count_total);
     let aggregate_bytes = bytes_transferred.load(Ordering::Relaxed);
-    let _ = progress_tx.send(SftpTransferProgress {
-        phase: None,
-        remote_path: progress_remote_path,
-        local_path: progress_local_path,
-        bytes_transferred: aggregate_bytes,
-        total_bytes: (expected_bytes > 0).then_some(expected_bytes),
-        item_count_completed: Some(completed_items),
-        item_count_total: Some(item_count_total),
-    });
+    let _ = progress_tx
+        .send(SftpTransferProgress {
+            phase: None,
+            remote_path: progress_remote_path,
+            local_path: progress_local_path,
+            bytes_transferred: aggregate_bytes,
+            total_bytes: (expected_bytes > 0).then_some(expected_bytes),
+            item_count_completed: Some(completed_items),
+            item_count_total: Some(item_count_total),
+        })
+        .await;
     Ok(())
 }
 

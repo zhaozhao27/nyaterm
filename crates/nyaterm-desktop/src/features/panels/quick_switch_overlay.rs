@@ -95,6 +95,8 @@ impl Render for QuickSwitchView {
         };
         let palette = app.read(cx).theme_palette();
         let (viewport_w, viewport_h) = app.read(cx).shell.viewport_size();
+        let (on_primary, primary_hover) =
+            palette.button_colors(palette.primary, palette.primary_hover);
         let saved_badge_bg = app.read(cx).shell_surface_color(palette.hover);
         let background = app.read(cx).shell_surface_color(palette.bg);
         if self.dirty {
@@ -317,7 +319,7 @@ impl Render for QuickSwitchView {
             .footer(move |_, _| {
                 let footer_owner = footer_owner.clone();
                 div()
-                    .h(px(40.))
+                    .min_h(px(40.))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -339,16 +341,17 @@ impl Render for QuickSwitchView {
                     .child(
                         div()
                             .id("quick-switch-new-ssh")
-                            .h(px(28.))
+                            .min_h(px(28.))
+                            .flex_none()
                             .px_3()
                             .flex()
                             .items_center()
                             .rounded_sm()
                             .bg(rgb(palette.primary))
-                            .text_color(rgb(palette.on_primary))
+                            .text_color(rgb(on_primary))
                             .text_xs()
                             .cursor_pointer()
-                            .hover(|this| this.bg(rgb(palette.primary_hover)))
+                            .hover(|this| this.bg(rgb(primary_hover)))
                             .child(t!("sessionQuickSwitcher.newSsh"))
                             .on_click(move |_, window, cx| {
                                 let _ = footer_owner.update(cx, |this, cx| {
@@ -420,7 +423,7 @@ mod tests {
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = app_with_visible_local_session(&mut cx, root.path(), "local");
         app.update(&mut cx, |app, cx| app.sync_component_theme(cx));
-        let (host, vcx) = cx.add_window_view(|window, cx| {
+        let (host, ref mut vcx) = cx.add_window_view(|window, cx| {
             let command = cx.new(|cx| NyaCommandState::new(window, cx));
             let view = app.update(cx, |app, cx| app.new_quick_switch_view(command, cx));
             Host(view.downcast::<QuickSwitchView>().ok().unwrap())

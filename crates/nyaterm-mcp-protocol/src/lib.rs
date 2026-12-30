@@ -131,7 +131,7 @@ pub const MCP_TOOL_REGISTRY: &[McpToolDefinition] = &[
     McpToolDefinition {
         tool: tool::TERMINAL_EXECUTE,
         capability: capability::TERMINAL_EXECUTE,
-        description: "Execute a command targeting an existing scoped NyaTerm terminal session. Public MCP uses the PTY in automatic or inline mode; NyaTerm's background setting uses SSH exec without inheriting the interactive shell environment.",
+        description: "Execute a command targeting an existing scoped NyaTerm terminal session. Public MCP uses the PTY in automatic or inline mode, which inherits the user's interactive shell and aliases. Commands that read stdin, such as cp -i, rm -i, sudo, ssh or a pager, can wait for terminal input. Prefer noninteractive flags or terminal_start with ssh_exec for unattended work. User input takes over an inline command and the MCP call stops waiting.",
         access: CapabilityAccess::Write,
         requires_session: true,
         read_only_hint: false,
@@ -141,7 +141,7 @@ pub const MCP_TOOL_REGISTRY: &[McpToolDefinition] = &[
     McpToolDefinition {
         tool: tool::TERMINAL_START,
         capability: capability::TERMINAL_START,
-        description: "Start a job. In automatic execution mode saved SSH connections default to ssh_exec and sessions to inline_pty; an explicit backend selects either. NyaTerm's public MCP execution setting can force inline or background execution. Inline saved connections reuse or open a terminal and return a session job with sessionId. Exec does not inherit an interactive shell cwd or environment. Use an idempotencyKey for retries.",
+        description: "Start a job. In automatic execution mode saved SSH connections default to ssh_exec and sessions to inline_pty; an explicit backend selects either. NyaTerm's public MCP execution setting can force inline or background execution. Inline saved connections reuse or open a terminal and return a session job with sessionId. Inline PTY inherits the interactive shell and aliases, so commands that read stdin can wait for a keystroke. Prefer ssh_exec for unattended work. Exec does not inherit an interactive shell cwd or environment. Use an idempotencyKey for retries.",
         access: CapabilityAccess::Write,
         requires_session: true,
         read_only_hint: false,
@@ -1213,10 +1213,21 @@ pub fn tool_input_schema(name: &str) -> Result<Value, ToolContractError> {
         _ => return contract_error(name, "unknown NyaTerm MCP tool"),
     };
     if supports_connection_target(name) {
-        result["not"] = serde_json::json!({"required": ["target", "sessionId"]});
-        if name != tool::TERMINAL_START {
-            result["anyOf"] =
-                serde_json::json!([{"required":["target"]},{"required":["sessionId"]}]);
+        // Cross-field target/sessionId rules stay in validate_tool_arguments.
+        // Strict providers such as xAI/Grok reject root-level anyOf/oneOf/not
+        // combinators on tool parameters, so the advertised root remains a
+        // plain object and the field descriptions carry the usage guidance.
+        if let Some(properties) = result.get_mut("properties").and_then(Value::as_object_mut) {
+            if let Some(target) = properties.get_mut("target") {
+                target["description"] = serde_json::json!(
+                    "Saved connection or session target. Provide either target or sessionId, not both."
+                );
+            }
+            if let Some(session_id) = properties.get_mut("sessionId") {
+                session_id["description"] = serde_json::json!(
+                    "Existing NyaTerm session id. Provide either target or sessionId, not both."
+                );
+            }
         }
     }
     Ok(result)
@@ -1239,8 +1250,6 @@ pub fn tool_input_schema_for_features(
             .as_object_mut()
             .unwrap()
             .remove("target");
-        result.as_object_mut().unwrap().remove("not");
-        result.as_object_mut().unwrap().remove("anyOf");
         if name != tool::TERMINAL_START {
             let required = result
                 .as_object_mut()
@@ -1613,6 +1622,8 @@ mod connection_target_tests {
         );
         let new = tool_input_schema_for_features(tool::SFTP_LIST, true).unwrap();
         assert!(new["properties"].get("target").is_some());
+        assert!(new.get("anyOf").is_none());
+        assert!(new.get("not").is_none());
         let old = terminal_job_result_schema_for_features(tool::TERMINAL_START, false).unwrap();
         assert!(old.get("anyOf").is_none());
         let new = terminal_job_result_schema_for_features(tool::TERMINAL_START, true).unwrap();

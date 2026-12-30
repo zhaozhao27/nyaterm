@@ -43,7 +43,18 @@ impl UiMetrics {
         self
     }
 
-    const fn text_height(self, baseline: f32, lines: u16) -> f32 {
+    pub const fn ui_font_size(self) -> u16 {
+        self.ui_font_size
+    }
+
+    /// Scales a baseline pixel measurement proportionally to `ui_font_size / 16`.
+    pub fn scale_px(self, base_at_16: f32) -> f32 {
+        base_at_16 * (self.ui_font_size as f32 / 16.0)
+    }
+
+    /// Grow fixed-height text regions in step with their line boxes. The
+    /// baseline includes the normal padding and any icon hit target.
+    pub const fn text_height(self, baseline: f32, lines: u16) -> f32 {
         if self.ui_font_size > 16 {
             baseline + (((self.ui_font_size - 16) as u32) * 3).div_ceil(2) as f32 * lines as f32
         } else {
@@ -60,7 +71,8 @@ impl UiMetrics {
 
     pub const fn activity_bar_width(self, show_labels: bool) -> f32 {
         if show_labels {
-            40.
+            self.choose(56., 54.)
+                + (((self.ui_font_size.saturating_sub(16) as u32) * 5).div_ceil(2)) as f32
         } else {
             self.choose(40., 32.)
         }
@@ -71,7 +83,7 @@ impl UiMetrics {
     }
     pub const fn activity_item_height(self, show_labels: bool) -> f32 {
         if show_labels {
-            48.
+            self.text_height(self.choose(48., 44.), 1)
         } else {
             self.choose(36., 32.)
         }
@@ -103,6 +115,18 @@ impl UiMetrics {
     pub const fn connection_row_height(self) -> f32 {
         self.text_height(self.choose(34., 30.), 1)
     }
+    pub const fn connection_group_height(self) -> f32 {
+        self.text_height(28., 1)
+    }
+    pub const fn tree_input_height(self) -> f32 {
+        self.connection_group_height() - 4.
+    }
+    pub const fn table_header_height(self) -> f32 {
+        self.text_height(30., 1)
+    }
+    pub const fn table_row_height(self) -> f32 {
+        self.text_height(28., 1)
+    }
     pub const fn file_row_height(self) -> f32 {
         self.text_height(self.choose(30., 28.), 1)
     }
@@ -129,6 +153,30 @@ impl UiMetrics {
     }
     pub const fn accelerator_row_height(self) -> f32 {
         self.text_height(self.choose(72., 64.), 2)
+    }
+
+    pub const fn menu_row_height(self) -> f32 {
+        self.text_height(self.choose(30., 26.), 1)
+    }
+
+    pub fn menu_font_size(self) -> f32 {
+        f32::from(crate::typography::UI_COMPACT_REMS.to_pixels(gpui::px(self.ui_font_size as f32)))
+    }
+
+    pub fn menu_icon_size(self) -> f32 {
+        if self.ui_font_size > 16 {
+            self.scale_px(16.).round()
+        } else {
+            16.
+        }
+    }
+
+    pub fn menu_default_width(self, base_width: f32) -> f32 {
+        if self.ui_font_size > 16 {
+            self.scale_px(base_width).round()
+        } else {
+            base_width
+        }
     }
 
     /// Larger user fonts take precedence over the density's baseline height.
@@ -242,10 +290,27 @@ mod tests {
     use super::{UiDensity, UiMetrics};
 
     #[test]
+    fn dense_rows_fit_their_text_at_every_supported_size() {
+        for density in [UiDensity::Standard, UiDensity::Compact] {
+            for size in 12..=24 {
+                let m = UiMetrics::new(density).with_ui_font_size(size);
+                let line = m.menu_font_size() * 1.5;
+                assert!(line <= m.tree_input_height() - 2.);
+                assert!(m.tree_input_height() < m.connection_group_height());
+                assert!(m.connection_group_height() <= m.connection_row_height());
+                assert!(m.table_row_height() >= line && m.table_header_height() >= line);
+                assert!((54.0..=76.0).contains(&m.activity_bar_width(true)));
+                assert_eq!(m.activity_bar_width(false), m.choose(40., 32.));
+            }
+        }
+    }
+
+    #[test]
     fn compact_geometry_keeps_labels_and_large_text_inside_controls() {
         let metrics = UiMetrics::new(UiDensity::Compact);
         assert_eq!(metrics.activity_bar_width(false), 32.);
-        assert_eq!(metrics.activity_bar_width(true), 40.);
+        assert_eq!(metrics.activity_bar_width(true), 54.);
+        assert_eq!(UiMetrics::default().activity_bar_width(true), 56.);
         assert_eq!(metrics.form_control_height_for_line(36.), 40.);
         assert!(metrics.connection_row_height() >= 24. + 2.);
         assert!(metrics.panel_header_height() >= metrics.panel_action_size() + 6.);
@@ -262,7 +327,7 @@ mod tests {
     fn window_density_is_isolated_and_child_windows_follow_later_parent_changes(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (_, first) = cx.add_window_view(|_, _| gpui::EmptyView);
+        let (_, ref mut first) = cx.add_window_view(|_, _| gpui::EmptyView);
         let parent = first.update(|window, cx| {
             super::publish_window_metrics(window, UiMetrics::new(UiDensity::Compact), cx);
             window.window_handle()
@@ -357,7 +422,7 @@ mod tests {
             }
         }
         cx.update(gpui_kit::init);
-        let (fixture, cx) = cx.add_window_view(|_, cx| Fixture {
+        let (fixture, ref mut cx) = cx.add_window_view(|_, cx| Fixture {
             metrics: UiMetrics::default(),
             field: cx.new(|cx| NyaInputState::new(cx, "preserved draft")),
         });

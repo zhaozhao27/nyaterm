@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use nyaterm_core::models::networktools::NetworkToolsSettings;
+use nyaterm_core::regex_engine::RegexEnginePolicy;
 use nyaterm_core::{
     AiSettings, AssetMetadata, ConnectionType, CredentialCrypto, CredentialCryptoError, Group,
     KeywordHighlightConfig, KeywordHighlightImportResult, KeywordHighlightRule,
@@ -27,6 +28,10 @@ mod ai_attachments;
 mod ai_history;
 mod app_settings;
 pub use app_settings::WorkspaceStartupRestore;
+mod backup_import;
+pub use backup_import::{
+    BackupImportError, BackupImportSource, prepare_backup_import as prepare_backup_import_source,
+};
 mod cloud_sync;
 mod cloud_sync_v4;
 mod command_history;
@@ -37,12 +42,17 @@ mod history_retention;
 mod keyword_highlights;
 mod known_hosts;
 pub mod maintenance;
+mod monitoring_dashboards;
 mod notes;
 mod notes_editor;
 mod portable;
 pub use portable::PreparedPortableImport;
 mod remote_file_backend;
 mod session_import;
+pub use session_import::{
+    ImportCommitReport, ImportCommitSummary, ImportOutcome, ImportOutcomeResult,
+    ImportOutcomeTarget, ImportProgress, ImportProgressPhase,
+};
 mod terminal_macros;
 mod themes;
 pub use themes::ThemeCommitOutcome;
@@ -52,12 +62,17 @@ mod window_state;
 
 use self::command_history::replace_command_history_in_txn;
 pub use self::config_backup::ConfigBackupInfo;
+pub(crate) use self::config_backup::{
+    MAX_CONFIG_BACKUP_BYTES as CONFIG_BACKUP_MAX_BYTES,
+    read_config_backup_bytes as read_bounded_config_backup, replace_file as replace_backup_file,
+};
 use self::config_backup::{
     copy_config_database, ensure_not_same_existing_file, ensure_parent_dir,
     validate_config_backup_source, write_portable_snapshot_file,
 };
 use self::keyword_highlights::{
-    merge_keyword_highlight_rules, normalize_keyword_highlight_rule, parse_keyword_highlight_import,
+    keyword_highlight_import_error, merge_keyword_highlight_rules,
+    normalize_keyword_highlight_rule, parse_keyword_highlight_import,
 };
 use self::known_hosts::replace_known_hosts_text_in_txn;
 pub use self::known_hosts::{
@@ -103,6 +118,7 @@ const SETTINGS_QUICK_COMMANDS: &str = "settings/doc/quick-command";
 const SETTINGS_TERMINAL_MACROS: &str = "settings/doc/terminal-macros";
 const SETTINGS_CLOUD_SYNC_STATE: &str = "settings/doc/cloud-sync-state";
 const SETTINGS_REMOTE_FILE_BACKEND_CACHE: &str = "settings/doc/file-backend-cache";
+pub(crate) const SETTINGS_MONITORING_DASHBOARDS: &str = "settings/doc/monitoring-dashboards";
 const SETTINGS_MAIN_WINDOW_STATE: &str = "settings/window_state";
 const SETTINGS_DEVICE_WINDOW_MANIFEST: &str = "settings/window_states_v2";
 const LEGACY_TEXT_CLOUD_SYNC_STATE: &str = "cloud-sync-state";
@@ -188,6 +204,8 @@ pub enum StorageError {
     Crypto(#[from] CredentialCryptoError),
     #[error("encrypted credential material exists but master key is missing")]
     MissingMasterKey,
+    #[error("the connection catalog changed while the import was being confirmed")]
+    StaleImportPlan,
     #[error("portable encryption key is missing: {path}")]
     MissingPortableKey { path: PathBuf },
     #[error("failed to create portable encryption key {path}: {source}")]
@@ -878,6 +896,44 @@ impl ConnectionStore {
         Ok(())
     }
 
+    /// Patch the current record in place. The indexes are independent of the name,
+    /// and neither credentials nor unknown configuration fields need rewriting.
+    pub fn rename_connection(
+        &self,
+        id: &str,
+        expected: &str,
+        name: &str,
+    ) -> Result<(), StorageError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(StorageError::InvalidData("empty connection name".into()));
+        }
+        let txn = self.db.begin_write()?;
+        let key = entity_key(CONNECTION_PREFIX, id);
+        let mut value: serde_json::Value = {
+            let table = txn.open_table(CONNECTIONS_TABLE)?;
+            let raw = table.get(key.as_str())?.ok_or_else(|| {
+                StorageError::InvalidData("connection no longer available".into())
+            })?;
+            deserialize_json(raw.value())?
+        };
+        let current: SavedConnection = serde_json::from_value(value.clone())?;
+        if current.id != id || current.name != expected {
+            return Err(StorageError::InvalidData(
+                "connection changed during rename".into(),
+            ));
+        }
+        if expected == name {
+            return Ok(());
+        }
+        value["name"] = name.into();
+        value["updated_at_ms"] = current_time_ms().into();
+        cloud_sync_v4::record_change(&txn)?;
+        write_json_in_txn(&txn, CONNECTIONS_TABLE, &key, &value)?;
+        txn.commit()?;
+        Ok(())
+    }
+
     /// Persist a prepared batch in one transaction, including secrets, indexes and sync changes.
     /// No catalog-wide replacement is performed; unselected records are untouched.
     pub fn save_connections_atomic(
@@ -1268,6 +1324,12 @@ impl ConnectionStore {
             .map(serde_json::from_value::<std::collections::HashMap<String, bool>>)
             .transpose()?
             .unwrap_or_default();
+        // The policy serializes itself, so the stored name and the enum
+        // cannot drift apart.
+        let engine_policy = json_path(&value, &["terminal", "keyword_highlights_engine_policy"])
+            .cloned()
+            .and_then(|value| serde_json::from_value::<RegexEnginePolicy>(value).ok())
+            .unwrap_or_default();
         Ok(KeywordHighlightConfig {
             enabled: json_bool(&value, &["terminal", "keyword_highlights_enabled"], false),
             across_wrapped_lines: json_bool(
@@ -1276,6 +1338,7 @@ impl ConnectionStore {
                 false,
             ),
             builtin_rules,
+            engine_policy,
             rules,
         })
     }
@@ -1300,6 +1363,19 @@ impl ConnectionStore {
             &["terminal", "keyword_highlight_builtin_rules"],
             serde_json::to_value(&config.builtin_rules)?,
         );
+        // An older client sees a missing or future policy as Auto. Preserve
+        // either representation when only the rules were edited.
+        let path = &["terminal", "keyword_highlights_engine_policy"];
+        let current = json_path(&value, path)
+            .and_then(|raw| serde_json::from_value::<RegexEnginePolicy>(raw.clone()).ok())
+            .unwrap_or_default();
+        if current != config.engine_policy {
+            set_nested_json_value(
+                &mut value,
+                path,
+                serde_json::to_value(config.engine_policy)?,
+            );
+        }
         let rules = config
             .rules
             .iter()
@@ -1321,11 +1397,12 @@ impl ConnectionStore {
     ) -> Result<(KeywordHighlightConfig, KeywordHighlightImportResult), StorageError> {
         let imported = parse_keyword_highlight_import(raw)?;
         let mut config = self.load_keyword_highlights()?;
-        let result = merge_keyword_highlight_rules(&mut config.rules, imported);
+        let policy = config.engine_policy;
+        let result = merge_keyword_highlight_rules(&mut config.rules, imported, policy);
         if result.imported_rules == 0 && result.updated_rules == 0 {
-            return Err(StorageError::InvalidData(
-                "No valid highlight rules found in import file".to_string(),
-            ));
+            return Err(StorageError::InvalidData(keyword_highlight_import_error(
+                &result,
+            )));
         }
         let saved = self.save_keyword_highlights(&config)?;
         Ok((saved, result))
@@ -2673,6 +2750,8 @@ fn default_settings_value() -> serde_json::Value {
             "startup_restore": false,
             "startup_restore_window_layout": true,
             "minimize_to_tray": false,
+            "launch_at_login": false,
+            "quake_mode_hotkey": "",
             "confirm_on_close": true
         },
         "appearance": {

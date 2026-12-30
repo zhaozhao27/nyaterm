@@ -26,11 +26,31 @@ impl NyaTermApp {
 
     fn connection_chrome(&self) -> ConnectionChrome {
         let palette = self.theme_palette();
+        let viewport_width = self.shell.viewport_size().0;
+        let panel_width = match self.panel_side_for_item(crate::models::NavItem::Connections) {
+            Some(crate::models::PanelSide::Right) => {
+                let width = self.shell.right_panel_width().clamp(200., 720.);
+                if !cfg!(target_os = "macos") && viewport_width < 768. {
+                    width.min((viewport_width - 80.).max(120.))
+                } else {
+                    width
+                }
+            }
+            _ => {
+                let width = self.shell.left_panel_width().clamp(160., 720.);
+                if !cfg!(target_os = "macos") && viewport_width < 1024. {
+                    width.min((viewport_width - 80.).max(120.))
+                } else {
+                    width
+                }
+            }
+        };
         ConnectionChrome {
             metrics: self.effective_ui_metrics(),
             transparent_surface: self.shell_transparent_color(palette.surface),
             transparent_section_header: self.shell_transparent_color(palette.section_header),
             palette,
+            panel_width,
         }
     }
 
@@ -85,6 +105,7 @@ impl NyaTermApp {
             self.connection_state.import_report().cloned(),
             self.connection_chrome(),
         )
+        .with_rename(self.connection_state.sidebar_rename())
         .with_toolbar_layout(
             self.settings
                 .summary()
@@ -142,6 +163,7 @@ impl NyaTermApp {
                 .map(str::to_string),
             hovered_group: self.connection_state.list_hovered_group_id(),
             drop_target: self.connection_state.list_drop_target(),
+            rename: self.connection_state.sidebar_rename().cloned(),
             group_editor: self.connection_state.active_group_editor_draft(),
             group_editor_field: self.connection_state.group_editor_field(),
             search_field: self.connection_state.list_search_field(),

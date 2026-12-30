@@ -16,6 +16,7 @@ use gpui_kit::component::{
 use crate::NyaMenuItem;
 use crate::NyaScrollable;
 use crate::menu::style_nya_popup_menu;
+use crate::typography::UI_COMPACT_REMS;
 
 const KEY_CONTEXT: &str = "NyaAppMenuBar";
 
@@ -96,6 +97,10 @@ pub struct NyaAppMenuBar {
     /// The popup handle the bar last focused, held so it outlives the popup and
     /// stays resolvable while the bar decides whether the focus is still its own.
     owned_focus: Option<FocusHandle>,
+    /// Whether open menus are presented on the native overlay surface because a
+    /// native child window (a webview, a remote session) covers the workspace.
+    /// A menu left in the window scene would be hidden behind that child.
+    present_above_native: bool,
 }
 
 impl NyaAppMenuBar {
@@ -105,6 +110,7 @@ impl NyaAppMenuBar {
             selected_index: None,
             action_context: None,
             owned_focus: None,
+            present_above_native: false,
         });
         let entries = menus
             .into_iter()
@@ -127,6 +133,33 @@ impl NyaAppMenuBar {
                 menu.update(cx, |_, cx| cx.notify());
             }
         }
+    }
+
+    /// Presents open menus above a native child window instead of in the window
+    /// scene.
+    ///
+    /// Set from the surface that owns the workspace: while a webview or remote
+    /// session is up, a menu in the window scene can only be seen by hiding that
+    /// child, which blanks the whole page for a dropdown.
+    /// Whether open menus go to the native overlay surface.
+    pub fn presents_above_native(&self) -> bool {
+        self.present_above_native
+    }
+
+    pub fn set_present_above_native(&mut self, present: bool, cx: &mut Context<Self>) {
+        if self.present_above_native == present {
+            return;
+        }
+        self.present_above_native = present;
+        // An already-open menu has to move with the surface: it is one frame
+        // away from being painted behind the child it was opened over.
+        for entry in &self.menus {
+            let popup = entry.read(cx).popup_menu.clone();
+            if let Some(popup) = popup {
+                popup.update(cx, |popup, cx| popup.set_present_above_native(present, cx));
+            }
+        }
+        cx.notify();
     }
 
     /// Whether focus is still on the popup the bar opened, or on a submenu of it.
@@ -355,7 +388,11 @@ impl NyaAppMenuEntry {
         let bar = self.bar.clone();
         let index = self.index;
         let min_width = self.menu.min_width;
+        let present_above_native = self.bar.read(cx).present_above_native;
         let popup = PopupMenu::build(window, cx, |menu, window, cx| {
+            // Before the items: submenus are built by `append_to` and inherit
+            // the presentation of the menu that owns them.
+            let menu = menu.present_above_native(present_above_native);
             let menu = style_nya_popup_menu(menu, min_width, None, window, cx);
             items
                 .iter()
@@ -393,10 +430,19 @@ impl Render for NyaAppMenuEntry {
             .child(
                 Button::new("menu")
                     .small()
+                    .px_2()
                     .py_0p5()
                     .compact()
                     .ghost()
-                    .label(label)
+                    .h(gpui::rems(1.75))
+                    .accessibility_label(label.clone())
+                    // Button sets a size on its inner label container, overriding the root.
+                    .child(
+                        div()
+                            .debug_selector(|| "title-menu-label".into())
+                            .text_size(UI_COMPACT_REMS)
+                            .child(label),
+                    )
                     .selected(is_selected)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -440,15 +486,19 @@ impl Render for NyaAppMenuEntry {
             })
             .on_hover(cx.listener(Self::handle_hover))
             .when_some(popup, |this, popup| {
-                this.child(
-                    deferred(
-                        anchored()
-                            .anchor(Anchor::TopLeft)
-                            .snap_to_window_with_margin(px(8.))
-                            .child(div().size_full().occlude().top_1().child(popup)),
-                    )
-                    .with_priority(MENU_POPUP_PRIORITY),
-                )
+                // Only the menu itself may join the overlay: the full-window
+                // layer around it is what catches presses outside the menu, and
+                // as an overlay region it would cover - and block - the whole
+                // page the menu is supposed to sit on.
+                let layer = anchored()
+                    .anchor(Anchor::TopLeft)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(div().size_full().occlude().top_1().child(popup))
+                    .into_any_element();
+                // The overlay scope belongs inside the deferred layer: a
+                // submenu is deferred again from here, and a layer wrapped from
+                // outside would leave that draw in the window scene.
+                this.child(deferred(layer).with_priority(MENU_POPUP_PRIORITY))
             })
     }
 }
@@ -542,11 +592,120 @@ mod tests {
     }
 
     #[gpui::test]
+    fn menu_and_form_layouts_follow_the_window_font(cx: &mut TestAppContext) {
+        use crate::presentation::forms::settings_form_row_body;
+        use crate::sizing::{UiMetrics, publish_window_metrics};
+        use crate::{
+            NyaSelect, NyaSelectOption, NyaSelectState, apply_component_theme, theme_palette,
+        };
+
+        struct Fixture {
+            bar: Entity<NyaAppMenuBar>,
+            select: Entity<NyaSelectState>,
+        }
+        impl Render for Fixture {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let metrics =
+                    UiMetrics::default().with_ui_font_size(f32::from(window.rem_size()) as u16);
+                publish_window_metrics(window, metrics, cx);
+                let select = div()
+                    .debug_selector(|| "font-select".into())
+                    .w(px(240.))
+                    .h(px(metrics.form_control_height()))
+                    .child(NyaSelect::new(&self.select));
+                div()
+                    .w(px(640.))
+                    .flex()
+                    .flex_col()
+                    .child(self.bar.clone())
+                    .child(settings_form_row_body(
+                        theme_palette("github-light"),
+                        "Font".into(),
+                        None,
+                        select.into_any_element(),
+                        240.,
+                    ))
+            }
+        }
+        cx.update(gpui_kit::init);
+        let (root, ref mut cx) = cx.add_window_view(|_, cx| Fixture {
+            bar: NyaAppMenuBar::new(
+                [NyaAppMenu::new(
+                    "file",
+                    |_| "File".into(),
+                    |_, _| vec![NyaMenuItem::action("Open").shortcut("Ctrl+O")],
+                )],
+                cx,
+            ),
+            select: cx.new(|cx| {
+                NyaSelectState::new(
+                    cx,
+                    vec![NyaSelectOption::new("font", "Font").subtitle("Regular")],
+                    Some("font".into()),
+                )
+            }),
+        });
+        let bar = root.read_with(cx, |root, _| root.bar.clone());
+        let entry = bar.read_with(cx, |bar, _| bar.menus[0].clone());
+        for size in [12, 14, 16, 18, 20, 24] {
+            let rem = px(size as f32);
+            let metrics = UiMetrics::default().with_ui_font_size(size);
+            cx.update(|window, cx| {
+                apply_component_theme(
+                    theme_palette("github-light"),
+                    gpui::font("Microsoft YaHei UI"),
+                    rem,
+                    cx,
+                );
+                window.set_rem_size(rem);
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            let trigger = cx.debug_bounds("title-menu-label").unwrap().size.height;
+            let label = cx.debug_bounds("settings-form-label").unwrap().size.height;
+            let control = cx.debug_bounds("font-select").unwrap().size.height;
+            // GPUI rounds both edges independently when snapping to device pixels.
+            assert!(
+                (f32::from(trigger) - metrics.menu_font_size() * 1.25).abs() <= 1.,
+                "{size}: {trigger:?}"
+            );
+            assert!(
+                (f32::from(label) - size as f32 * 0.875 * 1.5).abs() <= 1.,
+                "{size}: {label:?}"
+            );
+            let selected = cx
+                .debug_bounds("nya-select-current-label")
+                .unwrap()
+                .size
+                .height;
+            assert!(
+                f32::from(selected - label).abs() <= 1.,
+                "{size}: {selected:?} vs {label:?}"
+            );
+            entry.update_in(cx, |entry, window, cx| entry.toggle(window, cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let popup = cx
+                .debug_bounds("nya-menu-action-label")
+                .unwrap()
+                .size
+                .height;
+            assert!(
+                (f32::from(popup) - metrics.menu_font_size() * 1.5).abs() <= 1.,
+                "{size}: {popup:?}"
+            );
+            entry.update_in(cx, |entry, window, cx| entry.toggle(window, cx));
+            assert!(trigger < px(metrics.menu_row_height()));
+            assert!(label < control);
+            assert_eq!(control, px(metrics.form_control_height()));
+        }
+    }
+
+    #[gpui::test]
     fn click_toggle_and_hover_switch_build_only_the_active_menu(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let first_builds = Rc::new(Cell::new(0));
         let second_builds = Rc::new(Cell::new(0));
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let first_builds = first_builds.clone();
             let second_builds = second_builds.clone();
             move |window, cx| {
@@ -569,6 +728,7 @@ mod tests {
         let second = bar.read_with(cx, |bar, _| bar.menus[1].clone());
 
         first.update_in(cx, |entry, window, cx| entry.toggle(window, cx));
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| assert!(crate::nya_popup_menu_is_active(window, cx)));
         assert_eq!(bar.read_with(cx, |bar, _| bar.selected_index), Some(0));
         assert_eq!(first_builds.get(), 1);
@@ -584,9 +744,53 @@ mod tests {
 
         second.update_in(cx, |entry, window, cx| entry.toggle(window, cx));
         assert_eq!(bar.read_with(cx, |bar, _| bar.selected_index), None);
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| assert!(!crate::nya_popup_menu_is_active(window, cx)));
         second.update_in(cx, |entry, window, cx| entry.toggle(window, cx));
         assert_eq!(second_builds.get(), 2);
+    }
+
+    #[gpui::test]
+    fn a_cached_menu_follows_the_surface_it_moves_to(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, ref mut cx) = cx.add_window_view(move |window, cx| {
+            let original_focus = cx.focus_handle();
+            original_focus.focus(window, cx);
+            MenuBarFixture {
+                bar: NyaAppMenuBar::new([menu("file", Rc::new(Cell::new(0)), true)], cx),
+                original_focus,
+            }
+        });
+        let bar = root.read_with(cx, |root, _| root.bar.clone());
+        let first = bar.read_with(cx, |bar, _| bar.menus[0].clone());
+
+        first.update_in(cx, |entry, window, cx| entry.toggle(window, cx));
+        draw(cx);
+        cx.update(|window, cx| {
+            assert!(crate::nya_popup_menu_is_active(window, cx));
+            // Built while the workspace was still painted in the window scene.
+            assert!(crate::nya_popup_obscures_native_surface(window, cx));
+        });
+        let popup = first
+            .read_with(cx, |entry, _| entry.popup_menu.clone())
+            .expect("the open menu is cached on its entry");
+        assert!(!popup.read_with(cx, |popup, _| popup.presents_above_native()));
+
+        // A native child surface comes up while the menu is open. The bar moves
+        // the menu it already built, so the cached entity has to follow: a value
+        // sampled when it was first built would keep the page hidden forever.
+        bar.update_in(cx, |bar, _, cx| bar.set_present_above_native(true, cx));
+        draw(cx);
+        assert!(popup.read_with(cx, |popup, _| popup.presents_above_native()));
+        cx.update(|window, cx| {
+            assert!(crate::nya_popup_menu_is_active(window, cx));
+            assert!(!crate::nya_popup_obscures_native_surface(window, cx));
+        });
+
+        // With the last native surface gone the menu belongs to the window again.
+        bar.update_in(cx, |bar, _, cx| bar.set_present_above_native(false, cx));
+        draw(cx);
+        cx.update(|window, cx| assert!(crate::nya_popup_obscures_native_surface(window, cx)));
     }
 
     #[gpui::test]
@@ -594,7 +798,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.update(gpui_kit::init);
-        let (root, cx) = cx.add_window_view(move |window, cx| {
+        let (root, ref mut cx) = cx.add_window_view(move |window, cx| {
             let original_focus = cx.focus_handle();
             original_focus.focus(window, cx);
             MenuBarFixture {
@@ -613,7 +817,6 @@ mod tests {
         });
         bar.update_in(cx, |bar, window, cx| bar.activate_menu(0, window, cx));
 
-        let cx: &mut VisualTestContext = cx;
         draw(cx);
         cx.simulate_keystrokes("right");
         draw(cx);
@@ -640,7 +843,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let label = Rc::new(RefCell::new("File"));
         let item_label = Rc::new(RefCell::new("Open"));
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let label = label.clone();
             let item_label = item_label.clone();
             move |window, cx| {
@@ -685,7 +888,7 @@ mod tests {
     fn reopening_refreshes_item_presentation_state(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let enabled = Rc::new(Cell::new(false));
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let enabled = enabled.clone();
             move |window, cx| {
                 let original_focus = cx.focus_handle();
@@ -753,7 +956,7 @@ mod tests {
     fn dismiss_and_item_execution_close_the_bar_and_restore_focus(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let invoked = Rc::new(Cell::new(false));
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let invoked = invoked.clone();
             move |window, cx| {
                 let original_focus = cx.focus_handle();
@@ -783,7 +986,6 @@ mod tests {
         let entry = bar.read_with(cx, |bar, _| bar.menus[0].clone());
 
         entry.update_in(cx, |entry, window, cx| entry.toggle(window, cx));
-        let cx: &mut VisualTestContext = cx;
         draw(cx);
         let popup = entry.read_with(cx, |entry, _| entry.popup_menu.clone().unwrap());
         popup.update(cx, |_, cx| cx.emit(DismissEvent));
@@ -808,7 +1010,7 @@ mod tests {
     fn an_open_menu_owns_the_pointer_over_the_deferred_resize_handles(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let divider_hovered = Rc::new(Cell::new(false));
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let divider_hovered = divider_hovered.clone();
             move |window, cx| {
                 let original_focus = cx.focus_handle();
@@ -833,7 +1035,6 @@ mod tests {
             }
         });
         let bar = root.read_with(cx, |root, _| root.bar.clone());
-        let cx: &mut VisualTestContext = cx;
         draw(cx);
 
         let bar_bounds = cx.debug_bounds("MENU_BAR").expect("menu bar bounds");
@@ -887,7 +1088,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let captured: Rc<RefCell<Option<Entity<MenuBarFixture>>>> = Rc::new(RefCell::new(None));
         let capture = captured.clone();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
+        let (_, ref mut cx) = cx.add_window_view(move |window, cx| {
             let content = cx.new(|cx| {
                 let original_focus = cx.focus_handle();
                 original_focus.focus(window, cx);
@@ -922,7 +1123,6 @@ mod tests {
         let entry = bar.read_with(cx, |bar, _| bar.menus[0].clone());
 
         entry.update_in(cx, |entry, window, cx| entry.toggle(window, cx));
-        let cx: &mut VisualTestContext = cx;
         draw(cx);
         cx.simulate_keystrokes("down enter");
         cx.run_until_parked();

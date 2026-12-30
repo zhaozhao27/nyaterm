@@ -54,6 +54,7 @@ const config: Config = {
   ],
 
   plugins: [
+    './src/plugins/changelog/index.ts',
     [
       "./src/plugins/umami/index.ts",
       {
@@ -94,20 +95,32 @@ const config: Config = {
           to: '/#features',
           position: 'left',
           label: '功能',
-          className: 'navbar__center-link navbar__center-link--features',
+          className: 'navbar__center-link',
           activeBaseRegex: 'a^',
         },
         {
           to: '/docs/',
           position: 'left',
           label: '文档',
-          className: 'navbar__center-link navbar__center-link--docs',
+          className: 'navbar__center-link',
+        },
+        {
+          to: '/plugins',
+          position: 'left',
+          label: '插件',
+          className: 'navbar__center-link',
+        },
+        {
+          to: '/download',
+          position: 'left',
+          label: '下载',
+          className: 'navbar__center-link',
         },
         {
           to: '/changelog',
           position: 'left',
           label: '日志',
-          className: 'navbar__center-link navbar__center-link--changelog',
+          className: 'navbar__center-link',
         },
         {
           type: 'localeDropdown',
@@ -124,6 +137,27 @@ const config: Config = {
       style: 'dark',
       links: [
         {
+          title: '产品',
+          items: [
+            {
+              label: '下载',
+              to: '/download',
+            },
+            {
+              label: '插件',
+              to: '/plugins',
+            },
+            {
+              label: '更新日志',
+              to: '/changelog',
+            },
+            {
+              label: '赞助',
+              to: '/docs/sponsor',
+            },
+          ],
+        },
+        {
           title: '文档',
           items: [
             {
@@ -134,23 +168,18 @@ const config: Config = {
               label: '使用指南',
               to: '/docs/guide/ssh-connection',
             },
-          ],
-        },
-        {
-          title: '开发',
-          items: [
             {
-              label: '架构说明',
-              to: '/docs/development/architecture',
+              label: '2.0 迁移指南',
+              to: '/docs/getting-started/migration-v2',
             },
             {
-              label: '贡献指南',
-              to: '/docs/development/contributing',
+              label: '常见问题',
+              to: '/docs/faq',
             },
           ],
         },
         {
-          title: '更多',
+          title: '开发与社区',
           items: [
             {
               label: 'GitHub',
@@ -160,6 +189,14 @@ const config: Config = {
               label: '问题反馈',
               href: 'https://github.com/nyakang/nyaterm/issues',
             },
+            {
+              label: '贡献指南',
+              to: '/docs/development/contributing',
+            },
+            {
+              label: '架构说明',
+              to: '/docs/development/architecture',
+            },
           ],
         },
       ],
@@ -167,7 +204,10 @@ const config: Config = {
     },
     prism: {
       theme: prismThemes.github,
-      darkTheme: prismThemes.dracula,
+      darkTheme: {
+        ...prismThemes.oneDark,
+        plain: {...prismThemes.oneDark.plain, backgroundColor: '#171c24'},
+      },
       additionalLanguages: ['rust', 'toml', 'bash', 'json'],
     },
   } satisfies Preset.ThemeConfig,

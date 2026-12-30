@@ -3,7 +3,8 @@ use rust_i18n::t;
 
 use crate::window_chrome::WindowChrome;
 use gpui::{
-    Context, IntoElement, MouseButton, Window, WindowControlArea, div, prelude::*, px, rgb, svg,
+    Context, IntoElement, MouseButton, Window, WindowControlArea, div, prelude::*, px, rgb, rgba,
+    svg,
 };
 use nyaterm_transport::SessionKind;
 use nyaterm_ui::NyaDropdownMenu;
@@ -137,7 +138,7 @@ impl NyaTermApp {
             .items_center()
             .justify_between()
             .border_b_1()
-            .border_color(rgb(palette.border))
+            .border_color(rgba(palette.hairline_border_rgba()))
             .bg(self.shell_surface_color(palette.surface))
             .child(
                 div()
@@ -166,7 +167,7 @@ impl NyaTermApp {
                                 .gap_2()
                                 .mr_2()
                                 .debug_selector(|| "workspace-title-logo".into())
-                                .child(logo_mark(palette)),
+                                .child(logo_mark(palette, &self.settings.summary().app_icon_color)),
                         )
                     })
                     .when(narrow_left && !focus, |this| {
@@ -439,7 +440,7 @@ impl NyaTermApp {
                         .flex_col()
                         .gap(px(2.))
                         .font_family("monospace")
-                        .text_size(px(10.))
+                        .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                         .child(
                             div()
                                 .flex()
@@ -534,7 +535,7 @@ impl NyaTermApp {
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(11.))
+                        .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(match hardware.mode {
                             HeaderStatusMode::Gpu => "GPU",
@@ -627,6 +628,13 @@ impl NyaTermApp {
                 }
                 WorkspaceTabId::Settings => {
                     Some(("icons/settings.svg", t!("settings.title").to_string()))
+                }
+                WorkspaceTabId::Assets => Some((
+                    crate::features::assets::ASSETS_TAB_ICON,
+                    t!("assets.title").to_string(),
+                )),
+                WorkspaceTabId::Monitoring => {
+                    Some(("icons/resources.svg", t!("monitoring.title").to_string()))
                 }
                 WorkspaceTabId::Browser(id) => Some((
                     crate::features::browser::BROWSER_TAB_ICON,
@@ -1404,6 +1412,7 @@ mod tests {
             ("ko", "2026-07-27 09:05 월"),
             ("fr", "lun. 2026-07-27 09:05"),
             ("pt-BR", "seg., 2026-07-27 09:05"),
+            ("ru", "Пн, 2026-07-27 09:05"),
         ] {
             assert_eq!(
                 format_header_datetime(datetime, locale),
@@ -1415,7 +1424,10 @@ mod tests {
 
     #[test]
     fn localizes_every_weekday_without_falling_back() {
-        for locale in ["en", "zh-CN", "zh-TW", "ja", "ko", "fr", "pt-BR"] {
+        for locale in nyaterm_i18n::available_locales()
+            .iter()
+            .map(|id| id.as_ref())
+        {
             for weekday in [
                 time::Weekday::Monday,
                 time::Weekday::Tuesday,

@@ -295,16 +295,12 @@ impl SessionManager {
             .map_err(SessionError::Worker)
     }
 
-    /// Allocate an independent event consumer. Sessions are invisible to the
-    /// consumer until explicitly assigned, which lets multiple desktop
-    /// workspaces share one transport manager without stealing each other's
-    /// output.
-    /// Place an in-process presentation fence after all output already queued.
-    pub fn enqueue_output_boundary(&self, session_id: &str, token: &str) {
-        self.event_queue.push(SessionEvent::OutputBoundary {
-            session_id: session_id.into(),
-            token: token.into(),
-        });
+    /// Try to place an in-process presentation fence after queued output.
+    /// Returns false while another producer owns the queue turn or the session
+    /// cannot accept events. Callers that hold the bridge transfer gate should
+    /// retry after releasing it so the consumer can make progress.
+    pub fn enqueue_output_boundary(&self, session_id: &str, token: &str) -> bool {
+        self.event_queue.try_push_output_boundary(session_id, token)
     }
 
     pub fn enqueue_output_boundary_cancellable(
@@ -317,6 +313,10 @@ impl SessionManager {
             .push_output_boundary_cancellable(session_id, token, cancelled)
     }
 
+    /// Allocate an independent event consumer. Sessions are invisible to the
+    /// consumer until explicitly assigned, which lets multiple desktop
+    /// workspaces share one transport manager without stealing each other's
+    /// output.
     pub fn register_event_consumer(&self) -> SessionEventConsumerId {
         SessionEventConsumerId(self.next_event_consumer_id.fetch_add(1, Ordering::Relaxed))
     }
@@ -499,10 +499,18 @@ impl SessionManager {
             .master
             .take_cancellable_writer()
             .map_err(SessionError::TakeWriter)?;
-        let mut child = pair
-            .slave
-            .spawn_command(command)
-            .map_err(SessionError::Spawn)?;
+        let mut child = pair.slave.spawn_command(command).map_err(|error| {
+            // PTY backends can include the entire command line in an error.
+            // Keep the OS error when available without exposing arguments.
+            let cause = error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error)
+                .map(std::io::Error::from_raw_os_error);
+            SessionError::Spawn(match cause {
+                Some(cause) => cause.into(),
+                None => anyhow::anyhow!("could not start the configured shell"),
+            })
+        })?;
         drop(pair.slave);
 
         let info = SessionInfo {
@@ -1436,6 +1444,20 @@ impl SessionManager {
     ) -> bool {
         self.event_queue
             .wait_for_events_for_consumer(consumer_id, timeout)
+    }
+
+    /// Wait without consuming events. Returns false on shutdown or cancellation.
+    /// After setting the flag, call `wake_event_consumers` before joining the consumer.
+    pub fn wait_for_events_until_cancelled(
+        &self,
+        consumer_id: SessionEventConsumerId,
+        cancelled: &AtomicBool,
+    ) -> bool {
+        self.event_queue.wait_until_ready(consumer_id, cancelled)
+    }
+
+    pub fn wake_event_consumers(&self) {
+        self.event_queue.wake_consumers();
     }
 
     pub fn drain_events_blocking_for_consumer_with_output_budget(

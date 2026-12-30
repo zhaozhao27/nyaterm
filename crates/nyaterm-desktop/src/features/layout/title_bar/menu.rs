@@ -132,6 +132,12 @@ impl NyaTermApp {
             TitleMenuCommand::OpenFileManager => {
                 self.open_file_manager_tab(None, cx);
             }
+            TitleMenuCommand::OpenAssets => {
+                self.open_assets_workspace_tab(cx);
+            }
+            TitleMenuCommand::OpenMonitoring => {
+                self.open_monitoring_workspace_tab(cx);
+            }
             TitleMenuCommand::NewWindow => {
                 cx.emit(crate::features::AppLifecycleEvent::NewWindowRequested)
             }
@@ -139,13 +145,17 @@ impl NyaTermApp {
                 self.prepare_title_menu(cx);
                 self.open_connection_editor(None, None, false, window, cx);
             }
+            TitleMenuCommand::TemporaryConnection => {
+                self.prepare_title_menu(cx);
+                self.open_temporary_ssh_link_dialog(window, cx);
+            }
             TitleMenuCommand::DefaultSessionSettings => {
                 self.prepare_title_menu(cx);
                 self.open_default_session_settings(window, cx);
             }
             TitleMenuCommand::ImportConfig => {
                 window.close_nya_dialog(cx);
-                self.open_connection_import_dialog(window, cx);
+                self.open_session_import_wizard(window, cx);
             }
             TitleMenuCommand::ExportConfig => {
                 window.close_nya_dialog(cx);
@@ -330,12 +340,22 @@ impl NyaTermApp {
                 .icon("icons/conn/add.svg")
                 .shortcut(self.display_shortcut_for("tab.newSession", "Ctrl+Shift+T"))
                 .command(TitleMenuCommand::NewSession),
+            TitleMenuDefinition::action(t!("temporarySsh.title"))
+                .icon("icons/conn/connect.svg")
+                .shortcut(self.display_shortcut_for("tab.temporarySshLink", "Ctrl+Alt+N"))
+                .command(TitleMenuCommand::TemporaryConnection),
             TitleMenuDefinition::action(t!("menu.defaultSessionSettings"))
                 .icon("icons/settings.svg")
                 .command(TitleMenuCommand::DefaultSessionSettings),
             TitleMenuDefinition::action(t!("fileManager.tabTitle"))
                 .icon("icons/file-manager.svg")
                 .command(TitleMenuCommand::OpenFileManager),
+            TitleMenuDefinition::action(t!("menu.assets"))
+                .icon(crate::features::assets::ASSETS_TAB_ICON)
+                .command(TitleMenuCommand::OpenAssets),
+            TitleMenuDefinition::action(t!("monitoring.title"))
+                .icon("icons/resources.svg")
+                .command(TitleMenuCommand::OpenMonitoring),
             TitleMenuDefinition::separator(),
             TitleMenuDefinition::action(t!("settings.importConfig"))
                 .icon("icons/import.svg")
@@ -1077,6 +1097,67 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn file_menu_lists_temporary_connection_after_new_session_and_opens_dialog() {
+        let mut cx = TestAppContext::single();
+        let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let app = menu_app(&mut cx);
+        cx.read_entity(&app, |app, cx| {
+            let items = app.title_file_menu_items(cx);
+            let position = |command: &TitleMenuCommand| {
+                items
+                    .iter()
+                    .position(|item| {
+                        matches!(&item.kind, TitleMenuKind::Action(Some(candidate)) if candidate == command)
+                    })
+                    .expect("file menu command")
+            };
+            let new_session = position(&TitleMenuCommand::NewSession);
+            let temporary = position(&TitleMenuCommand::TemporaryConnection);
+            assert_eq!(temporary, new_session + 1);
+            assert_eq!(
+                position(&TitleMenuCommand::DefaultSessionSettings),
+                temporary + 1
+            );
+            let item = &items[temporary];
+            assert_eq!(
+                item.label.as_ref(),
+                rust_i18n::t!("temporarySsh.title").as_ref()
+            );
+            assert_eq!(item.shortcut.as_deref(), Some("Ctrl+Alt+N"));
+            assert!(!item.disabled);
+            assert!(app.title_menu_command_enabled(&TitleMenuCommand::TemporaryConnection, cx));
+        });
+        // The dialog entry renders through the gpui-kit component root, so
+        // use a nyaterm_ui::nya_root window like the dialog tests do.
+        use gpui::Styled as _;
+        struct TemporaryDialogHost;
+        impl gpui::Render for TemporaryDialogHost {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::div().size_full()
+            }
+        }
+        cx.update(nyaterm_ui::init_components);
+        app.update(&mut cx, |app, cx| app.sync_component_theme(cx));
+        let host = cx.new(|_| TemporaryDialogHost);
+        let (_, ref mut vcx) =
+            cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(host.clone(), window, cx));
+        vcx.update(|window, cx| {
+            window.activate_window();
+            let _ = window.draw(cx);
+        });
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.execute_title_menu_command(&TitleMenuCommand::TemporaryConnection, window, cx);
+                assert_eq!(app.shell.status(), "temporary link opened");
+            });
+        });
+    }
+
     fn unique_test_dir() -> PathBuf {
         // A uuid rather than a clock reading: these tests run in parallel and
         // Windows' ~15ms clock granularity lets a nanosecond timestamp repeat,
@@ -1140,8 +1221,12 @@ mod tests {
                 }),
             });
         });
-        let check_labels = ["en", "zh-CN", "zh-TW", "ja", "ko", "fr", "pt-BR"]
-            .map(|locale| rust_i18n::t!("menu.checkForUpdates", locale = locale).to_string());
+        let check_labels = nyaterm_i18n::available_locales()
+            .iter()
+            .map(|locale| {
+                rust_i18n::t!("menu.checkForUpdates", locale = locale.as_ref()).to_string()
+            })
+            .collect::<Vec<_>>();
         let (item, color) = cx.update_entity(&app, |app, cx| {
             let item = app
                 .title_menu_items_for_test(TitleMenu::Help, cx)
@@ -1167,8 +1252,12 @@ mod tests {
                 return;
             }
         };
-        let statuses = ["en", "zh-CN", "zh-TW", "ja", "ko", "fr", "pt-BR"]
-            .map(|locale| rust_i18n::t!("updater.hasNewVersion", locale = locale).to_string());
+        let statuses = nyaterm_i18n::available_locales()
+            .iter()
+            .map(|locale| {
+                rust_i18n::t!("updater.hasNewVersion", locale = locale.as_ref()).to_string()
+            })
+            .collect::<Vec<_>>();
         assert!(check_labels.iter().any(|label| label == item.test_label()));
         assert_eq!(
             item.test_presentation().1.as_deref(),
@@ -1193,6 +1282,37 @@ mod tests {
             });
             assert_eq!(has_update_command, expected);
         }
+    }
+
+    #[test]
+    fn title_file_menu_gives_assets_and_monitoring_distinct_icons() {
+        let mut cx = TestAppContext::single();
+        let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let app = menu_app(&mut cx);
+        let (assets_icon, monitoring_icon) = cx.update_entity(&app, |app, cx| {
+            let items = app.title_menu_definitions(TitleMenu::File, cx);
+            let mut icon_for = |command: TitleMenuCommand| {
+                items
+                    .iter()
+                    .find(|item| item.kind == TitleMenuKind::Action(Some(command.clone())))
+                    .expect("file menu entry")
+                    .clone()
+                    .into_window_item(cx)
+                    .test_presentation()
+                    .1
+            };
+            (
+                icon_for(TitleMenuCommand::OpenAssets),
+                icon_for(TitleMenuCommand::OpenMonitoring),
+            )
+        });
+
+        assert_eq!(
+            assets_icon.as_deref(),
+            Some(crate::features::assets::ASSETS_TAB_ICON)
+        );
+        assert_eq!(monitoring_icon.as_deref(), Some("icons/resources.svg"));
+        assert_ne!(assets_icon, monitoring_icon);
     }
 
     #[test]

@@ -3,6 +3,7 @@ use nyaterm_core::{TranslationSettings, baidu_translate_signature, youdao_transl
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 use std::time::Duration;
 
@@ -16,6 +17,13 @@ struct Request {
 fn serve(
     responses: Vec<(u16, &'static str)>,
 ) -> (TranslationEndpoints, thread::JoinHandle<Vec<Request>>) {
+    serve_with_read_signal(responses, None)
+}
+
+fn serve_with_read_signal(
+    responses: Vec<(u16, &'static str)>,
+    read_signal: Option<SyncSender<()>>,
+) -> (TranslationEndpoints, thread::JoinHandle<Vec<Request>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoints = TranslationEndpoints {
         root: Some(format!("http://{}", listener.local_addr().unwrap())),
@@ -23,6 +31,7 @@ fn serve(
     // A missed dispatch must fail the fixture rather than leave a test hanging.
     listener.set_nonblocking(true).unwrap();
     let worker = thread::spawn(move || {
+        let mut read_signal = read_signal;
         let mut requests = Vec::new();
         for (status, body) in responses {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -50,6 +59,9 @@ fn serve(
                 let count = stream.read(&mut buffer).unwrap();
                 assert!(count > 0, "request ended before its headers");
                 raw.extend_from_slice(&buffer[..count]);
+                if let Some(signal) = read_signal.take() {
+                    signal.send(()).unwrap();
+                }
                 if let Some(end) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
                     break end + 4;
                 }
@@ -79,12 +91,28 @@ fn serve(
                 headers,
                 body: String::from_utf8(raw[header_end..header_end + size].to_vec()).unwrap(),
             };
-            write!(stream, "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
             requests.push(request);
         }
         requests
     });
     (endpoints, worker)
+}
+
+fn serve_fragmented(
+    responses: Vec<(u16, &'static str)>,
+) -> (
+    TranslationEndpoints,
+    thread::JoinHandle<Vec<Request>>,
+    Receiver<()>,
+) {
+    let (signal, received) = mpsc::sync_channel(1);
+    let (endpoints, worker) = serve_with_read_signal(responses, Some(signal));
+    (endpoints, worker, received)
 }
 
 fn settings() -> TranslationSettings {
@@ -102,7 +130,7 @@ fn settings() -> TranslationSettings {
 
 #[test]
 fn fixture_waits_for_delayed_headers_and_fragmented_request_body() {
-    let (endpoints, worker) = serve(vec![(200, "ok")]);
+    let (endpoints, worker, first_read) = serve_fragmented(vec![(200, "ok")]);
     let address = endpoints
         .root
         .as_deref()
@@ -113,16 +141,16 @@ fn fixture_waits_for_delayed_headers_and_fragmented_request_body() {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    thread::sleep(Duration::from_millis(50));
-    let headers = stream
-        .write_all(b"POST /fixture HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhe");
-    thread::sleep(Duration::from_millis(50));
-    let body = stream.write_all(b"llo");
+    stream
+        .write_all(b"POST /fixture HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhe")
+        .unwrap();
+    first_read
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fixture did not consume the first request fragment");
+    stream.write_all(b"llo").unwrap();
     let mut response = String::new();
     let received = stream.read_to_string(&mut response);
     let requests = worker.join().unwrap();
-    headers.unwrap();
-    body.unwrap();
     received.unwrap();
     assert_eq!(requests[0].method, "POST");
     assert_eq!(requests[0].path, "/fixture");
@@ -131,48 +159,48 @@ fn fixture_waits_for_delayed_headers_and_fragmented_request_body() {
 }
 
 #[test]
-fn google_dispatch_preserves_text_query_and_legacy_language_mapping() {
-    let (endpoints, worker) = serve(vec![(
-        200,
-        r#"{"sentences":[{"trans":"译文"}],"src":"en"}"#,
-    )]);
+fn google_dispatch_uses_chrome_translator_endpoint() {
+    let (endpoints, worker) = serve(vec![(200, r#"[["译文","en"]]"#)]);
     let result =
         translate_using("google", " hello & world ", "zh", &settings(), &endpoints).unwrap();
     assert_eq!(result.original, "hello & world");
     assert_eq!(result.translated, "译文");
     let requests = worker.join().unwrap();
-    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].method, "POST");
     let url = url::Url::parse(&format!("http://fixture{}", requests[0].path)).unwrap();
-    assert!(
-        url.query_pairs()
-            .any(|(key, value)| key == "q" && value == "hello & world")
-    );
+    assert!(url.query_pairs().all(|(key, _)| key != "q"));
     assert!(
         url.query_pairs()
             .any(|(key, value)| key == "tl" && value == "zh-CN")
     );
+    assert!(
+        url.query_pairs()
+            .any(|(key, value)| key == "client" && value == "dict-chrome-ex")
+    );
+    let form = url::form_urlencoded::parse(requests[0].body.as_bytes())
+        .into_owned()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(form.get("q").map(String::as_str), Some("hello & world"));
 }
 
 #[test]
-fn microsoft_auth_token_is_used_for_the_following_translation_request() {
-    let (endpoints, worker) = serve(vec![
-        (200, " fixture-token "),
-        (
-            200,
-            r#"[{"detectedLanguage":{"language":"en"},"translations":[{"text":"译文"}]}]"#,
-        ),
-    ]);
+fn microsoft_edge_translator_uses_batch_request() {
+    let (endpoints, worker) = serve(vec![(
+        200,
+        r#"[{"detectedLanguage":{"language":"en"},"translations":[{"text":"译文"}]}]"#,
+    )]);
     let result = translate_using("microsoft", "hello", "zh", &settings(), &endpoints).unwrap();
     assert_eq!(result.provider, "microsoft");
     let requests = worker.join().unwrap();
-    assert_eq!(requests[0].path, "/microsoft-auth");
-    assert_eq!(
-        requests[1].headers.get("authorization").unwrap(),
-        "Bearer fixture-token"
+    let url = url::Url::parse(&format!("http://fixture{}", requests[0].path)).unwrap();
+    assert_eq!(url.path(), "/microsoft");
+    assert!(
+        url.query_pairs()
+            .any(|(key, value)| key == "to" && value == "zh-Hans")
     );
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&requests[1].body).unwrap(),
-        serde_json::json!([{ "Text": "hello" }])
+        serde_json::from_str::<serde_json::Value>(&requests[0].body).unwrap(),
+        serde_json::json!(["hello"])
     );
 }
 
@@ -244,6 +272,18 @@ fn rejected_http_status_and_malformed_payload_are_returned_to_the_caller() {
         assert!(translate_using("google", "hello", "zh", &settings(), &endpoints).is_err());
         worker.join().unwrap();
     }
+}
+
+#[test]
+fn oversized_provider_response_is_rejected_before_parsing() {
+    let body: &'static str = Box::leak(
+        "x".repeat(super::MAX_TRANSLATION_RESPONSE_BYTES as usize + 1)
+            .into_boxed_str(),
+    );
+    let (endpoints, worker) = serve(vec![(200, body)]);
+    let error = translate_using("google", "hello", "zh", &settings(), &endpoints).unwrap_err();
+    assert_eq!(error, "translation response is too large");
+    worker.join().unwrap();
 }
 
 #[test]

@@ -409,7 +409,10 @@ impl NyaTermApp {
             .then(|| reconnect_session_id.clone().unwrap_or_else(uuid));
         let multiplex_key = matches!(
             launch_config,
-            SessionLaunchConfig::Ssh(_) | SessionLaunchConfig::Mosh(_) | SessionLaunchConfig::Et(_)
+            SessionLaunchConfig::Ssh(_)
+                | SessionLaunchConfig::Sftp(_)
+                | SessionLaunchConfig::Mosh(_)
+                | SessionLaunchConfig::Et(_)
         )
         .then(|| format!("ssh-session:{}", uuid()));
         let request_id = self.register_pending_session_start(
@@ -453,6 +456,9 @@ impl NyaTermApp {
         if let SessionLaunchConfig::Ssh(config) = &mut launch_config {
             config.bind_attempt(attempt.clone());
         }
+        if let SessionLaunchConfig::Sftp(config) = &mut launch_config {
+            config.ssh.bind_attempt(attempt.clone());
+        }
         let android_runtime = if let SessionLaunchConfig::AdbShell(config) = &launch_config {
             self.android
                 .file_service(&config.device_key)
@@ -478,6 +484,10 @@ impl NyaTermApp {
                 if let SessionLaunchConfig::Ssh(config) = &mut launch_config {
                     config.apply_runtime_policy()?;
                     x11.prepare(config)?;
+                }
+                if let SessionLaunchConfig::Sftp(config) = &mut launch_config {
+                    config.ssh.apply_runtime_policy()?;
+                    x11.prepare(&mut config.ssh)?;
                 }
                 let result = if let SessionLaunchConfig::Telnet(config) = &mut launch_config {
                     if let Some((connection, mut context)) = preparation {
@@ -552,6 +562,10 @@ impl NyaTermApp {
                 if let SessionLaunchConfig::Ssh(config) = &mut launch_config {
                     config.x11_connection = None;
                     config.x11_provider = None;
+                }
+                if let SessionLaunchConfig::Sftp(config) = &mut launch_config {
+                    config.ssh.x11_connection = None;
+                    config.ssh.x11_provider = None;
                 }
                 result
                     .map(|success| SessionStartSuccess {
@@ -1020,6 +1034,7 @@ impl NyaTermApp {
                     SessionLaunchConfig::Et(config) => Some(config.ssh.clone()),
                     SessionLaunchConfig::Mosh(config) => Some(config.ssh.clone()),
                     SessionLaunchConfig::Ssh(config) => Some(config.as_ref().clone()),
+                    SessionLaunchConfig::Sftp(config) => Some(config.ssh.as_ref().clone()),
                     _ => None,
                 };
                 let ssh_multiplex_key = pending
@@ -1118,6 +1133,7 @@ impl NyaTermApp {
                         self.session.notices.clear(old_id);
                     }
                     self.recording.rekey_session(old_id, &session_id);
+                    self.rekey_trigger_session(old_id, &session_id);
                     self.register_session_for_reconnect(&session_id, metadata);
                 } else {
                     let encoding = metadata
@@ -1226,9 +1242,11 @@ impl NyaTermApp {
                 // Do not append local log text through the full terminal decode path
                 // on connect success — that competes with the first SSH/PTY frames.
                 self.apply_workspace_split_for_duplicate(cx, workspace_split, &session_id);
-                if let Some(startup_command) = pending.and_then(|pending| pending.startup_command) {
-                    self.schedule_startup_command(session_id.clone(), startup_command, cx);
-                }
+                self.schedule_session_start_input(
+                    session_id.clone(),
+                    pending.and_then(|pending| pending.startup_command),
+                    cx,
+                );
                 self.shell.select_nav(NavItem::Workspace);
                 let ui_register_duration = ui_register_started_at.elapsed();
                 let request_to_ui_duration = requested_at
@@ -1418,9 +1436,7 @@ impl NyaTermApp {
                 )
             });
         self.apply_workspace_split_for_duplicate(cx, completion.workspace_split, new_id);
-        if let Some(startup_command) = completion.startup_command {
-            self.schedule_startup_command(new_id.to_string(), startup_command, cx);
-        }
+        self.schedule_session_start_input(new_id.to_string(), completion.startup_command, cx);
         self.shell.select_nav(NavItem::Workspace);
         cx.notify();
         true
@@ -1510,6 +1526,22 @@ fn create_session_from_launch_config(
                 None,
             ))
         }
+        SessionLaunchConfig::Sftp(config) => {
+            let config = *config;
+            let multiplex = open_ssh_multiplex_handle(config.ssh.as_ref().clone())
+                .map_err(|error| error.to_string())?;
+            let connection = ssh_connections
+                .register(multiplex_key.expect("SFTP SSH connection key"), multiplex);
+            let session_info = session_manager
+                .create_ssh_session_with_multiplex(*config.ssh, connection.handle())
+                .map_err(|error| error.to_string())?;
+            Ok(SessionStartSuccess::ssh(
+                Arc::clone(session_manager),
+                session_info,
+                connection,
+                None,
+            ))
+        }
         SessionLaunchConfig::Telnet(config) => session_manager
             .create_telnet_session(config)
             .map(|session_info| {
@@ -1546,6 +1578,7 @@ fn launch_config_for_session_info(info: &SessionInfo) -> SessionLaunchConfig {
             name: info.name.clone(),
             shell_path: None,
             shell_args: Vec::new(),
+            post_login: None,
             working_dir: info.working_dir.clone(),
             encoding: "UTF-8".to_string(),
             cols: info.cols,
@@ -1591,6 +1624,7 @@ fn launch_config_for_session_info(info: &SessionInfo) -> SessionLaunchConfig {
             stop_bits: "1".to_string(),
             backspace_mode: "delete".to_string(),
             encoding: "UTF-8".to_string(),
+            disable_raw_colors: false,
         }),
         SessionKind::Rdp | SessionKind::Vnc | SessionKind::Spice => {
             unreachable!("remote desktop session metadata does not originate from SessionManager")
@@ -1626,7 +1660,7 @@ mod focus_tests {
             let mut cx = TestAppContext::single();
             let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
             let app = app_with_visible_local_session(&mut cx, root.path(), "source");
-            let cx = session_focus_test_window(&mut cx, &app);
+            let cx = &mut session_focus_test_window(&mut cx, &app);
             cx.update(|window, cx| {
                 app.update(cx, |app, cx| {
                     // The completion is synthetic: retain a browser cache so

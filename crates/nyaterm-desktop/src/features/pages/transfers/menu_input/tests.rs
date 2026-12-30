@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
     Context, Entity, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
@@ -7,7 +8,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, TestAppContext, TouchPhase, VisualTestContext,
     Window, div, point, prelude::FluentBuilder as _, px,
 };
-use nyaterm_ui::{NyaScrollable, overlay::full_window_overlay_layer};
+use nyaterm_ui::{NyaScrollable, NyaTooltip, overlay::full_window_overlay_layer};
 
 use super::menu_input_boundary;
 
@@ -136,27 +137,23 @@ fn fixture(
     sealed: bool,
     modal: bool,
     scrollable: bool,
-) -> (
-    Entity<MenuFixture>,
-    &mut VisualTestContext,
-    Rc<Observations>,
-) {
+) -> (Entity<MenuFixture>, VisualTestContext, Rc<Observations>) {
     cx.update(nyaterm_ui::init_components);
     let observations = Rc::new(Observations::default());
     let observed = observations.clone();
-    let (entity, cx) = cx.add_window_view(|_, _| MenuFixture {
+    let (entity, mut cx) = cx.add_window_view(|_, _| MenuFixture {
         observations: observed,
         sealed,
         modal,
         scrollable,
         open: true,
     });
-    draw(cx);
+    draw(&mut cx);
     // The test platform initially places the pointer outside the menu. Observe
     // hover only after moving into its covered region and settling the redraw.
     let item = cx.debug_bounds("menu-item").unwrap();
     cx.simulate_mouse_move(item.center(), None, Modifiers::none());
-    draw(cx);
+    draw(&mut cx);
     observations.moved.set(0);
     observations.hovered.set(0);
     (entity, cx, observations)
@@ -169,7 +166,7 @@ fn draw(cx: &mut VisualTestContext) {
 
 #[gpui::test]
 fn unsealed_menu_item_click_also_reaches_background(cx: &mut TestAppContext) {
-    let (_, cx, observed) = fixture(cx, false, false, false);
+    let (_, ref mut cx, observed) = fixture(cx, false, false, false);
     let item = cx.debug_bounds("menu-item").unwrap();
     cx.simulate_click(item.center(), Modifiers::none());
     assert_eq!(observed.item_clicks.get(), 1);
@@ -179,7 +176,7 @@ fn unsealed_menu_item_click_also_reaches_background(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn sealed_menu_keeps_item_clicks_and_blocks_background_pointer_events(cx: &mut TestAppContext) {
-    let (_, cx, observed) = fixture(cx, true, false, false);
+    let (_, ref mut cx, observed) = fixture(cx, true, false, false);
     let item = cx.debug_bounds("menu-item").unwrap();
     for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
         cx.simulate_mouse_move(item.center(), None, Modifiers::none());
@@ -196,7 +193,7 @@ fn sealed_menu_keeps_item_clicks_and_blocks_background_pointer_events(cx: &mut T
 
 #[gpui::test]
 fn modal_menu_keeps_inside_clicks_and_outside_click_only_dismisses(cx: &mut TestAppContext) {
-    let (entity, cx, observed) = fixture(cx, true, true, false);
+    let (entity, ref mut cx, observed) = fixture(cx, true, true, false);
     let item = cx.debug_bounds("menu-item").unwrap();
     cx.simulate_click(item.center(), Modifiers::none());
     assert_eq!(observed.item_clicks.get(), 1);
@@ -215,9 +212,58 @@ fn modal_menu_keeps_inside_clicks_and_outside_click_only_dismisses(cx: &mut Test
     assert_eq!(observed.clicked.get(), 1);
 }
 
+struct TooltipMenuFixture {
+    built: Rc<Cell<usize>>,
+}
+
+impl Render for TooltipMenuFixture {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let built = self.built.clone();
+        div().size_full().relative().child(menu_input_boundary(
+            div()
+                .id("tooltip-floating-menu")
+                .absolute()
+                .top(px(20.))
+                .left(px(20.))
+                .w(px(180.))
+                .h(px(100.))
+                .child(
+                    div()
+                        .id("tooltip-menu-item")
+                        .debug_selector(|| "tooltip-menu-item".into())
+                        .w_full()
+                        .h(px(30.))
+                        .tooltip(move |window, cx| {
+                            built.set(built.get() + 1);
+                            NyaTooltip::new("scope hint").build(window, cx)
+                        }),
+                ),
+        ))
+    }
+}
+
+#[gpui::test]
+fn tooltip_inside_sealed_menu_is_scheduled(cx: &mut TestAppContext) {
+    cx.update(nyaterm_ui::init_components);
+    let built = Rc::new(Cell::new(0));
+    let observed = built.clone();
+    let (_, ref mut cx) = cx.add_window_view(move |_, _| TooltipMenuFixture { built: observed });
+    draw(cx);
+    let item = cx.debug_bounds("tooltip-menu-item").unwrap();
+    cx.simulate_mouse_move(item.center(), None, Modifiers::none());
+    draw(cx);
+    cx.advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        built.get() > 0,
+        "sealed menu should still schedule tooltips"
+    );
+}
+
 #[gpui::test]
 fn modal_menu_scrolls_without_scrolling_background_at_its_boundary(cx: &mut TestAppContext) {
-    let (_, cx, observed) = fixture(cx, true, true, true);
+    let (_, ref mut cx, observed) = fixture(cx, true, true, true);
     let menu = cx.debug_bounds("floating-menu").unwrap();
     let last_before = cx.debug_bounds("last-item").unwrap();
     let scroll = ScrollEvent {

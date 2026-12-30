@@ -9,6 +9,7 @@ use super::connections::ConnectionFeatureState;
 use super::file_manager::FileManagerFeatureState;
 use super::ftp::FtpFeatureState;
 use super::mcp::McpHostFeatureState;
+use super::monitoring::MonitoringFeatureState;
 use super::networktools::NetworkToolsFeatureState;
 use super::notes::{NotesCatalogEvent, NotesFeatureState, NotesPanel};
 use super::pages::connections::panel::ConnectionPanel;
@@ -113,6 +114,7 @@ pub struct NyaTermApp {
     pub(in crate::features) settings: SettingsFeatureState,
     pub(in crate::features) ai: AiFeatureState,
     pub(in crate::features) mcp: McpHostFeatureState,
+    pub(in crate::features) monitoring: MonitoringFeatureState,
     pub(in crate::features) ai_panel: gpui::Entity<AiPanel>,
     pub(in crate::features) terminal: TerminalFeatureState,
     pub(in crate::features) send_command: SendCommandFeatureState,
@@ -128,6 +130,40 @@ pub struct NyaTermApp {
     pub(in crate::features) recording: RecordingFeatureState,
     pub(in crate::features) tmux: super::tmux::TmuxFeatureState,
     pub(in crate::features) tunnel_state: TunnelFeatureState,
+    /// Step 2's native table. It outlives a single render so its scroll offset
+    /// and column widths survive while the user works through the decisions.
+    pub(in crate::features) import_session_table: Option<
+        gpui::Entity<
+            gpui_kit::component::table::TableState<
+                crate::features::panels::import_wizard::session_table::SessionTableDelegate,
+            >,
+        >,
+    >,
+    /// Step 3's account table, kept for the same reason as step 2's.
+    pub(in crate::features) import_account_table: Option<
+        gpui::Entity<
+            gpui_kit::component::table::TableState<
+                crate::features::panels::import_wizard::credential_table::CredentialTableDelegate,
+            >,
+        >,
+    >,
+    /// Step 4's credential table, a second instance of the same delegate so both
+    /// steps keep their own scroll offset and column widths.
+    pub(in crate::features) import_credential_table: Option<
+        gpui::Entity<
+            gpui_kit::component::table::TableState<
+                crate::features::panels::import_wizard::credential_table::CredentialTableDelegate,
+            >,
+        >,
+    >,
+    /// Step 5's result table, kept for the same reason as step 2's.
+    pub(in crate::features) import_result_table: Option<
+        gpui::Entity<
+            gpui_kit::component::table::TableState<
+                crate::features::panels::import_wizard::result_table::ResultTableDelegate,
+            >,
+        >,
+    >,
     /// Last field by design: test cleanup must run after storage clients and
     /// feature-owned background work have released their Windows file handles.
     #[cfg(test)]

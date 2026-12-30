@@ -55,6 +55,7 @@ fn current_keyword_layout_key_changes_when_osc133_changes_identical_text() {
         crate::keywords::TerminalKeywordHighlightConfig {
             line_roles: true,
             ansi: nyaterm_ui::theme_palette("github-dark").terminal_ansi,
+            ..Default::default()
         },
     );
     let mut screen = TerminalScreen::new(30, 2);
@@ -463,6 +464,38 @@ fn row_cache_evicts_incrementally_when_full() {
 }
 
 #[test]
+fn row_cache_hit_promotes_entry_before_eviction() {
+    let mut cache = NyaTerminalLayoutCache::default();
+    for key in 0..TERMINAL_LAYOUT_CACHE_ROW_CAP as u64 {
+        let _ = cache.paint_row(0, key, || {
+            (
+                Arc::new(ShapedLine::default()),
+                std::time::Duration::ZERO,
+                1,
+                Vec::new(),
+                TerminalRowTextDecorations::default(),
+                Vec::new(),
+            )
+        });
+    }
+
+    let _ = cache.paint_row(0, 0, || panic!("hot row should be cached"));
+    let _ = cache.paint_row(0, TERMINAL_LAYOUT_CACHE_ROW_CAP as u64, || {
+        (
+            Arc::new(ShapedLine::default()),
+            std::time::Duration::ZERO,
+            1,
+            Vec::new(),
+            TerminalRowTextDecorations::default(),
+            Vec::new(),
+        )
+    });
+
+    assert!(cache.rows.contains_key(&0));
+    assert!(!cache.rows.contains_key(&1));
+}
+
+#[test]
 fn styled_span_hash_tracks_style_changes() {
     let plain = vec![nyaterm_terminal::StyledSpan {
         text: "same".to_string(),
@@ -571,7 +604,7 @@ fn row_layout_key_uses_revision_instead_of_hashing_display_text() {
 }
 
 #[test]
-fn row_layout_key_tracks_cell_width() {
+fn row_layout_key_tracks_cell_width_and_remote_color_policy() {
     let mut snapshot = TerminalScreen::default().snapshot();
     edit_snapshot_row(&mut snapshot, 0, |row| {
         row.text = "same".to_string();
@@ -595,11 +628,16 @@ fn row_layout_key_tracks_cell_width() {
     };
     let narrow = make_element(8.0);
     let wide = make_element(12.0);
+    let plain = make_element(8.0).with_disable_remote_colors(true);
     let decorations = TerminalLineDecorations::default();
 
     assert_ne!(
         narrow.row_layout_key(0, "same", None, &decorations),
         wide.row_layout_key(0, "same", None, &decorations),
+    );
+    assert_ne!(
+        narrow.row_layout_key(0, "same", None, &decorations),
+        plain.row_layout_key(0, "same", None, &decorations),
     );
 }
 
@@ -904,6 +942,34 @@ fn cell_backgrounds_cover_trailing_blanks_wide_spacers_and_reverse_video() {
         (ranges[0].start, ranges[0].end, ranges[0].bg),
         (0, 4, palette.terminal_fg)
     );
+}
+
+#[test]
+fn disabled_remote_colors_ignore_persistent_backgrounds_across_lines_and_blank_cells() {
+    let palette = nyaterm_ui::theme_palette("github-dark");
+    let mut screen = TerminalScreen::new(24, 3);
+    screen.advance(b"\x1b[31;44;7;4mA   \r\n\x1b[27mB   ");
+    let snapshot = screen.snapshot();
+    for index in 0..2 {
+        let row = snapshot.row(index).unwrap();
+        let spans = crate::ansi::ansi_to_highlight_spans_compiled_with_policy(
+            &row.styled_spans,
+            palette,
+            &[],
+            false,
+            true,
+        );
+        assert_eq!(spans[0].color, Some(palette.terminal_fg));
+        assert!(spans[0].underline);
+        assert!(spans[0].bg.is_none());
+        assert!(
+            super::terminal_background_ranges_for_cells_with_policy(
+                &row.cells, palette, false, true
+            )
+            .is_empty()
+        );
+        assert!(!terminal_background_ranges_for_cells(&row.cells, palette, false).is_empty());
+    }
 }
 
 #[test]
@@ -1639,6 +1705,7 @@ fn precomputed_keyword_match_does_not_reuse_plain_pending_row() {
         crate::keywords::TerminalKeywordHighlightConfig {
             line_roles: true,
             ansi: nyaterm_ui::theme_palette("github-dark").terminal_ansi,
+            ..Default::default()
         },
     );
     let palette = nyaterm_ui::theme_palette("github-dark");
@@ -1699,6 +1766,7 @@ fn stale_keyword_prefix_is_painted_and_not_reused_as_the_final_parse() {
         crate::keywords::TerminalKeywordHighlightConfig {
             line_roles: true,
             ansi: nyaterm_ui::theme_palette("github-dark").terminal_ansi,
+            ..Default::default()
         },
     );
     let palette = nyaterm_ui::theme_palette("github-dark");
@@ -1958,6 +2026,7 @@ fn no_wrap_does_not_reuse_output_colors_after_its_wrapped_context_changes() {
         crate::keywords::TerminalKeywordHighlightConfig {
             line_roles: false,
             ansi: nyaterm_ui::theme_palette("github-dark").terminal_ansi,
+            ..Default::default()
         },
     );
     let mut screen = TerminalScreen::new(8, 4);

@@ -1,6 +1,6 @@
 //! SSH authentication, connection routing, and channel ownership.
 use crate::ssh_algorithms::resolve_preferred_algorithms;
-use crate::ssh_auth::{authenticate_ssh, is_agent_retry};
+use crate::ssh_auth::{AuthReceiver, AuthSession, authenticate_ssh, is_agent_retry};
 use crate::x11::X11ChannelOpen;
 use crate::{
     ShellEnvironmentCache, SshAgentForwardingConfig, SshAgentForwardingPolicy,
@@ -40,6 +40,12 @@ pub(crate) type SharedSshHandle = Arc<tokio::sync::Mutex<client::Handle<SshClien
 
 pub(crate) type ForwardedTcpIpRegistry = Arc<tokio::sync::Mutex<ForwardedTcpIpDispatch>>;
 
+/// A remote peer can open forwarded channels independently of local tunnel
+/// progress. Keep the handoff bounded so a stalled target cannot retain an
+/// unbounded number of channel objects and spawned connection tasks.
+pub(crate) const FORWARDED_TCPIP_QUEUE_CAPACITY: usize = 128;
+pub(crate) const FORWARDED_TCPIP_ACTIVE_LIMIT: usize = 128;
+
 pub(crate) type X11Registry = Arc<tokio::sync::Mutex<Option<X11Registration>>>;
 
 pub(crate) struct SshMultiplexInner {
@@ -60,9 +66,8 @@ pub(crate) struct SshMultiplexInner {
 
 #[derive(Default)]
 pub(crate) struct ForwardedTcpIpDispatch {
-    pub(crate) fallback: Option<tokio_mpsc::UnboundedSender<ForwardedTcpIpChannel>>,
-    pub(crate) by_listener:
-        HashMap<(String, u32), tokio_mpsc::UnboundedSender<ForwardedTcpIpChannel>>,
+    pub(crate) fallback: Option<tokio_mpsc::Sender<ForwardedTcpIpChannel>>,
+    pub(crate) by_listener: HashMap<(String, u32), tokio_mpsc::Sender<ForwardedTcpIpChannel>>,
 }
 
 pub(crate) struct X11Registration {
@@ -132,6 +137,7 @@ pub(crate) type SshHandleChain = (
 );
 
 pub(crate) struct SshClientHandler {
+    auth: AuthReceiver,
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) host_key_alias: Option<String>,
@@ -255,6 +261,12 @@ impl SshMultiplexHandle {
         if self.inner.closed.swap(true, Ordering::Relaxed) {
             return Ok(());
         }
+        tracing::info!(
+            stage = "ssh_multiplex_disconnect",
+            host = self.inner.info.host.as_str(),
+            port = self.inner.info.port,
+            "disconnecting a multiplexed SSH connection"
+        );
         let target = self.inner.target.clone();
         let jumps = self.inner.jumps.clone();
         self.inner.runtime.block_on(async move {
@@ -371,7 +383,7 @@ pub(crate) fn forwarded_tcpip_sender_for(
     dispatch: &ForwardedTcpIpDispatch,
     connected_address: &str,
     connected_port: u32,
-) -> Option<tokio_mpsc::UnboundedSender<ForwardedTcpIpChannel>> {
+) -> Option<tokio_mpsc::Sender<ForwardedTcpIpChannel>> {
     dispatch
         .by_listener
         .get(&(connected_address.to_string(), connected_port))
@@ -466,23 +478,22 @@ pub(crate) fn ssh_client_config(
         )))
     };
     let preferred = resolve_preferred_algorithms(config.ssh_algorithms.as_ref())?;
-    Ok(Arc::new(russh::client::Config {
-        window_size: 32 * 1024 * 1024,
-        maximum_packet_size: 32 * 1024,
-        nodelay: true,
-        inactivity_timeout: None,
-        keepalive_interval,
-        keepalive_max: 3,
-        keepalive_mode: match config.keep_alive_mode {
-            nyaterm_core::terminal::connection_input::KeepaliveMode::Strict => {
-                russh::client::KeepaliveMode::Strict
-            }
-            _ => russh::client::KeepaliveMode::Compatible,
-        },
-        preferred,
-        allow_short_rsa_host_keys: config.allow_short_rsa_host_keys,
-        ..Default::default()
-    }))
+    let mut ssh_config = russh::client::Config::default();
+    ssh_config.window_size = 32 * 1024 * 1024;
+    ssh_config.maximum_packet_size = 32 * 1024;
+    ssh_config.nodelay = true;
+    ssh_config.inactivity_timeout = None;
+    ssh_config.keepalive_interval = keepalive_interval;
+    ssh_config.keepalive_max = 3;
+    ssh_config.keepalive_mode = match config.keep_alive_mode {
+        nyaterm_core::terminal::connection_input::KeepaliveMode::Strict => {
+            russh::client::KeepaliveMode::Strict
+        }
+        _ => russh::client::KeepaliveMode::Compatible,
+    };
+    ssh_config.preferred = preferred;
+    ssh_config.allow_short_rsa_host_keys = config.allow_short_rsa_host_keys;
+    Ok(Arc::new(ssh_config))
 }
 
 pub(crate) fn open_authenticated_ssh_handle(
@@ -498,7 +509,7 @@ pub(crate) fn open_authenticated_ssh_handle(
 
 pub(crate) fn open_authenticated_ssh_handle_with_forwarded_tx(
     config: &SshSessionConfig,
-    forwarded_tcpip_tx: Option<tokio_mpsc::UnboundedSender<ForwardedTcpIpChannel>>,
+    forwarded_tcpip_tx: Option<tokio_mpsc::Sender<ForwardedTcpIpChannel>>,
 ) -> Pin<Box<dyn Future<Output = anyhow::Result<SshHandleChain>> + Send + '_>> {
     open_authenticated_ssh_handle_with_channel_senders(
         config,
@@ -510,7 +521,7 @@ pub(crate) fn open_authenticated_ssh_handle_with_forwarded_tx(
 
 pub(crate) fn open_authenticated_ssh_handle_with_channel_senders(
     config: &SshSessionConfig,
-    forwarded_tcpip_tx: Option<tokio_mpsc::UnboundedSender<ForwardedTcpIpChannel>>,
+    forwarded_tcpip_tx: Option<tokio_mpsc::Sender<ForwardedTcpIpChannel>>,
     x11_tx: Option<tokio_mpsc::Sender<X11ChannelOpen>>,
     shell_environment: Arc<ShellEnvironmentCache>,
 ) -> Pin<Box<dyn Future<Output = anyhow::Result<SshHandleChain>> + Send + '_>> {
@@ -583,6 +594,7 @@ pub(crate) async fn open_authenticated_ssh_handle_once(
     shell_environment: Arc<ShellEnvironmentCache>,
     agent_attempt: u32,
 ) -> anyhow::Result<SshHandleChain> {
+    let auth = AuthSession::new(config);
     if let Some(jump_config) = config.proxy_jump.as_deref() {
         let (jump_handle, mut jump_handles) = Box::pin(open_authenticated_ssh_handle_once(
             jump_config,
@@ -605,6 +617,7 @@ pub(crate) async fn open_authenticated_ssh_handle_once(
                 ssh_client_config(config)?,
                 direct_channel.into_stream(),
                 SshClientHandler {
+                    auth: auth.receiver(),
                     host: config.host.clone(),
                     port: config.port,
                     host_key_alias: config.host_key_alias.clone(),
@@ -631,7 +644,7 @@ pub(crate) async fn open_authenticated_ssh_handle_once(
         let auth_started = Instant::now();
         authenticate_ssh(
             &mut handle,
-            config,
+            &auth,
             agent_attempt,
             Arc::clone(&shell_environment),
         )
@@ -655,6 +668,7 @@ pub(crate) async fn open_authenticated_ssh_handle_once(
         config,
         connect_ssh_transport(
             config,
+            auth.receiver(),
             forwarded_tcpip.clone(),
             x11.clone(),
             Arc::clone(&shell_environment),
@@ -672,7 +686,7 @@ pub(crate) async fn open_authenticated_ssh_handle_once(
     );
 
     let auth_started = Instant::now();
-    authenticate_ssh(&mut handle, config, agent_attempt, shell_environment)
+    authenticate_ssh(&mut handle, &auth, agent_attempt, shell_environment)
         .await
         .map_err(login_failure)?;
     tracing::debug!(
@@ -687,13 +701,15 @@ pub(crate) async fn open_authenticated_ssh_handle_once(
     Ok((handle, Vec::new()))
 }
 
-pub(crate) async fn connect_ssh_transport(
+async fn connect_ssh_transport(
     config: &SshSessionConfig,
+    auth: AuthReceiver,
     forwarded_tcpip: Option<ForwardedTcpIpRegistry>,
     x11: Option<X11Registry>,
     shell_environment: Arc<ShellEnvironmentCache>,
 ) -> anyhow::Result<client::Handle<SshClientHandler>> {
     let handler = SshClientHandler {
+        auth,
         host: config.host.clone(),
         port: config.port,
         host_key_alias: config.host_key_alias.clone(),
@@ -862,6 +878,28 @@ pub(crate) fn local_shell_quote(value: &str) -> String {
 impl client::Handler for SshClientHandler {
     type Error = russh::Error;
 
+    async fn auth_banner(
+        &mut self,
+        banner: &str,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.auth.banner(banner);
+        Ok(())
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(info) => {
+                self.auth.disconnect(&info.message);
+                Ok(())
+            }
+            client::DisconnectReason::Error(error) => Err(error),
+        }
+    }
+
     async fn check_server_key(
         &mut self,
         server_public_key: &russh::keys::PublicKeyOrCertificate,
@@ -957,7 +995,7 @@ impl client::Handler for SshClientHandler {
             return Ok(());
         };
         if tx
-            .send(ForwardedTcpIpChannel {
+            .try_send(ForwardedTcpIpChannel {
                 channel,
                 connected_address: connected_address.to_string(),
                 connected_port,

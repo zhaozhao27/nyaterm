@@ -2,7 +2,6 @@ use super::helpers::ConnectionEditorValidationError;
 use crate::models::{
     ConnectionEditorField, ConnectionEditorFocusTarget, ConnectionEditorSection,
     ConnectionEditorSelect, ConnectionEditorSshAlgorithmTab, ConnectionEditorState,
-    ConnectionKindTab,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,7 +186,8 @@ impl ConnectionEditorValidationError {
             ConnectionEditorValidationError::UsernameRequired
             | ConnectionEditorValidationError::MissingAccount => ConnectionEditorField::Username,
             ConnectionEditorValidationError::VncPasswordTooLong => ConnectionEditorField::Password,
-            ConnectionEditorValidationError::AndroidDirectoryInvalid => {
+            ConnectionEditorValidationError::AndroidDirectoryInvalid
+            | ConnectionEditorValidationError::AndroidDirectoryNul => {
                 ConnectionEditorField::WorkingDir
             }
             ConnectionEditorValidationError::ShellPathRequired => ConnectionEditorField::ShellPath,
@@ -217,6 +217,9 @@ impl ConnectionEditorValidationError {
             ConnectionEditorValidationError::PostLoginDelayInvalid => {
                 ConnectionEditorField::PostLoginDelay
             }
+            ConnectionEditorValidationError::PostLoginRulesInvalid => {
+                ConnectionEditorField::PostLoginCommand
+            }
             ConnectionEditorValidationError::SftpShellDetectionTimeoutInvalid => {
                 ConnectionEditorField::SftpShellDetectionTimeout
             }
@@ -242,31 +245,20 @@ impl ConnectionEditorValidationError {
                 ConnectionEditorFocusTarget::Select(ConnectionEditorSelect::SerialPort)
             }
             ConnectionEditorField::Username
-                if matches!(
-                    editor.kind,
-                    ConnectionKindTab::Et
-                        | ConnectionKindTab::Mosh
-                        | ConnectionKindTab::Ssh
-                        | ConnectionKindTab::Telnet
-                ) && editor.username_source
-                    == nyaterm_core::ConnectionUsernameSource::Account
+                if editor.kind.uses_account_identity()
+                    && editor.username_source
+                        == nyaterm_core::ConnectionUsernameSource::Account
                     && editor.account_id.is_some() =>
             {
                 ConnectionEditorFocusTarget::Select(ConnectionEditorSelect::Account)
             }
-            _ if matches!(self, Self::MissingAccount) => ConnectionEditorFocusTarget::Select(
-                if matches!(
-                    editor.kind,
-                    ConnectionKindTab::Et
-                        | ConnectionKindTab::Mosh
-                        | ConnectionKindTab::Ssh
-                        | ConnectionKindTab::Telnet
-                ) {
+            _ if matches!(self, Self::MissingAccount) => {
+                ConnectionEditorFocusTarget::Select(if editor.kind.uses_account_identity() {
                     ConnectionEditorSelect::Account
                 } else {
                     ConnectionEditorSelect::SavedPassword
-                },
-            ),
+                })
+            }
             _ => ConnectionEditorFocusTarget::Field(field),
         };
         let section = if editor.defaults_mode
@@ -353,6 +345,11 @@ mod tests {
                 ConnectionEditorValidationError::PostLoginDelayInvalid,
                 ConnectionEditorSection::PostLogin,
                 ConnectionEditorField::PostLoginDelay,
+            ),
+            (
+                ConnectionEditorValidationError::PostLoginRulesInvalid,
+                ConnectionEditorSection::PostLogin,
+                ConnectionEditorField::PostLoginCommand,
             ),
             (
                 ConnectionEditorValidationError::SftpShellDetectionTimeoutInvalid,

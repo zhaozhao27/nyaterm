@@ -27,9 +27,11 @@ pub mod document_language;
 pub mod et;
 pub mod file_encoding;
 pub mod hex_document;
+pub mod keyword_highlight_matching;
 pub mod keyword_highlight_presets;
 pub mod mac_address;
 pub mod models;
+pub mod monitoring_dashboard;
 pub mod mosh;
 pub mod natural_order;
 pub mod network_cli_prompt;
@@ -40,6 +42,7 @@ pub mod portable_snapshot;
 pub mod quick_command_import;
 pub mod quick_command_script;
 pub mod raw_cli_capture;
+pub mod regex_engine;
 pub mod remote_preview;
 pub mod runtime;
 pub mod secret;
@@ -137,11 +140,12 @@ pub use assets::{
     build_asset_records, build_asset_search_text, build_group_index, build_group_options,
     build_group_path, collect_descendant_group_ids, compare_asset_address,
     connection_matches_filters, connections_for_asset_group, format_accelerators,
-    format_asset_address, format_asset_connection_time, format_asset_system,
-    format_asset_updated_at, format_bytes, format_cpu_summary, format_disk_summary,
-    get_asset_connection_time_ms, get_disk_total_bytes, group_path_label, has_gpu, has_npu,
-    is_linux_asset, is_ungrouped_connection, is_windows_asset, normalize_asset_sort_state,
-    parse_asset_view_mode, parse_start_workspace_mode, records_in_group, sort_asset_records,
+    format_asset_address, format_asset_card_address, format_asset_connection_time,
+    format_asset_port, format_asset_system, format_asset_updated_at, format_bytes,
+    format_cpu_summary, format_disk_summary, get_asset_connection_time_ms, get_asset_port,
+    get_disk_total_bytes, group_path_label, has_gpu, has_npu, is_linux_asset,
+    is_ungrouped_connection, is_windows_asset, normalize_asset_sort_state, parse_asset_view_mode,
+    parse_start_workspace_mode, records_in_group, sort_asset_records,
 };
 pub use capabilities::{
     CapabilityAccess, CapabilityDefinition, CapabilityScope, CapabilityScopeError,
@@ -201,6 +205,13 @@ pub use keyword_highlight_presets::{
     merge_keyword_highlight_rules_for_paint_with_ansi, overlay_resolved_keyword_highlight_rules,
 };
 pub use models::*;
+pub use monitoring_dashboard::{
+    MONITORING_DASHBOARD_DEFAULT_INTERVAL_SECS, MONITORING_DASHBOARD_MAX_INTERVAL_SECS,
+    MONITORING_DASHBOARD_MIN_INTERVAL_SECS, MONITORING_DASHBOARD_NAME_MAX_CHARS,
+    MONITORING_DASHBOARD_SCHEMA_VERSION, MonitoringDashboard, MonitoringDashboardLayout,
+    MonitoringDashboardMetrics, MonitoringDashboardTarget, MonitoringDashboardValidationError,
+    MonitoringDashboardsDocument,
+};
 pub use natural_order::natural_compare;
 pub use portable_snapshot::{
     PortableSnapshotError, PortableSnapshotKind, PortableSnapshotMeta, RawPortableSnapshot,
@@ -212,6 +223,17 @@ pub use remote_preview::{
 };
 pub use runtime::{AppRuntime, RELAUNCH_HANDOFF_ENV, RuntimeMode};
 pub use secret::{SecretBytes, SecretString};
+pub use session_import::credential_plan::{
+    CredentialAction, CredentialCandidate, CredentialConfidence, CredentialIdentity,
+    CredentialKind, CredentialPlan, ExistingCredential, PlannedCredential,
+    credential_login_matches_account, merge_password, merge_ssh_key, password_has_secret,
+    plan_credentials, replace_password, replace_ssh_key, ssh_key_has_secret,
+};
+pub use session_import::dedupe::{
+    CatalogFingerprint, DuplicateCandidate, DuplicateCluster, DuplicateConfidence, ImportAction,
+    ImportCatalog, ImportPlan, PlannedEntry, SessionIdentity, identity_of, merge_connection,
+    plan_import, replace_connection,
+};
 pub use session_import::{
     PreparedSessionConnection, PreparedSessionImport, SessionImportError, WindtermAccountAction,
     WindtermAccountDecision, WindtermAccountPreview, WindtermImportOutcome, WindtermImportReport,

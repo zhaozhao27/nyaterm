@@ -57,7 +57,7 @@ impl Render for ConnectionTypeDragPreview {
             .child(connection_type_icon(palette, icon_def, false, 15.))
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                     .font_weight(FontWeight(600.))
                     .text_color(rgb(palette.text))
                     .whitespace_nowrap()
@@ -266,7 +266,7 @@ impl SettingsPanel {
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(13.))
+                        .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                         .font_weight(FontWeight(500.))
                         .text_color(if checked {
                             rgb(palette.text)
@@ -286,7 +286,7 @@ impl SettingsPanel {
                             .bg(rgba((palette.primary << 8) | 0x1f))
                             .px(px(6.))
                             .py(px(1.))
-                            .text_size(px(11.))
+                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                             .font_weight(FontWeight(500.))
                             .text_color(rgb(palette.link))
                             .child(default_badge_label.clone()),
@@ -469,7 +469,7 @@ impl SettingsPanel {
                     .child(
                         div()
                             .max_w_full()
-                            .text_size(px(12.))
+                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                             .text_color(rgb(palette.text_muted))
                             .child(t!("settings.connectionTypesDescription")),
                     )
@@ -587,7 +587,7 @@ mod tests {
         let panel = cx.update_entity(&app, |app, _| app.settings_panel.clone());
 
         let host_panel = panel.clone();
-        let (_, cx) = cx.add_window_view(move |window, _| {
+        let (_, ref mut cx) = cx.add_window_view(move |window, _| {
             window.resize(gpui::size(px(800.), px(900.)));
             ConnectionTypesSectionHost { panel: host_panel }
         });
@@ -624,13 +624,13 @@ mod tests {
         assert!(cx.debug_bounds("connection-type-default-ssh").is_some());
         app.read_with(cx, |app, _| assert!(!app.settings_draft_dirty()));
 
-        // Hide SSH: the default badge immediately moves to Mosh.
+        // Hide SSH: the default badge immediately moves to SFTP.
         app.update(cx, |app, cx| {
             app.set_connection_type_visible(ConnectionKindTab::Ssh, false, cx);
         });
         draw_settings(&app, &panel, cx);
         assert!(cx.debug_bounds("connection-type-default-ssh").is_none());
-        assert!(cx.debug_bounds("connection-type-default-mosh").is_some());
+        assert!(cx.debug_bounds("connection-type-default-sftp").is_some());
 
         // Drag FTP from the bottom up onto the top half of SSH (index 0).
         let ftp_drag = cx
@@ -671,7 +671,7 @@ mod tests {
         });
         // Because FTP is visible and now first, it becomes the default type!
         assert!(cx.debug_bounds("connection-type-default-ftp").is_some());
-        assert!(cx.debug_bounds("connection-type-default-mosh").is_none());
+        assert!(cx.debug_bounds("connection-type-default-sftp").is_none());
         assert!(cx.debug_bounds("connection-type-default-local").is_none());
 
         // Clicking Restore defaults restores SSH first and all types visible.

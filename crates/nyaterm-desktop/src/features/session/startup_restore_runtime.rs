@@ -3,12 +3,8 @@ use gpui::{Context, Window};
 use nyaterm_core::{
     AiExecutionProfile, RestorableOpenTab, RestorablePaneNode, RestorableWorkspacePaneNode,
 };
-use nyaterm_remote_desktop::{
-    VncClipboardConfig, VncDisplayConfig, VncReconnectConfig, VncSecurityConfig, VncSessionConfig,
-    parse_vnc_scale_mode, parse_vnc_security_mode,
-};
 use nyaterm_store::{StoreDomain, store_request};
-use nyaterm_transport::{LocalSessionConfig, SessionInfo};
+use nyaterm_transport::SessionInfo;
 
 use crate::features::{NyaTermApp, session::SavedConnectionStartOptions};
 use crate::models::{SessionLaunchConfig, WorkspacePaneNode, WorkspaceSplitDirection};
@@ -18,6 +14,9 @@ mod specified;
 
 impl NyaTermApp {
     fn session_allows_restore(&self, id: &str) -> bool {
+        if crate::models::is_playback_session_id(id) {
+            return false;
+        }
         !self.session.metadata(id).is_some_and(|metadata| matches!(
             &metadata.launch_config,
             SessionLaunchConfig::Spice(config)
@@ -252,6 +251,9 @@ impl NyaTermApp {
         let connection_id = metadata.and_then(|meta| meta.source_connection_id.clone());
         let session_type = match metadata.map(|meta| &meta.launch_config) {
             Some(SessionLaunchConfig::Ssh(_)) => "SSH",
+            // The saved connection is an SFTP type; its runtime mode carries
+            // the file-only shape across restart like an SSH session does.
+            Some(SessionLaunchConfig::Sftp(_)) => "SSH",
             Some(SessionLaunchConfig::Et(_)) => "Et",
             Some(SessionLaunchConfig::Mosh(_)) => "Mosh",
             Some(SessionLaunchConfig::Telnet(_)) => "Telnet",
@@ -701,7 +703,7 @@ impl NyaTermApp {
                 else {
                     return false;
                 };
-                config.normalize_backend_settings();
+                config.session.normalize_backend_settings();
                 self.remote_desktop.insert_disconnected(session_id.clone());
                 self.register_session(
                     &session_id,
@@ -734,41 +736,12 @@ impl NyaTermApp {
                 self.settle_remote_desktop_restore(cx);
                 return true;
             }
-            if let nyaterm_core::ConnectionType::Vnc {
-                username,
-                host,
-                port,
-                security,
-                display,
-                clipboard,
-                reconnect,
-                shared,
-                view_only,
-            } = &connection.config
-            {
+            if matches!(&connection.config, nyaterm_core::ConnectionType::Vnc { .. }) {
                 let session_id = nyaterm_core::uuid();
-                let config = VncSessionConfig {
-                    username: username.clone(),
-                    relay: None,
-                    name: connection.name.clone(),
-                    host: host.clone(),
-                    port: *port,
-                    password: None,
-                    security: VncSecurityConfig {
-                        mode: parse_vnc_security_mode(&security.mode),
-                    },
-                    display: VncDisplayConfig {
-                        scale_mode: parse_vnc_scale_mode(&display.scale_mode),
-                    },
-                    clipboard: VncClipboardConfig {
-                        enabled: clipboard.enabled,
-                    },
-                    reconnect: VncReconnectConfig {
-                        enabled: reconnect.enabled,
-                        max_attempts: reconnect.max_attempts,
-                    },
-                    shared: *shared,
-                    view_only: *view_only,
+                let Ok(SessionLaunchConfig::Vnc(config)) =
+                    self.saved_remote_desktop_launch_config(&connection, None)
+                else {
+                    return false;
                 };
                 self.remote_desktop.insert_disconnected(session_id.clone());
                 self.register_session(
@@ -867,13 +840,9 @@ impl NyaTermApp {
         }
 
         if session_type == "local" || session_type.is_empty() {
-            let mut config = LocalSessionConfig::default();
-            self.apply_desired_geometry_to_local_config(&mut config);
-            self.begin_background_session_start(
-                config.name.clone(),
-                SessionLaunchConfig::Local(config),
+            return self.start_temporary_local_session(
                 None,
-                AiExecutionProfile::Posix,
+                None,
                 SavedConnectionStartOptions {
                     custom_name,
                     tab_color,
@@ -885,7 +854,6 @@ impl NyaTermApp {
                 },
                 cx,
             );
-            return true;
         }
 
         self.shell.set_operation(ShellStatus::UnsupportedTab {
@@ -1242,7 +1210,7 @@ mod tests {
             assert!(app.stores.startup_restore.read(cx).queue_empty());
             assert!(!app.shell.terminal_windows_is_multi_leaf());
         });
-        let cx = session_focus_test_window(&mut cx, &restored);
+        let cx = &mut session_focus_test_window(&mut cx, &restored);
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         cx.update(|window, cx| {
@@ -1275,7 +1243,7 @@ mod tests {
                 app.ensure_startup_restore_focus_handoff(window, cx);
             });
             let _ = window.draw(cx);
-            window.simulate_next_frame(cx);
+            window.run_next_frame_callbacks(cx);
             assert!(restored.read(cx).terminal.input_focus().is_focused(window));
         });
     }
@@ -1310,7 +1278,7 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        let cx = session_focus_test_window(&mut cx, &app);
+        let cx = &mut session_focus_test_window(&mut cx, &app);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
                 app.connection_state.replace_loaded(connections, Vec::new());
@@ -1331,6 +1299,52 @@ mod tests {
     }
 
     #[test]
+    fn local_shell_restore_and_new_tabs_share_defaults_but_saved_connections_keep_their_own() {
+        let root = TestConfigDir::new("nyaterm-local-shell-restore");
+        let mut cx = TestAppContext::single();
+        let _cleanup = TestAppCleanup::new(&cx);
+        let app = app_with_visible_local_session(&mut cx, root.path(), "existing");
+        let saved: SavedConnection = serde_json::from_value(serde_json::json!({
+            "id":"saved", "name":"Saved", "type":"local_terminal",
+            "shell_path":"nyaterm-saved-fixture", "shell_args":"--saved"
+        }))
+        .unwrap();
+        let cx = &mut session_focus_test_window(&mut cx, &app);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let mut settings = app.settings.summary().clone();
+                settings.default_local_shell = "nyaterm-default-fixture".into();
+                settings.default_local_shell_args = "--default".into();
+                app.settings.replace_summary(settings);
+                app.connection_state.replace_loaded(vec![saved], Vec::new());
+                for (connection_id, expected, arg) in [
+                    (None, "nyaterm-default-fixture", "--default"),
+                    (Some(""), "nyaterm-default-fixture", "--default"),
+                    (Some("saved"), "nyaterm-saved-fixture", "--saved"),
+                ] {
+                    if let Some(id) = connection_id {
+                        let tab: RestorableOpenTab = serde_json::from_value(serde_json::json!({
+                            "connection_id":id, "session_type":"Local"
+                        }))
+                        .unwrap();
+                        assert!(app.start_restorable_open_tab(&tab, window, cx));
+                    } else {
+                        app.start_local_session(window, cx);
+                    }
+                    let (id, pending) = app.session.start_pending_entries().next().unwrap();
+                    let Some(SessionLaunchConfig::Local(config)) = pending.launch_config.as_ref()
+                    else {
+                        panic!("expected local session");
+                    };
+                    assert_eq!(config.shell_path.as_deref(), Some(expected));
+                    assert_eq!(config.shell_args, [arg]);
+                    app.close_pending_session_start(id.clone(), cx);
+                }
+            });
+        });
+    }
+
+    #[test]
     fn startup_restore_skips_a_connection_changed_to_mstsc_without_creating_a_tab() {
         let root = TestConfigDir::new("nyaterm-mstsc-skip-restore");
         let mut cx = TestAppContext::single();
@@ -1343,7 +1357,7 @@ mod tests {
             "connection_id":"mstsc", "session_type":"RDP"
         }))
         .unwrap();
-        let cx = session_focus_test_window(&mut cx, &app);
+        let cx = &mut session_focus_test_window(&mut cx, &app);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
                 app.connection_state.replace_loaded(vec![saved], Vec::new());
@@ -1356,6 +1370,62 @@ mod tests {
             });
         });
     }
+    #[test]
+    fn startup_restore_rejects_account_source_without_an_account_id_for_remote_desktops() {
+        for (protocol, session_type, mut fixture) in [
+            ("rdp", "RDP", serde_json::json!({})),
+            ("vnc", "VNC", serde_json::json!({})),
+            (
+                "spice",
+                "SPICE",
+                serde_json::json!({"endpoint":{"host":"127.0.0.1","port":5930}}),
+            ),
+        ] {
+            let root = TestConfigDir::new("nyaterm-remote-missing-account-restore");
+            let mut cx = TestAppContext::single();
+            let _cleanup = TestAppCleanup::new(&cx);
+            let app = app_with_visible_local_session(&mut cx, root.path(), "existing");
+            fixture["id"] = serde_json::json!("saved");
+            fixture["name"] = serde_json::json!("Saved");
+            fixture["type"] = serde_json::json!(protocol);
+            fixture["username"] = serde_json::json!("user");
+            if protocol != "spice" {
+                fixture["host"] = serde_json::json!("127.0.0.1");
+                fixture["port"] = serde_json::json!(protocol_port(protocol));
+            }
+            fixture["auth"] = serde_json::json!({
+                "mode": "password",
+                "password_source": "account",
+                "password": "stale-fixture"
+            });
+            let saved: SavedConnection = serde_json::from_value(fixture).unwrap();
+            let tab: RestorableOpenTab = serde_json::from_value(serde_json::json!({
+                "connection_id": "saved",
+                "session_type": session_type,
+            }))
+            .unwrap();
+            let cx = &mut session_focus_test_window(&mut cx, &app);
+            cx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.connection_state.replace_loaded(vec![saved], Vec::new());
+                    assert!(!app.start_restorable_open_tab(&tab, window, cx));
+                    assert_eq!(app.session.session_order(), &["existing"]);
+                    assert!(!app.remote_desktop.has_sessions());
+                    assert!(app.remote_desktop.restore_pending.is_none());
+                    assert!(!app.session.start_has_pending());
+                });
+            });
+        }
+    }
+
+    fn protocol_port(protocol: &str) -> u16 {
+        match protocol {
+            "rdp" => 3389,
+            "vnc" => 5900,
+            _ => 5930,
+        }
+    }
+
     #[test]
     fn specified_startup_waits_for_unlock_skips_unavailable_targets_and_never_replays() {
         use nyaterm_core::models::startup::{StartupMode, StartupTarget};
@@ -1390,7 +1460,7 @@ mod tests {
                 )]);
             });
         });
-        let cx = session_focus_test_window(&mut cx, &app);
+        let cx = &mut session_focus_test_window(&mut cx, &app);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
                 let submitted = app.blocking_jobs.metrics().submitted;
@@ -1422,7 +1492,7 @@ mod tests {
         let mut cx = TestAppContext::single();
         let _cleanup = TestAppCleanup::new(&cx);
         let app = app_with_visible_local_session(&mut cx, root.path(), "existing");
-        let cx = session_focus_test_window(&mut cx, &app);
+        let cx = &mut session_focus_test_window(&mut cx, &app);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
                 app.stores.startup_restore.update(cx, |store, _| {

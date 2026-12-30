@@ -282,6 +282,7 @@ fn password_source_rows(
         ConnectionKindTab::Et
             | ConnectionKindTab::Mosh
             | ConnectionKindTab::Ssh
+            | ConnectionKindTab::Sftp
             | ConnectionKindTab::Telnet
             | ConnectionKindTab::Ftp
     );
@@ -318,16 +319,13 @@ fn password_source_rows(
                         .child(t!("authForm.passwordOptional")),
                 )
                 .child(
-                    div()
-                        .w_full()
-                        .h(px(super::super::super::list::EDITOR_CONTROL_HEIGHT_PX))
-                        .child(
-                            NyaInputShell::new("connection-password-input", input)
-                                .height(px(super::super::super::list::EDITOR_CONTROL_HEIGHT_PX))
-                                .on_mask_toggle(cx.listener(|this, _, window, cx| {
-                                    this.toggle_connection_password_visibility(window, cx)
-                                })),
-                        ),
+                    div().w_full().h(px(fields.control_height)).child(
+                        NyaInputShell::new("connection-password-input", input)
+                            .height(px(fields.control_height))
+                            .on_mask_toggle(cx.listener(|this, _, window, cx| {
+                                this.toggle_connection_password_visibility(window, cx)
+                            })),
+                    ),
                 ),
         );
     }
@@ -364,14 +362,6 @@ fn password_source_rows(
                 .text_xs()
                 .text_color(rgb(palette.danger))
                 .child(error.clone()),
-        );
-    }
-    if editor.kind == ConnectionKindTab::Vnc && editor.password_account_id().is_none() {
-        body = body.child(
-            div()
-                .text_xs()
-                .text_color(rgb(palette.text_muted))
-                .child(t!("dialog.vncPasswordLimit")),
         );
     }
     body

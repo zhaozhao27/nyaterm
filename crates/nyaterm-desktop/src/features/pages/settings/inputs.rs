@@ -149,7 +149,7 @@ impl NyaTermApp {
         cx: &mut Context<Self>,
     ) {
         match tab {
-            SettingsTab::General => {}
+            SettingsTab::General => self.ensure_general_inputs(cx),
             SettingsTab::Appearance => self.ensure_appearance_inputs(cx),
             SettingsTab::Interaction => self.ensure_interaction_inputs(cx),
             SettingsTab::Keybindings => self.ensure_keybinding_inputs(cx),
@@ -379,6 +379,18 @@ impl NyaTermApp {
     fn ensure_terminal_inputs(&mut self, cx: &mut Context<Self>) {
         let summary = self.settings.summary().clone();
         self.ensure_text_input(
+            "settings.terminal.local-shell",
+            &summary.default_local_shell,
+            TextInputSetup::placeholder(t!("dialog.shellPathPlaceholder")),
+            cx,
+        );
+        self.ensure_text_input(
+            "settings.terminal.local-shell-args",
+            summary.default_local_shell_args.expose_secret(),
+            TextInputSetup::placeholder(t!("dialog.shellArgsPlaceholder")),
+            cx,
+        );
+        self.ensure_text_input(
             "settings.terminal.x11-display",
             &summary.x11_display,
             TextInputSetup::placeholder(t!("settings.x11DisplayPlaceholder")),
@@ -425,32 +437,52 @@ impl NyaTermApp {
                 .suffix("MiB"),
             cx,
         );
-        for (id, value, min, max, step) in [
-            (
-                "settings.number.terminal-scrollback-lines",
-                summary.terminal_scrollback_lines as f64,
-                100.0,
-                100_000.0,
-                100.0,
-            ),
-            (
-                "settings.number.terminal-keep-alive-interval",
-                summary.terminal_keep_alive_interval as f64,
-                0.0,
-                600.0,
-                5.0,
-            ),
-        ] {
-            self.ensure_number_input(
-                id,
-                &format!("{}", value as i64),
-                NyaNumberInputOptions::default()
-                    .range(min, max)
-                    .step(step)
-                    .decimal_places(0),
-                cx,
-            );
-        }
+        let scrollback = match summary.terminal_scrollback_lines {
+            0 => "∞".to_string(),
+            lines => lines.to_string(),
+        };
+        self.ensure_number_input(
+            "settings.number.terminal-scrollback-lines",
+            &scrollback,
+            NyaNumberInputOptions::default()
+                .range(
+                    100.0,
+                    f64::from(nyaterm_core::models::settings::MAX_TERMINAL_SCROLLBACK_LINES),
+                )
+                .step(100.0)
+                .decimal_places(0)
+                .allow_infinity(true),
+            cx,
+        );
+        self.ensure_number_input(
+            "settings.number.terminal-keep-alive-interval",
+            &summary.terminal_keep_alive_interval.to_string(),
+            NyaNumberInputOptions::default()
+                .range(0.0, 600.0)
+                .step(5.0)
+                .decimal_places(0),
+            cx,
+        );
+    }
+
+    /// Builds the inputs the General tab owns.
+    ///
+    /// The tab is mostly switches and selects; the embedded-browser page budget
+    /// is the one number it draws.
+    fn ensure_general_inputs(&mut self, cx: &mut Context<Self>) {
+        let value = self.settings.summary().browser_max_live_tabs;
+        self.ensure_number_input(
+            "settings.number.browser-live-tabs",
+            &value.to_string(),
+            NyaNumberInputOptions::default()
+                .range(
+                    f64::from(nyaterm_core::models::settings::MIN_BROWSER_MAX_LIVE_TABS),
+                    f64::from(nyaterm_core::models::settings::MAX_BROWSER_MAX_LIVE_TABS),
+                )
+                .step(1.0)
+                .decimal_places(0),
+            cx,
+        );
     }
 
     fn ensure_remote_monitoring_inputs(&mut self, cx: &mut Context<Self>) {
@@ -907,6 +939,7 @@ mod tests {
         VisualTestContext, Window, div,
     };
     use nyaterm_core::{AppRuntime, CloudSyncState, RuntimeMode};
+    use nyaterm_ui::NyaNumberInputEvent;
 
     use crate::entities::{OverlayStore, StartupRestoreStore, UiStoreHandles};
     use crate::features::NyaTermApp;
@@ -992,6 +1025,48 @@ mod tests {
                 "flushing the {tab:?} tab again changed its input handle set"
             );
         }
+    }
+
+    #[test]
+    fn browser_live_tab_budget_input_is_built_on_general_and_writes_a_clamped_value() {
+        let test_dir = TestConfigDir::new("nyaterm-browser-tabs-setting");
+        let mut cx = TestAppContext::single();
+        let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let app = hosted(&mut cx, test_dir.path());
+
+        cx.update_entity(&app, |app, cx| {
+            app.ensure_settings_tab_inputs(SettingsTab::General, cx);
+            app.shell.set_settings_active_tab(SettingsTab::General);
+            app.request_settings_panel_refresh(cx);
+            app.flush_settings_panel_snapshots(cx);
+        });
+        let input = cx.update_entity(&app, |app, _cx| {
+            app.number_input_fields_snapshot()["settings.number.browser-live-tabs"].clone()
+        });
+        cx.update(|cx| assert_eq!(input.read(cx).value(cx), "8"));
+
+        input.update(&mut cx, |_, cx| {
+            cx.emit(NyaNumberInputEvent::Changed("3".into()))
+        });
+        cx.run_until_parked();
+        // The actual number-input event must route through the shared settings
+        // dispatcher, rather than relying on a direct setter call.
+        cx.update_entity(&app, |app, cx| app.sync_browser_live_tabs_input(cx));
+        cx.update(|cx| assert_eq!(input.read(cx).value(cx), "3"));
+        assert_eq!(
+            cx.update_entity(&app, |app, _| app.settings.summary().browser_max_live_tabs),
+            3
+        );
+
+        // The box accepts the edit and the setter is what clamps it, so the
+        // panel keeps showing a number the supervisor will actually honour.
+        cx.update_entity(&app, |app, cx| app.set_browser_max_live_tabs(99, cx));
+        assert_eq!(
+            cx.update_entity(&app, |app, _| app.settings.summary().browser_max_live_tabs),
+            16
+        );
+        cx.update_entity(&app, |app, cx| app.sync_browser_live_tabs_input(cx));
+        cx.update(|cx| assert_eq!(input.read(cx).value(cx), "16"));
     }
 
     #[test]
@@ -1256,8 +1331,7 @@ mod tests {
         let mut cx = TestAppContext::single();
         let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = hosted(&mut cx, test_dir.path());
-        let (_, vcx) = cx.add_window_view(|_, _| BareHost);
-        let vcx: &mut VisualTestContext = vcx;
+        let (_, ref mut vcx) = cx.add_window_view(|_, _| BareHost);
 
         // A custom engine row. Adding opens the editor, which builds the two
         // fields. The ids carry the row index, so adding or removing an engine
@@ -1628,12 +1702,42 @@ mod tests {
     /// another test claiming the port or a fork inheriting a live listener.
     #[test]
     fn finished_cloud_sync_connection_test_reflushes_the_panel_snapshot() {
-        assert_failed_cloud_sync_test_reflushes_snapshot("en");
+        run_cloud_sync_locale_fixture(
+            "finished_cloud_sync_connection_test_reflushes_the_panel_snapshot",
+            "en",
+        );
     }
 
     #[test]
     fn finished_cloud_sync_connection_test_reflushes_the_chinese_panel_snapshot() {
-        assert_failed_cloud_sync_test_reflushes_snapshot("zh-CN");
+        run_cloud_sync_locale_fixture(
+            "finished_cloud_sync_connection_test_reflushes_the_chinese_panel_snapshot",
+            "zh-CN",
+        );
+    }
+
+    fn run_cloud_sync_locale_fixture(test_name: &str, locale: &str) {
+        // The locale is process-wide. Switching it between a pointer press and
+        // release in a parallel UI test changes measured row positions, so run
+        // each locale-specific fixture in a child test process.
+        let child_var = format!("NYATERM_CLOUD_SYNC_PANEL_TEST_{}", locale.replace('-', "_"));
+        if std::env::var_os(&child_var).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test = format!("{module}::{test_name}");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(&child_var, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("running 1 test"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert_failed_cloud_sync_test_reflushes_snapshot(locale);
     }
 
     fn assert_failed_cloud_sync_test_reflushes_snapshot(language: &str) {
@@ -1683,8 +1787,7 @@ mod tests {
         });
 
         cx.update_entity(&app, |app, cx| {
-            // Match a parallel fixture changing the global locale without
-            // making this app's settings draft dirty and blocking the test.
+            // Keep the draft clean so the connection test can start.
             nyaterm_i18n::apply_locale(language);
             app.run_provider_cloud_sync_test(cx);
         });

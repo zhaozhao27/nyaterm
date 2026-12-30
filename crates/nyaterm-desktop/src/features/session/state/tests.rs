@@ -40,7 +40,7 @@ fn host_key_prompt_accept_and_reject_restore_terminal_input_focus() {
     let mut cx = TestAppContext::single();
     let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
     let app = app_with_visible_local_session(&mut cx, root.path(), "terminal");
-    let cx = session_focus_test_window(&mut cx, &app);
+    let cx = &mut session_focus_test_window(&mut cx, &app);
 
     for choice in [HostKeyPromptChoice::Accept, HostKeyPromptChoice::Reject] {
         let (response_tx, response_rx) = mpsc::channel();
@@ -82,9 +82,7 @@ fn host_key_prompt_accept_and_reject_restore_terminal_input_focus() {
 #[test]
 fn host_key_prompt_overlay_keeps_its_content_height() {
     use crate::features::NyaTermApp;
-    use gpui::{
-        Context, Entity, IntoElement, Render, VisualTestContext, Window, div, prelude::*, px,
-    };
+    use gpui::{Context, Entity, IntoElement, Render, Window, div, prelude::*, px};
 
     struct HostKeyHost(Entity<NyaTermApp>);
 
@@ -118,8 +116,7 @@ fn host_key_prompt_overlay_keeps_its_content_height() {
             response_tx,
         });
     });
-    let (_, cx) = cx.add_window_view(|_, _| HostKeyHost(app));
-    let cx: &mut VisualTestContext = cx;
+    let (_, ref mut cx) = cx.add_window_view(|_, _| HostKeyHost(app));
     cx.run_until_parked();
     cx.update(|window, cx| {
         _ = window.draw(cx);
@@ -252,7 +249,7 @@ fn failed_ftp_retry_uses_edited_parameters_without_a_protocol_change() {
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
     let app = app_with_visible_local_session(&mut cx, root.path(), "source");
-    let cx = session_focus_test_window(&mut cx, &app);
+    let cx = &mut session_focus_test_window(&mut cx, &app);
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             record_ftp_failure(
@@ -303,7 +300,7 @@ fn failed_ftp_retry_still_rejects_a_real_protocol_change() {
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
     let app = app_with_visible_local_session(&mut cx, root.path(), "source");
-    let cx = session_focus_test_window(&mut cx, &app);
+    let cx = &mut session_focus_test_window(&mut cx, &app);
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             record_ftp_failure(
@@ -342,7 +339,7 @@ fn saved_failed_retry_rejects_deleted_and_changed_sources_without_a_built_config
         let mut cx = TestAppContext::single();
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = app_with_visible_local_session(&mut cx, root.path(), "source");
-        let cx = session_focus_test_window(&mut cx, &app);
+        let cx = &mut session_focus_test_window(&mut cx, &app);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
                 let mut request = pending("failed");
@@ -374,7 +371,7 @@ fn failed_retry_keeps_one_tab_and_preserves_presentation_on_preparation_failure(
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
     let app = app_with_visible_local_session(&mut cx, root.path(), "source");
-    let cx = session_focus_test_window(&mut cx, &app);
+    let cx = &mut session_focus_test_window(&mut cx, &app);
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             let placement = failed_start(
@@ -422,7 +419,7 @@ fn failed_retry_replaces_the_moved_tab_on_success_with_a_fresh_attempt() {
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
     let app = app_with_visible_local_session(&mut cx, root.path(), "source");
-    let cx = session_focus_test_window(&mut cx, &app);
+    let cx = &mut session_focus_test_window(&mut cx, &app);
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             let config = SessionLaunchConfig::Local(LocalSessionConfig {
@@ -495,7 +492,7 @@ fn failed_retry_uses_current_saved_configuration_and_retains_deleted_sources() {
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
     let app = app_with_visible_local_session(&mut cx, root.path(), "source");
-    let cx = session_focus_test_window(&mut cx, &app);
+    let cx = &mut session_focus_test_window(&mut cx, &app);
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             failed_start(app, "deleted", 1, None);
@@ -599,7 +596,7 @@ fn grouped_connection_failure_and_retry_fill_and_center_in_the_content_area() {
             .reserve_terminal_start_group(placement.request_sequence, group);
     });
     let fixture_app = app.clone();
-    let (_, cx) = cx.add_window_view(move |_, cx| {
+    let (_, ref mut cx) = cx.add_window_view(move |_, cx| {
         cx.observe(&fixture_app, |_, _, cx| cx.notify()).detach();
         StartupWorkspaceHost { app: fixture_app }
     });
@@ -665,7 +662,7 @@ impl gpui::Render for FailureViewHost {
 }
 
 #[test]
-fn selected_failed_and_retry_tabs_replace_the_previous_tab_highlight() {
+fn switching_tabs_moves_the_highlight_without_shifting_tab_bounds() {
     use crate::features::test_support::editor_document;
     use crate::models::{QuickSwitchItem, WorkspaceTabId};
     use gpui::VisualTestContext;
@@ -715,7 +712,7 @@ fn selected_failed_and_retry_tabs_replace_the_previous_tab_highlight() {
             (tab, highlight)
         });
         let fixture_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |_, cx| {
+        let (_, ref mut cx) = cx.add_window_view(move |_, cx| {
             cx.observe(&fixture_app, |_, _, cx| cx.notify()).detach();
             StartupWorkspaceHost { app: fixture_app }
         });
@@ -739,10 +736,15 @@ fn selected_failed_and_retry_tabs_replace_the_previous_tab_highlight() {
             assert_eq!(selected, ["failure"]);
         });
         let bounds = cx.debug_bounds(formal_tab).unwrap();
+        let failed_bounds = cx.debug_bounds("failed-session-tab-failure").unwrap();
         cx.simulate_click(bounds.center(), Default::default());
         draw_and_assert(cx, formal_highlight, &["failed-session-tab-active-failure"]);
-        let bounds = cx.debug_bounds("failed-session-tab-failure").unwrap();
-        cx.simulate_click(bounds.center(), Default::default());
+        assert_eq!(cx.debug_bounds(formal_tab), Some(bounds));
+        assert_eq!(
+            cx.debug_bounds("failed-session-tab-failure"),
+            Some(failed_bounds)
+        );
+        cx.simulate_click(failed_bounds.center(), Default::default());
         draw_and_assert(cx, "failed-session-tab-active-failure", &[formal_highlight]);
         app.update(cx, |app, cx| {
             let failed = app.session.start.take_failed_for_retry("failure").unwrap();
@@ -795,7 +797,7 @@ fn failure_view_reconnect_button_retries_the_selected_request() {
         app.sync_component_theme(cx);
     });
     let fixture_app = app.clone();
-    let (_, cx) = cx.add_window_view(move |_, cx| {
+    let (_, ref mut cx) = cx.add_window_view(move |_, cx| {
         cx.observe(&fixture_app, |_, _, cx| cx.notify()).detach();
         FailureViewHost {
             app: fixture_app,
@@ -854,7 +856,7 @@ fn real_failed_tabs_drag_both_directions_cancel_and_never_detach() {
             .layout_key()
         });
         let fixture_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |_, cx| {
+        let (_, ref mut cx) = cx.add_window_view(move |_, cx| {
             cx.observe(&fixture_app, |_, _, cx| cx.notify()).detach();
             FailureViewHost {
                 app: fixture_app,
@@ -905,8 +907,7 @@ fn real_failed_tabs_drag_both_directions_cancel_and_never_detach() {
         cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
         cx.run_until_parked();
         // Releases outside a drop target are cleaned by the existing hover clock.
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(20));
+        cx.advance_clock(std::time::Duration::from_millis(20));
         cx.run_until_parked();
         app.update(cx, |app, _| {
             let expected: Vec<String> = match (failed_source, action) {
@@ -1114,7 +1115,7 @@ fn remote_desktop_metadata(connection_id: &str) -> SessionRuntimeMetadata {
         ssh_multiplex_key: None,
         source_connection_id: Some(connection_id.to_string()),
         ai_execution_profile: AiExecutionProfile::Posix,
-        launch_config: SessionLaunchConfig::Rdp(rdp_session_config("rdp")),
+        launch_config: SessionLaunchConfig::Rdp(rdp_session_config("rdp").into()),
         disconnected: false,
     }
 }
@@ -1373,12 +1374,27 @@ fn no_totp_clock_without_a_code_on_screen() {
     );
 }
 
+#[test]
+fn password_change_only_accepts_matching_nonempty_responses() {
+    let mut state = totp_prompt_for_test(30);
+    state.request.password_change = true;
+    state.responses = vec![String::new(); 2];
+    assert!(!state.can_submit());
+    state.responses[0] = "fixture".into();
+    state.responses[1] = "different".into();
+    assert!(!state.can_submit());
+    state.responses[1] = "fixture".into();
+    assert!(state.can_submit());
+}
+
 fn totp_prompt_for_test(period: u64) -> KeyboardInteractivePromptState {
     let (response_tx, _response_rx) = mpsc::channel();
     // The receiver is dropped, which is fine: these tests never send a response.
     KeyboardInteractivePromptState {
         id: "keyboard-totp".to_string(),
         request: SshKeyboardInteractiveRequest {
+            server: Default::default(),
+            password_change: false,
             host: "example.test".to_string(),
             port: 22,
             username: "nya".to_string(),
@@ -1413,6 +1429,8 @@ fn otp_missing_entry_preserves_manual_timing_but_clears_refresh_timing() {
     prompts.activate_keyboard_interactive(KeyboardInteractivePromptState {
         id: "keyboard-1".to_string(),
         request: SshKeyboardInteractiveRequest {
+            server: Default::default(),
+            password_change: false,
             host: "example.test".to_string(),
             port: 22,
             username: "nya".to_string(),
@@ -1993,6 +2011,60 @@ fn session_catalog_owns_presentation_and_active_history_queries() {
         sessions.active_command_history_entry(1).as_deref(),
         Some("git status")
     );
+}
+
+#[test]
+fn command_history_search_is_case_insensitive_and_respects_source_filter() {
+    let test_dir = TestConfigDir::new("nyaterm-command-history-search-test");
+    let cx = TestAppContext::single();
+    let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let mut sessions = session_state(&cx, test_dir.path());
+    sessions.register_session_metadata("session-a", session_metadata("search", None));
+
+    sessions.record_command_history("session-a", "git status");
+    sessions.record_automatic_command_history(
+        "session-a",
+        "automatic-search",
+        "Git log --oneline",
+        "Git log --oneline",
+        super::command_history::CommandHistorySource::Ai,
+        false,
+    );
+    sessions.set_command_history_filter(
+        "session-a",
+        super::command_history::CommandHistoryFilter::Automatic,
+    );
+
+    let matches = sessions.session_history_search_snapshot("session-a", "  GIT ");
+    assert_eq!(
+        matches
+            .iter()
+            .map(|entry| entry.command.as_str())
+            .collect::<Vec<_>>(),
+        ["Git log --oneline"]
+    );
+    assert_eq!(
+        sessions
+            .session_history_search_snapshot("session-a", "")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn command_history_search_draft_survives_session_selection_changes() {
+    let test_dir = TestConfigDir::new("nyaterm-command-history-search-draft-test");
+    let cx = TestAppContext::single();
+    let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let mut sessions = session_state(&cx, test_dir.path());
+    sessions.register_session_metadata("first", session_metadata("first", None));
+    sessions.register_session_metadata("second", session_metadata("second", None));
+
+    sessions.set_command_history_search_draft("docker".to_string());
+    sessions.select_active_session("first");
+    sessions.select_active_session("second");
+
+    assert_eq!(sessions.command_history_search_draft(), "docker");
 }
 
 #[test]

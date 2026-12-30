@@ -117,6 +117,14 @@ pub(super) fn session_info_from_metadata(
             cols: config.cols,
             rows: config.rows,
         },
+        SessionLaunchConfig::Sftp(config) => SessionInfo {
+            id: session_id.to_string(),
+            name: config.ssh.name.clone(),
+            kind: SessionKind::Ssh,
+            working_dir: None,
+            cols: config.ssh.cols,
+            rows: config.ssh.rows,
+        },
         SessionLaunchConfig::Telnet(config) => SessionInfo {
             id: session_id.to_string(),
             name: config.name.clone(),
@@ -139,11 +147,11 @@ pub(super) fn session_info_from_metadata(
         },
         SessionLaunchConfig::Rdp(config) => SessionInfo {
             id: session_id.to_string(),
-            name: config.name.clone(),
+            name: config.session.name.clone(),
             kind: SessionKind::Rdp,
             working_dir: None,
-            cols: u16::try_from(config.display.width).unwrap_or(u16::MAX),
-            rows: u16::try_from(config.display.height).unwrap_or(u16::MAX),
+            cols: u16::try_from(config.session.display.width).unwrap_or(u16::MAX),
+            rows: u16::try_from(config.session.display.height).unwrap_or(u16::MAX),
         },
         SessionLaunchConfig::Spice(config) => SessionInfo {
             id: session_id.to_string(),
@@ -255,7 +263,9 @@ impl SessionFeatureState {
         let mut entries = Vec::with_capacity(session_ids.len());
         for session_id in session_ids {
             self.input_instances.remove(session_id);
+            self.invalidate_tray_sessions();
             let metadata = self.metadata.remove(session_id)?;
+            self.activity.changed();
             if let Some(files) = self.protocols.remote_files.get_mut(session_id) {
                 files.cancel_pending();
             }
@@ -338,7 +348,9 @@ impl SessionFeatureState {
         for entry in bundle.entries {
             let session_id = entry.session_id;
             self.renew_input_instance(&session_id);
+            self.invalidate_tray_sessions();
             self.metadata.insert(session_id.clone(), entry.metadata);
+            self.activity.changed();
             if let Some(notices) = entry.notices {
                 self.notices.insert(session_id.clone(), notices);
             }
@@ -443,6 +455,7 @@ impl SessionFeatureState {
             return false;
         }
         self.busy_actions.insert(session_id, action.to_string());
+        self.activity.changed();
         true
     }
     pub(in crate::features) fn begin_disconnect_action(&mut self, session_id: String) -> bool {
@@ -453,6 +466,7 @@ impl SessionFeatureState {
     }
     pub(in crate::features) fn finish_busy_action(&mut self, session_id: &str) {
         self.busy_actions.remove(session_id);
+        self.activity.changed();
     }
     pub(in crate::features) fn retain_busy_actions_for_live_sessions(&mut self) {
         self.busy_actions
@@ -473,6 +487,9 @@ impl SessionFeatureState {
     }
     /// A plain local shell: host tools run on this machine, no SSH involved.
     pub(in crate::features) fn is_local_pty(&self, session_id: &str) -> bool {
+        if crate::models::is_playback_session_id(session_id) {
+            return false;
+        }
         self.metadata.get(session_id).is_some_and(|metadata| {
             metadata.ssh_config.is_none()
                 && matches!(metadata.launch_config, SessionLaunchConfig::Local(_))
@@ -521,6 +538,9 @@ impl SessionFeatureState {
         &self,
         session_id: &str,
     ) -> Option<FileBrowserBackendKind> {
+        if crate::models::is_playback_session_id(session_id) {
+            return None;
+        }
         match self.session_info(session_id)?.kind {
             SessionKind::AdbShell | SessionKind::AdbFiles | SessionKind::AdbScreen => Some(
                 if self.metadata(session_id).is_some_and(
@@ -653,6 +673,7 @@ impl SessionFeatureState {
         &mut self,
         session_id: &str,
     ) -> Option<&mut SessionRuntimeMetadata> {
+        self.invalidate_tray_sessions();
         self.metadata.get_mut(session_id)
     }
     pub(in crate::features) fn has_session(&self, session_id: &str) -> bool {
@@ -712,7 +733,9 @@ impl SessionFeatureState {
             self.order.push(session_id.to_string());
         }
         self.renew_input_instance(session_id);
+        self.invalidate_tray_sessions();
         self.metadata.insert(session_id.to_string(), metadata);
+        self.activity.changed();
         if let Some(tab_placement) =
             tab_placement.map(|placement| self.start.resolve_placement(placement))
         {
@@ -745,7 +768,9 @@ impl SessionFeatureState {
     ) {
         self.renew_input_instance(session_id);
         metadata.temporary_encoding = None;
+        self.invalidate_tray_sessions();
         self.metadata.insert(session_id.to_string(), metadata);
+        self.activity.changed();
     }
     pub(in crate::features) fn replace_session_order_id(&mut self, old_id: &str, new_id: &str) {
         if let Some(id) = self.order.iter_mut().find(|id| id.as_str() == old_id) {
@@ -938,6 +963,10 @@ impl SessionFeatureState {
                 "{}@{}:{}",
                 config.username, config.host, config.port
             )),
+            SessionLaunchConfig::Sftp(config) => Some(format!(
+                "{}@{}:{}",
+                config.ssh.username, config.ssh.host, config.ssh.port
+            )),
             SessionLaunchConfig::Telnet(config) => Some(format!("{}:{}", config.host, config.port)),
             SessionLaunchConfig::Serial(config) => Some(format!(
                 "{} @ {} {}{}{}",
@@ -947,7 +976,9 @@ impl SessionFeatureState {
                 config.parity,
                 config.stop_bits
             )),
-            SessionLaunchConfig::Rdp(config) => Some(format!("{}:{}", config.host, config.port)),
+            SessionLaunchConfig::Rdp(config) => {
+                Some(format!("{}:{}", config.session.host, config.session.port))
+            }
             SessionLaunchConfig::Vnc(config) => Some(format!("{}:{}", config.host, config.port)),
             SessionLaunchConfig::Spice(config) => config
                 .public_endpoint()
@@ -961,6 +992,9 @@ impl SessionFeatureState {
             SessionLaunchConfig::Ssh(config) if !config.host.trim().is_empty() => {
                 Some(config.host.clone())
             }
+            SessionLaunchConfig::Sftp(config) if !config.ssh.host.trim().is_empty() => {
+                Some(config.ssh.host.clone())
+            }
             _ => None,
         }
     }
@@ -973,6 +1007,14 @@ impl SessionFeatureState {
                 Some(format!(
                     "ssh -p {} {}@{}",
                     config.port, config.username, config.host
+                ))
+            }
+            SessionLaunchConfig::Sftp(config)
+                if !config.ssh.username.trim().is_empty() && !config.ssh.host.trim().is_empty() =>
+            {
+                Some(format!(
+                    "sftp -P {} {}@{}",
+                    config.ssh.port, config.ssh.username, config.ssh.host
                 ))
             }
             _ => None,
@@ -1061,6 +1103,7 @@ impl SessionFeatureState {
         };
         let was_disconnected = metadata.disconnected;
         metadata.disconnected = false;
+        self.activity.changed();
         if was_disconnected {
             metadata.temporary_encoding = None;
             self.renew_input_instance(session_id);
@@ -1068,11 +1111,24 @@ impl SessionFeatureState {
         }
         was_disconnected
     }
+    // The tray sorts sessions by display name, independent of tab order and
+    // selection. Ordinary terminal output must not invalidate the menu.
+    pub(in crate::features) fn tray_revision(&self) -> u64 {
+        self.tray_revision
+    }
+
+    pub(super) fn invalidate_tray_sessions(&mut self) {
+        self.tray_revision = self.tray_revision.wrapping_add(1);
+    }
+
     pub(in crate::features) fn custom_name(&self, session_id: &str) -> Option<&str> {
         self.custom_names.get(session_id).map(String::as_str)
     }
     pub(in crate::features) fn set_custom_name(&mut self, session_id: String, name: String) {
-        self.custom_names.insert(session_id, name);
+        if self.custom_names.get(&session_id) != Some(&name) {
+            self.invalidate_tray_sessions();
+            self.custom_names.insert(session_id, name);
+        }
     }
     pub(in crate::features) fn dynamic_title(&self, session_id: &str) -> Option<&str> {
         self.dynamic_titles.get(session_id).map(String::as_str)
@@ -1082,6 +1138,10 @@ impl SessionFeatureState {
         session_id: &str,
         title: Option<String>,
     ) {
+        if self.dynamic_titles.get(session_id) == title.as_ref() {
+            return;
+        }
+        self.invalidate_tray_sessions();
         if let Some(title) = title {
             self.dynamic_titles.insert(session_id.to_string(), title);
         } else {
@@ -1139,6 +1199,7 @@ impl SessionFeatureState {
         self.tab_drag.take().is_some()
     }
     pub(in crate::features) fn migrate_session_presentation(&mut self, old_id: &str, new_id: &str) {
+        self.invalidate_tray_sessions();
         if !self.custom_names.contains_key(new_id)
             && let Some(custom_name) = self.custom_names.remove(old_id)
         {
@@ -1166,6 +1227,7 @@ impl SessionFeatureState {
         new_root: &str,
     ) {
         if let Some(custom_name) = self.custom_names.remove(old_root) {
+            self.invalidate_tray_sessions();
             self.custom_names.insert(new_root.to_string(), custom_name);
         }
         if let Some(color) = self.tab_colors.remove(old_root) {

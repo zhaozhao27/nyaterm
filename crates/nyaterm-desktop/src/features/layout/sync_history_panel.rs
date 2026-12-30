@@ -66,7 +66,7 @@ impl NyaTermApp {
                 conflict,
                 div()
                     .w_full()
-                    .h(px(nyaterm_ui::NYA_FORM_CONTROL_HEIGHT_PX))
+                    .h(px(self.effective_ui_metrics().form_control_height()))
                     .child(nyaterm_ui::NyaSelect::new(&select)),
             )
         });
@@ -142,7 +142,7 @@ impl NyaTermApp {
                     .py_6()
                     .px_3()
                     .text_center()
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_dimmed))
                     .child(if history.is_empty() {
                         t!("settings.historyNoEntries")
@@ -164,7 +164,7 @@ impl NyaTermApp {
                             .px_3()
                             .pt_3()
                             .pb_1()
-                            .text_size(px(10.))
+                            .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                             .font_weight(FontWeight(600.))
                             .text_color(rgb(palette.text_muted))
                             .child(day.clone()),
@@ -230,7 +230,7 @@ impl NyaTermApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(13.))
+                    .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
                     .font_weight(FontWeight(600.))
                     .text_color(rgb(palette.text))
                     .truncate()
@@ -241,7 +241,7 @@ impl NyaTermApp {
                     .min_w_0()
                     .max_w(gpui::relative(0.5))
                     .truncate()
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_muted))
                     .child(provider_label),
             );
@@ -260,7 +260,7 @@ impl NyaTermApp {
             .child(
                 div()
                     .pl_4()
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_muted))
                     .child(t!("settings.syncHistory.lastSuccess", value = last_success)),
             )
@@ -270,8 +270,8 @@ impl NyaTermApp {
                     this.child(
                         div()
                             .pl_4()
-                            .text_size(px(11.))
-                            .line_height(px(17.))
+                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                            .line_height(gpui::rems(1.0625))
                             .text_color(rgb(palette.text_muted))
                             .child(t!(
                                 "settings.syncHistory.operationNotice",
@@ -315,8 +315,8 @@ impl NyaTermApp {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight(700.))
+                                        .text_size(nyaterm_ui::typography::UI_COMPACT_REMS)
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(palette.warning))
                                         .child(if remote_inconsistent {
                                             t!("settings.syncRemoteIncompleteTitle")
@@ -329,7 +329,7 @@ impl NyaTermApp {
                             div()
                                 .px_3()
                                 .py_2()
-                                .text_size(px(11.))
+                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                 .text_color(rgb(palette.text))
                                 .child(if remote_inconsistent {
                                     t!("settings.syncHistory.incompleteHint")
@@ -354,7 +354,7 @@ impl NyaTermApp {
                                         .py_1()
                                         .child(
                                             div()
-                                                .text_size(px(10.))
+                                                .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                                                 .text_color(rgb(palette.text_muted))
                                                 .child(t!("settings.providerLabel")),
                                         )
@@ -364,7 +364,7 @@ impl NyaTermApp {
                                                 .font_family(
                                                     crate::features::shell::gpui_code_font_family(),
                                                 )
-                                                .text_size(px(11.))
+                                                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                 .text_color(rgb(palette.text))
                                                 .child(format_cloud_provider(&preview.provider)),
                                         ),
@@ -380,7 +380,7 @@ impl NyaTermApp {
                                             .py_1()
                                             .child(
                                                 div()
-                                                    .text_size(px(10.))
+                                                    .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
                                                     .text_color(rgb(palette.text_muted))
                                                     .child(
                                                         t!("settings.currentRemoteSnapshot"),
@@ -391,7 +391,7 @@ impl NyaTermApp {
                                                     .font_family(
                                                         crate::features::shell::gpui_code_font_family(),
                                                     )
-                                                    .text_size(px(11.))
+                                                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                                                     .text_color(rgb(palette.text))
                                                     .child(truncate_preview(&revision, 16)),
                                             ),
@@ -466,8 +466,8 @@ impl NyaTermApp {
                                 .when(overwrite_blocked, |this| {
                                     this.child(
                                         div()
-                                            .text_size(px(11.))
-                                            .line_height(px(16.))
+                                            .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
+                                            .line_height(gpui::rems(1.0))
                                             .text_color(rgb(palette.warning))
                                             .child(t!("settings.overwriteBlockedNotice")),
                                     )
@@ -475,7 +475,7 @@ impl NyaTermApp {
                         ),
                 )
             })
-            .child(div().px_3().pt_3().text_size(px(12.)).font_weight(FontWeight(600.))
+            .child(div().px_3().pt_3().text_size(nyaterm_ui::typography::UI_COMPACT_REMS).font_weight(FontWeight(600.))
                 .text_color(rgb(palette.text)).child(t!("settings.syncHistory.title")))
             .child(filters)
             .child(
@@ -582,7 +582,7 @@ mod tests {
         let app = test_app(&mut cx, test_dir.path());
         cx.update_entity(&app, |app, _| app.cloud_sync.toggle_enabled());
         let host_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
+        let (_, ref mut cx) = cx.add_window_view(move |window, cx| {
             let host = cx.new(|_| SidebarHost { app: host_app });
             nya_root(host, window, cx)
         });
@@ -652,7 +652,7 @@ mod tests {
                 .unwrap();
         });
         let host_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
+        let (_, ref mut cx) = cx.add_window_view(move |window, cx| {
             let host = cx.new(|_| SidebarHost { app: host_app });
             nya_root(host, window, cx)
         });
@@ -688,11 +688,10 @@ mod tests {
         let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = test_app(&mut cx, test_dir.path());
         let host_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
+        let (_, ref mut cx) = cx.add_window_view(move |window, cx| {
             let host = cx.new(|_| SidebarHost { app: host_app });
             nya_root(host, window, cx)
         });
-        let cx: &mut VisualTestContext = cx;
 
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
@@ -705,7 +704,7 @@ mod tests {
             assert!(app.read(cx).settings.config_path_prompt_active());
             assert!(!app.read(cx).settings.snapshot_password_prompt_active());
         });
-        cx.simulate_path_prompt_response(|options| {
+        cx.platform().simulate_path_prompt_response(|options| {
             assert!(options.files);
             assert!(!options.directories);
             assert!(!options.multiple);
@@ -725,7 +724,8 @@ mod tests {
         });
         draw(cx);
         let path = std::path::PathBuf::from("C:/backups/config.nya");
-        cx.simulate_path_prompt_response(move |_| Some(vec![path.clone()]));
+        cx.platform()
+            .simulate_path_prompt_response(move |_| Some(vec![path.clone()]));
         draw(cx);
         assert!(
             cx.debug_bounds("snapshot-password-dialog-content")
@@ -761,11 +761,10 @@ mod tests {
                 .replace_settings(settings, Default::default());
         });
         let host_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
+        let (_, ref mut cx) = cx.add_window_view(move |window, cx| {
             let host = cx.new(|_| SidebarHost { app: host_app });
             nya_root(host, window, cx)
         });
-        let cx: &mut VisualTestContext = cx;
         click_action(cx, "sync-history-push-now");
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -800,11 +799,10 @@ mod tests {
         let _test_app_cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = test_app(&mut cx, test_dir.path());
         let host_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
+        let (_, ref mut cx) = cx.add_window_view(move |window, cx| {
             let host = cx.new(|_| SidebarHost { app: host_app });
             nya_root(host, window, cx)
         });
-        let cx: &mut VisualTestContext = cx;
         for (id, trigger) in [
             ("sync-history-push-now", "manual_provider_push"),
             ("sync-history-pull-now", "manual_provider_pull"),
@@ -869,11 +867,10 @@ mod tests {
             app.apply_auto_cloud_sync_result(&Err(CloudSyncError::Conflict(Box::new(preview))), cx);
         });
         let host_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
+        let (_, ref mut cx) = cx.add_window_view(move |window, cx| {
             let host = cx.new(|_| SidebarHost { app: host_app });
             nya_root(host, window, cx)
         });
-        let cx: &mut VisualTestContext = cx;
         draw(cx);
         let viewport = cx
             .debug_bounds("cloud-sync-branch-scroll")
@@ -919,7 +916,7 @@ mod tests {
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = test_app(&mut cx, dir.path());
         let host_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
+        let (_, ref mut cx) = cx.add_window_view(move |window, cx| {
             let host = cx.new(|_| SidebarHost { app: host_app });
             nya_root(host, window, cx)
         });
@@ -948,7 +945,7 @@ mod tests {
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = test_app(&mut cx, dir.path());
         let host_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
+        let (_, ref mut cx) = cx.add_window_view(move |window, cx| {
             let host = cx.new(|_| SidebarHost { app: host_app });
             nya_root(host, window, cx)
         });
@@ -996,7 +993,7 @@ mod tests {
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = test_app(&mut cx, dir.path());
         let host_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
+        let (_, ref mut cx) = cx.add_window_view(move |window, cx| {
             let host = cx.new(|_| SidebarHost { app: host_app });
             nya_root(host, window, cx)
         });
@@ -1051,7 +1048,7 @@ mod tests {
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = test_app(&mut cx, dir.path());
         let host_app = app.clone();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
+        let (_, ref mut cx) = cx.add_window_view(move |window, cx| {
             let host = cx.new(|_| SidebarHost { app: host_app });
             nya_root(host, window, cx)
         });

@@ -19,6 +19,7 @@ pub(in crate::features::connections::connection_runtime) enum ConnectionEditorVa
     AndroidUnsupported,
     AndroidHostInvalid,
     AndroidDirectoryInvalid,
+    AndroidDirectoryNul,
     PortInvalid,
     TelnetKeepAliveIntervalInvalid,
     UsernameRequired,
@@ -37,6 +38,7 @@ pub(in crate::features::connections::connection_runtime) enum ConnectionEditorVa
     VncPasswordTooLong,
     VncUsernameTooLong,
     PostLoginCommandRequired,
+    PostLoginRulesInvalid,
     PostLoginDelayInvalid,
     SftpShellDetectionTimeoutInvalid,
     FtpAuthModeUnsupported,
@@ -77,6 +79,9 @@ impl From<ConnectionValidationError> for ConnectionEditorValidationError {
             ConnectionValidationError::VncPasswordTooLong => Self::VncPasswordTooLong,
             ConnectionValidationError::PostLoginCommandRequired => Self::PostLoginCommandRequired,
             ConnectionValidationError::PostLoginDelayInvalid => Self::PostLoginDelayInvalid,
+            ConnectionValidationError::PostLoginInteractiveRulesInvalid => {
+                Self::PostLoginRulesInvalid
+            }
             ConnectionValidationError::SftpShellDetectionTimeoutInvalid => {
                 Self::SftpShellDetectionTimeoutInvalid
             }
@@ -91,13 +96,7 @@ pub(in crate::features::connections::connection_runtime) fn validate_editor_acco
     if editor.uses_mstsc_rdp() {
         return Ok(());
     }
-    let identity = matches!(
-        editor.kind,
-        ConnectionKindTab::Et
-            | ConnectionKindTab::Mosh
-            | ConnectionKindTab::Ssh
-            | ConnectionKindTab::Telnet
-    );
+    let identity = editor.kind.uses_account_identity();
     let password_active = editor.auth_mode == "password"
         && !(editor.kind == ConnectionKindTab::Vnc && editor.vnc_security.mode == "none");
     let id = if identity {

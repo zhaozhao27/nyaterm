@@ -8,6 +8,7 @@ use crate::features::settings::SettingsPersistenceDomain;
 use crate::features::test_support::{
     app_with_visible_local_session, app_with_visible_ssh_session, session_focus_test_window,
 };
+use gpui::TestBackgroundExecutorExt as _;
 use gpui::{
     App, AppContext as _, Entity, KeyDownEvent, Keystroke, TestAppContext, VisualTestContext,
 };
@@ -226,7 +227,7 @@ fn local_properties_load_from_the_captured_pane_without_changing_the_sidebar(
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     let sidebar_path = cx.read(|cx| app.read(cx).transfer.browser_view().path.to_string());
@@ -284,7 +285,7 @@ fn reopening_properties_drops_the_previous_request_and_loading_errors_stay_in_th
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     let selection = |name: &str| crate::features::file_manager::operations::FileManagerSelection {
@@ -370,7 +371,7 @@ fn opening_an_sftp_session_loads_the_local_pane_without_a_manual_refresh(cx: &mu
             "opening the view must start the local load"
         );
     });
-    let cx = session_focus_test_window(cx, &app);
+    let cx = &mut session_focus_test_window(cx, &app);
     wait_for(cx, "initial local listing", |cx| {
         let local = workspace.read(cx).pane(PaneId::Right);
         !local.loading && local.last_successful_path.is_some()
@@ -396,6 +397,214 @@ fn opening_an_sftp_session_loads_the_local_pane_without_a_manual_refresh(cx: &mu
 }
 
 #[gpui::test]
+fn a_standalone_sftp_view_waits_for_the_backend_before_its_first_listing(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let root = TestTempDir::new("nyaterm-sftp-initial-readiness");
+    let session_id = "sftp-initial-readiness";
+    let app = app_with_visible_ssh_session(cx, root.path(), session_id);
+    let workspace = app.update(cx, |app, cx| {
+        let mut ssh = app
+            .session
+            .metadata(session_id)
+            .and_then(|metadata| metadata.ssh_config.clone())
+            .expect("ssh config");
+        // A standalone SFTP connection is file-only from the start.
+        ssh.runtime_mode = nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp;
+        app.session.metadata_mut(session_id).unwrap().ssh_config = Some(ssh.clone());
+        app.session.metadata_mut(session_id).unwrap().launch_config =
+            crate::models::SessionLaunchConfig::Sftp(Box::new(crate::models::SftpLaunchConfig {
+                ssh: Box::new(ssh),
+                initial_directory: "/srv/data".into(),
+                local_initial_directory: String::new(),
+            }));
+        app.ensure_sftp_session_view(session_id, cx);
+        app.file_manager
+            .workspace(&format!("sftp-{session_id}"))
+            .unwrap()
+    });
+    cx.read(|cx| {
+        let left = workspace.read(cx).pane(PaneId::Left);
+        // The saved directory seeds the pane, but nothing is requested before
+        // the session reports its runtime mode.
+        assert_eq!(left.path.display_path, "/srv/data");
+        assert_eq!(left.generation, 0, "no listing before the backend is ready");
+        assert!(left.error.is_none());
+        assert!(!left.loading);
+        // The pane says it is connecting instead of looking like an empty tree.
+        assert!(left.waiting_for_backend);
+    });
+    app.update(cx, |app, cx| {
+        app.session
+            .metadata_mut(session_id)
+            .unwrap()
+            .confirmed_ssh_runtime_mode =
+            Some(nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp);
+        app.ensure_sftp_session_view(session_id, cx);
+    });
+    cx.read(|cx| {
+        let left = workspace.read(cx).pane(PaneId::Left);
+        assert!(
+            left.generation > 0,
+            "the confirmation must start the first listing"
+        );
+        assert!(!left.waiting_for_backend);
+    });
+}
+
+#[gpui::test]
+fn a_failed_first_listing_is_retried_across_the_handshake_window(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let root = TestTempDir::new("nyaterm-sftp-initial-retry");
+    let session_id = "sftp-initial-retry";
+    let app = app_with_visible_ssh_session(cx, root.path(), session_id);
+    let workspace = app.update(cx, |app, cx| {
+        let mut ssh = app
+            .session
+            .metadata(session_id)
+            .and_then(|metadata| metadata.ssh_config.clone())
+            .expect("ssh config");
+        ssh.runtime_mode = nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp;
+        let metadata = app.session.metadata_mut(session_id).unwrap();
+        metadata.launch_config =
+            crate::models::SessionLaunchConfig::Sftp(Box::new(crate::models::SftpLaunchConfig {
+                ssh: Box::new(ssh),
+                initial_directory: "/srv/data".into(),
+                local_initial_directory: String::new(),
+            }));
+        metadata.confirmed_ssh_runtime_mode =
+            Some(nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp);
+        // No SSH configuration means the remote service cannot be resolved, so
+        // the first listing fails synchronously and the retry schedule is all
+        // that can move the pane.
+        metadata.ssh_config = None;
+        app.ensure_sftp_session_view(session_id, cx);
+        app.file_manager
+            .workspace(&format!("sftp-{session_id}"))
+            .unwrap()
+    });
+    cx.read(|cx| {
+        let left = workspace.read(cx).pane(PaneId::Left);
+        assert!(left.error.is_some(), "the first attempt fails");
+        assert_eq!(left.generation, 1);
+        assert!(left.last_successful_path.is_none());
+    });
+    let cx = &mut session_focus_test_window(cx, &app);
+    let generation =
+        |cx: &mut VisualTestContext| cx.read(|cx| workspace.read(cx).pane(PaneId::Left).generation);
+    // A retry that only waits for the next frame would never reach a backend
+    // that needs seconds to come up, so each wait is advanced through.
+    for (delay, expected) in [
+        (Duration::from_millis(400), 2),
+        (Duration::from_millis(1_200), 3),
+        (Duration::from_secs(3), 4),
+        (Duration::from_secs(5), 5),
+    ] {
+        cx.advance_clock(delay);
+        cx.run_until_parked();
+        assert_eq!(generation(cx), expected, "retry after {delay:?}");
+    }
+    // The budget stops a permanently broken endpoint from looping.
+    cx.advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
+    assert_eq!(generation(cx), 5);
+}
+
+#[gpui::test]
+fn a_permission_failure_does_not_spend_the_retry_budget(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let root = TestTempDir::new("nyaterm-sftp-permanent-failure");
+    let session_id = "sftp-permanent-failure";
+    let app = app_with_visible_ssh_session(cx, root.path(), session_id);
+    let workspace = app.update(cx, |app, cx| {
+        let mut ssh = app
+            .session
+            .metadata(session_id)
+            .and_then(|metadata| metadata.ssh_config.clone())
+            .expect("ssh config");
+        ssh.runtime_mode = nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp;
+        let metadata = app.session.metadata_mut(session_id).unwrap();
+        metadata.launch_config =
+            crate::models::SessionLaunchConfig::Sftp(Box::new(crate::models::SftpLaunchConfig {
+                ssh: Box::new(ssh),
+                initial_directory: "/srv/data".into(),
+                local_initial_directory: String::new(),
+            }));
+        metadata.confirmed_ssh_runtime_mode =
+            Some(nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp);
+        metadata.ssh_config = None;
+        app.ensure_sftp_session_view(session_id, cx);
+        app.file_manager
+            .workspace(&format!("sftp-{session_id}"))
+            .unwrap()
+    });
+    let manager_id = format!("sftp-{session_id}");
+    let key = format!("{manager_id}/{}", PaneId::Left.as_str());
+    app.update(cx, |app, cx| {
+        // The first attempt failed; say it was caused by refused credentials.
+        workspace.update(cx, |workspace, cx| {
+            workspace.pane_mut(PaneId::Left).error = Some("sftp: Permission denied".into());
+            cx.notify();
+        });
+        let spent = app.file_manager.initial_reloads.get(&key).copied();
+        assert_eq!(spent, Some(1), "the failure alone spent one retry");
+        app.retry_file_manager_initial_listing(manager_id, PaneId::Left, cx);
+        assert_eq!(
+            app.file_manager.initial_reloads.get(&key).copied(),
+            Some(1),
+            "a permanent failure must not spend another retry"
+        );
+    });
+}
+
+#[gpui::test]
+fn reconnecting_restores_the_initial_listing_budget(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let root = TestTempDir::new("nyaterm-sftp-reconnect-budget");
+    let session_id = "sftp-reconnect-budget";
+    let app = app_with_visible_ssh_session(cx, root.path(), session_id);
+    let workspace = app.update(cx, |app, cx| {
+        let mut ssh = app
+            .session
+            .metadata(session_id)
+            .and_then(|metadata| metadata.ssh_config.clone())
+            .expect("ssh config");
+        ssh.runtime_mode = nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp;
+        let metadata = app.session.metadata_mut(session_id).unwrap();
+        metadata.launch_config =
+            crate::models::SessionLaunchConfig::Sftp(Box::new(crate::models::SftpLaunchConfig {
+                ssh: Box::new(ssh),
+                initial_directory: "/srv/data".into(),
+                local_initial_directory: String::new(),
+            }));
+        metadata.confirmed_ssh_runtime_mode =
+            Some(nyaterm_core::models::ssh_runtime::SshRuntimeMode::Sftp);
+        metadata.ssh_config = None;
+        app.ensure_sftp_session_view(session_id, cx);
+        app.file_manager
+            .workspace(&format!("sftp-{session_id}"))
+            .unwrap()
+    });
+    let manager_id = format!("sftp-{session_id}");
+    let key = format!("{manager_id}/{}", PaneId::Left.as_str());
+    app.update(cx, |app, cx| {
+        for _ in 0..4 {
+            app.retry_file_manager_initial_listing(manager_id.clone(), PaneId::Left, cx);
+        }
+        assert_eq!(
+            app.file_manager.initial_reloads.get(&key).copied(),
+            Some(4),
+            "the retries are spent on the current connection"
+        );
+        app.mark_file_manager_session_disconnected(session_id, true, cx);
+        assert!(
+            app.file_manager.initial_reloads.is_empty(),
+            "a reconnect must start with fresh retries"
+        );
+        assert!(workspace.read(cx).pane(PaneId::Left).disconnected);
+    });
+}
+
+#[gpui::test]
 fn navigation_releases_workspace_before_app_updates_the_same_pane(cx: &mut TestAppContext) {
     // Directory listings use real blocking workers, which wake the test executor.
     cx.executor().allow_parking();
@@ -404,7 +613,7 @@ fn navigation_releases_workspace_before_app_updates_the_same_pane(cx: &mut TestA
     std::fs::write(root.path().join("navigation.txt"), "fixture").unwrap();
     let path = root.path().to_string_lossy().into_owned();
     let workspace = workspace(cx, &app, &path);
-    let cx = session_focus_test_window(cx, &app);
+    let cx = &mut session_focus_test_window(cx, &app);
 
     for pane_id in [PaneId::Left, PaneId::Right] {
         cx.update(|window, cx| {
@@ -446,7 +655,7 @@ fn copy_and_move_shortcuts_can_read_the_originating_workspace(cx: &mut TestAppCo
     let root = TestTempDir::new("nyaterm-file-manager-shortcut-reentrancy");
     let app = app_with_visible_local_session(cx, root.path(), "file-manager-test");
     let workspace = workspace(cx, &app, &root.path().to_string_lossy());
-    let cx = session_focus_test_window(cx, &app);
+    let cx = &mut session_focus_test_window(cx, &app);
 
     // Both commands consult the workspace even when no files are selected.
     for key in ["f5", "f6"] {
@@ -475,7 +684,7 @@ fn layout_save_reads_the_workspace_after_its_listener_finishes(cx: &mut TestAppC
     let root = TestTempDir::new("nyaterm-file-manager-layout-reentrancy");
     let app = app_with_visible_local_session(cx, root.path(), "file-manager-test");
     let workspace = workspace(cx, &app, &root.path().to_string_lossy());
-    let cx = session_focus_test_window(cx, &app);
+    let cx = &mut session_focus_test_window(cx, &app);
 
     cx.update(|window, cx| {
         workspace.update(cx, |workspace, cx| {
@@ -581,7 +790,7 @@ fn context_action_bar_copy_keeps_the_original_selection_after_focus_changes(
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     let row = cx.debug_bounds("file-manager-row-left-alpha").unwrap();
@@ -639,7 +848,7 @@ fn source_dropdown_switches_a_narrow_pane_and_releases_the_workspace(cx: &mut Te
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     let source = cx.debug_bounds("file-manager-source-left").unwrap();
@@ -677,7 +886,7 @@ fn search_opens_on_typing_and_escape_clears_then_restores_list_focus(cx: &mut Te
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     cx.update(|window, cx| {
@@ -743,7 +952,7 @@ fn f2_opens_rename_while_search_input_is_focused(cx: &mut TestAppContext) {
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     // The fixture window does not trigger the workspace's initial
@@ -872,7 +1081,7 @@ fn f2_opens_rename_while_path_input_is_focused(cx: &mut TestAppContext) {
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     // The fixture window does not trigger the workspace's initial
@@ -930,7 +1139,7 @@ fn f2_with_modifier_keys_does_not_open_rename(cx: &mut TestAppContext) {
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     // The fixture window does not trigger the workspace's initial
@@ -986,7 +1195,7 @@ fn f2_without_selection_does_not_open_rename(cx: &mut TestAppContext) {
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     // The fixture window does not trigger the workspace's initial
@@ -1040,7 +1249,7 @@ fn f2_keeps_search_text_while_rename_dialog_is_open(cx: &mut TestAppContext) {
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     // The fixture window does not trigger the workspace's initial
@@ -1112,7 +1321,7 @@ fn child_menu_keeps_endpoint_identity_and_discards_a_closed_request(cx: &mut Tes
     let app = app_with_visible_local_session(cx, root.path(), "file-manager-test");
     let path = RemoteFilePath::new(root.path().to_string_lossy());
     let workspace = workspace(cx, &app, &path.display_path);
-    let cx = session_focus_test_window(cx, &app);
+    let cx = &mut session_focus_test_window(cx, &app);
     cx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.file_manager_children(
@@ -1236,7 +1445,7 @@ fn breadcrumb_popup_mouse_and_keyboard_navigation_keep_the_original_path(cx: &mu
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     for keyboard in [false, true] {
         cx.update(|window, cx| {
@@ -1288,7 +1497,7 @@ fn editing_a_restored_path_resolves_home_without_navigating_and_expands_tilde(
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     cx.update(|window, cx| {
@@ -1362,7 +1571,7 @@ fn parent_listing_reveals_selected_directory_after_list_layout(cx: &mut TestAppC
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     let row = cx.debug_bounds("file-manager-row-left-item1500").unwrap();
@@ -1405,7 +1614,7 @@ fn measured_workspace_switches_to_single_pane_and_keeps_input_focus(cx: &mut Tes
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) = cx.add_window_view({
+    let (_, ref mut cx) = cx.add_window_view({
         let fixture = fixture.clone();
         move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx)
     });
@@ -1558,7 +1767,7 @@ fn either_pane_swap_button_keeps_search_selection_and_focus_with_the_source(
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
 
@@ -1714,7 +1923,7 @@ fn rendered_context_menu_keeps_multi_selection_and_activates_the_clicked_pane(
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     let left = cx.debug_bounds("file-manager-row-left-alpha").unwrap();
@@ -1789,7 +1998,7 @@ fn system_file_drop_on_an_offline_adb_pane_paints_a_localized_error_notification
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     cx.update(|window, cx| {
         app.update(cx, |app, _| {
@@ -1862,7 +2071,7 @@ fn system_file_drop_on_a_directory_row_uses_its_local_identity_and_actual_destin
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
@@ -1930,7 +2139,7 @@ fn clipboard_internal_cut_to_local_runs_once_and_refreshes_the_target(cx: &mut T
     let entries = nyaterm_files::file_browser::FileBrowserService::local()
         .list_dir_path(&RemoteFilePath::new(root.join("source").to_string_lossy()))
         .unwrap();
-    let cx = session_focus_test_window(cx, &app);
+    let cx = &mut session_focus_test_window(cx, &app);
     cx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.start_transfer_event_drain(cx);
@@ -1992,7 +2201,7 @@ fn replacing_file_clipboard_with_text_prevents_stale_file_paste(cx: &mut TestApp
         .into_iter()
         .filter(|entry| entry.name == "source.txt")
         .collect();
-    let cx = session_focus_test_window(cx, &app);
+    let cx = &mut session_focus_test_window(cx, &app);
     cx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.capture_file_clipboard(PaneEndpoint::Local, entries, false, cx);
@@ -2001,7 +2210,10 @@ fn replacing_file_clipboard_with_text_prevents_stale_file_paste(cx: &mut TestApp
                 "capture must populate internal clipboard"
             );
             assert!(app.can_paste_transfer_file_clipboard(cx));
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string("ordinary text".into()));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                gpui::ClipboardItem::new_string("ordinary text".into()),
+            );
             assert!(!app.can_paste_transfer_file_clipboard(cx));
             app.paste_file_clipboard(PaneEndpoint::Local, path, cx);
             assert!(
@@ -2028,7 +2240,7 @@ fn path_completion_fills_without_navigating_then_enters_and_escapes_in_two_steps
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.advance_clock(Duration::from_millis(20));
             if cx.read(&condition) {
                 break;
             }
@@ -2060,7 +2272,7 @@ fn path_completion_fills_without_navigating_then_enters_and_escapes_in_two_steps
         workspace: workspace.clone(),
         width: 900.,
     });
-    let (_, cx) =
+    let (_, ref mut cx) =
         cx.add_window_view(move |window, cx| nyaterm_ui::nya_root(fixture.clone(), window, cx));
     draw_file_manager(cx);
     cx.update(|window, cx| {

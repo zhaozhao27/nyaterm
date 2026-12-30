@@ -11,6 +11,45 @@ use crate::models::{SecurityAuthTab, SecurityUnlockAction, SettingsTab};
 
 use super::jobs::{SecurityStoreLocation, load_security_catalog};
 
+fn unlock_title_key(action: Option<&SecurityUnlockAction>) -> &'static str {
+    use SecurityUnlockAction as Action;
+
+    let Some(action) = action else {
+        return "secretUnlock.unlockTitle";
+    };
+    match action {
+        Action::RevealPassword(_)
+        | Action::RevealAccountPassword { .. }
+        | Action::RevealConnectionPassword { .. } => "secretUnlock.viewPassword",
+        Action::CopyPassword(_) => "secretUnlock.copyPassword",
+        Action::SendPassword(_) => "passwordManager.sendToSession",
+        Action::SavePasswordEditor(_) => "secretUnlock.saveAccount",
+        Action::DeletePassword(_) => "secretUnlock.deletePassword",
+        Action::ViewPrivateKey(_) => "settings.viewPrivateKey",
+        Action::OpenKeyEditor(_) => "securityAuth.editKeyTitle",
+        Action::ExportKey(_) => "securityAuth.exportKey",
+        Action::CopyPublicKey(_) => "securityAuth.copyPublicKey",
+        Action::CreateAccountCredential(_) | Action::OpenCredentialEditor(None) => {
+            "credentialManager.editorAddTitle"
+        }
+        Action::OpenCredentialEditor(Some(_)) => "credentialManager.editorEditTitle",
+        Action::ToggleCredentialEnabled(_) => "secretUnlock.toggleCredential",
+        Action::RevealCredential(_) => "secretUnlock.viewCredential",
+        Action::CopyCredentialPassword(_) => "secretUnlock.copyPassword",
+        Action::DeleteCredential(_) => "secretUnlock.deleteCredential",
+    }
+}
+
+fn unlock_description_key(action: Option<&SecurityUnlockAction>) -> &'static str {
+    match action {
+        None => "secretUnlock.unlockDescription",
+        Some(
+            SecurityUnlockAction::DeletePassword(_) | SecurityUnlockAction::DeleteCredential(_),
+        ) => "secretUnlock.deleteDescription",
+        Some(_) => "secretUnlock.actionDescription",
+    }
+}
+
 impl NyaTermApp {
     pub(in crate::features) fn security_secrets_locked(&self) -> bool {
         self.settings.summary().has_master_password && !self.security.secrets_unlocked()
@@ -24,6 +63,10 @@ impl NyaTermApp {
     ) -> bool {
         if self.settings.summary().has_master_password && self.security.secrets_unlocked() {
             return true;
+        }
+        // Keep the operation shown in the active dialog bound to its verification.
+        if self.security.unlock_prompt_open() || self.security.master_required_prompt_open() {
+            return false;
         }
         self.security.set_pending_unlock_action(pending_action);
         self.open_security_unlock_prompt(window, cx);
@@ -77,12 +120,15 @@ impl NyaTermApp {
         let generation = self.security.bind_unlock_window(origin);
         self.forget_text_inputs("security.unlock.password");
         let field = self.text_input("security.unlock.password", "", TextInputSetup::masked(), cx);
+        let action = self.security.pending_unlock_action();
+        let title_key = unlock_title_key(action);
+        let description_key = unlock_description_key(action);
         let dialog = self.open_cancellable_form_dialog(
             (
-                t!("secretUnlock.unlockTitle").to_string(),
+                t!(title_key).to_string(),
                 384.,
                 t!("secretUnlock.unlock").to_string(),
-                |app, _, cx| app.security_unlock_prompt(cx),
+                move |app, _, cx| app.security_unlock_prompt(description_key, cx),
                 move |app, window, cx| {
                     if app.security.unlock_dialog_matches(generation, origin) {
                         app.submit_security_unlock(window, cx);
@@ -330,6 +376,9 @@ impl NyaTermApp {
             SecurityUnlockAction::RevealCredential(id) => {
                 self.reveal_security_credential_password(id, window, cx);
             }
+            SecurityUnlockAction::CopyCredentialPassword(id) => {
+                self.copy_security_credential_password(id, window, cx);
+            }
             SecurityUnlockAction::DeleteCredential(id) => {
                 self.request_delete_security_credential(id, window, cx);
             }
@@ -346,6 +395,7 @@ impl NyaTermApp {
         self.security.cancel_unlock_prompt();
         self.security.close_master_required_prompt();
         self.forget_text_inputs("security.unlock.password");
+        self.close_security_search(window, cx);
         self.security.set_auth_tab(tab);
         self.dismiss_snapshot_prompts(cx);
         window.close_all_nya_dialogs(cx);
@@ -407,15 +457,11 @@ mod tests {
         }
     }
 
-    fn hosted<'a>(
-        cx: &'a mut TestAppContext,
+    fn hosted(
+        cx: &mut TestAppContext,
         root: &Path,
         has_master: bool,
-    ) -> (
-        Entity<NyaTermApp>,
-        &'a mut VisualTestContext,
-        Rc<Cell<usize>>,
-    ) {
+    ) -> (Entity<NyaTermApp>, VisualTestContext, Rc<Cell<usize>>) {
         let app = app_with_visible_local_session(cx, root, "unlock-fixture");
         app.update(cx, |app, cx| {
             let mut summary = app.settings.summary().clone();
@@ -466,11 +512,47 @@ mod tests {
     }
 
     #[gpui::test]
+    fn security_unlock_keeps_the_displayed_operation_until_cancelled(cx: &mut TestAppContext) {
+        use super::{unlock_description_key, unlock_title_key};
+        use crate::models::SecurityUnlockAction;
+
+        let root = TestTempDir::new("nyaterm-unlock-operation");
+        let (app, ref mut cx, _) = hosted(cx, root.path(), true);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.request_delete_security_password("id".into(), window, cx);
+                app.reveal_security_password("id".into(), window, cx);
+                let action = app.security.pending_unlock_action();
+                assert_eq!(unlock_title_key(action), "secretUnlock.deletePassword");
+                assert_eq!(
+                    unlock_description_key(action),
+                    "secretUnlock.deleteDescription"
+                );
+            });
+        });
+        draw(cx);
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                unlock_title_key(app.security.pending_unlock_action()),
+                "secretUnlock.unlockTitle"
+            );
+        });
+        let view = SecurityUnlockAction::RevealPassword("id".into());
+        assert_eq!(unlock_title_key(Some(&view)), "secretUnlock.viewPassword");
+        assert_eq!(
+            unlock_description_key(Some(&view)),
+            "secretUnlock.actionDescription"
+        );
+    }
+
+    #[gpui::test]
     fn ssh_key_edit_requires_successful_unlock_and_resumes_the_selected_key(
         cx: &mut TestAppContext,
     ) {
         let root = TestTempDir::new("nyaterm-key-edit-unlock");
-        let (app, cx, _) = hosted(cx, root.path(), true);
+        let (app, ref mut cx, _) = hosted(cx, root.path(), true);
         install_key_fixture(&app, cx);
         // Exercise authorization and late-result handling with a deterministic
         // rejected job instead of waking GPUI's test scheduler from a real worker.
@@ -514,7 +596,7 @@ mod tests {
     #[gpui::test]
     fn ssh_key_edit_cancelled_unlock_does_not_open_editor(cx: &mut TestAppContext) {
         let root = TestTempDir::new("nyaterm-key-edit-cancel");
-        let (app, cx, _) = hosted(cx, root.path(), true);
+        let (app, ref mut cx, _) = hosted(cx, root.path(), true);
         install_key_fixture(&app, cx);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
@@ -535,7 +617,7 @@ mod tests {
     #[gpui::test]
     fn ssh_key_edit_requires_master_password_but_new_key_does_not(cx: &mut TestAppContext) {
         let root = TestTempDir::new("nyaterm-key-edit-master-required");
-        let (app, cx, _) = hosted(cx, root.path(), false);
+        let (app, ref mut cx, _) = hosted(cx, root.path(), false);
         install_key_fixture(&app, cx);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
@@ -590,7 +672,7 @@ mod tests {
     #[gpui::test]
     fn security_unlock_is_window_modal_without_a_security_panel(cx: &mut TestAppContext) {
         let root = TestTempDir::new("nyaterm-unlock-window-modal");
-        let (app, cx, clicks) = hosted(cx, root.path(), true);
+        let (app, ref mut cx, clicks) = hosted(cx, root.path(), true);
         cx.simulate_resize(size(px(1000.), px(600.)));
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.open_security_unlock_prompt(window, cx))
@@ -620,7 +702,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let root = TestTempDir::new("nyaterm-unlock-cancel-editor");
-        let (app, cx, _) = hosted(cx, root.path(), true);
+        let (app, ref mut cx, _) = hosted(cx, root.path(), true);
         let original = original_form(&app, cx);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.open_security_unlock_prompt(window, cx))
@@ -660,7 +742,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let root = TestTempDir::new("nyaterm-unlock-result-editor");
-        let (app, cx, _) = hosted(cx, root.path(), true);
+        let (app, ref mut cx, _) = hosted(cx, root.path(), true);
         let original = original_form(&app, cx);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.open_security_unlock_prompt(window, cx))
@@ -727,7 +809,7 @@ mod tests {
     #[gpui::test]
     fn security_unlock_master_required_and_application_lock_clean_up(cx: &mut TestAppContext) {
         let root = TestTempDir::new("nyaterm-unlock-master-required");
-        let (app, cx, _) = hosted(cx, root.path(), false);
+        let (app, ref mut cx, _) = hosted(cx, root.path(), false);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.open_security_unlock_prompt(window, cx))
         });
@@ -761,7 +843,7 @@ mod tests {
     #[gpui::test]
     fn security_unlock_enter_submits_the_focused_password(cx: &mut TestAppContext) {
         let root = TestTempDir::new("nyaterm-unlock-enter");
-        let (app, cx, _) = hosted(cx, root.path(), true);
+        let (app, ref mut cx, _) = hosted(cx, root.path(), true);
         // A rejected job completes on the test executor; real worker wakeups
         // are deliberately rejected by GPUI's deterministic scheduler.
         app.update(cx, |app, _| app.blocking_jobs.shutdown());
@@ -789,7 +871,7 @@ mod tests {
     #[gpui::test]
     fn security_unlock_programmatic_replacement_ignores_the_old_result(cx: &mut TestAppContext) {
         let root = TestTempDir::new("nyaterm-unlock-replaced");
-        let (app, cx, _) = hosted(cx, root.path(), true);
+        let (app, ref mut cx, _) = hosted(cx, root.path(), true);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.open_security_unlock_prompt(window, cx));
         });
@@ -826,7 +908,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let root = TestTempDir::new("nyaterm-unlock-covered");
-        let (app, cx, _) = hosted(cx, root.path(), true);
+        let (app, ref mut cx, _) = hosted(cx, root.path(), true);
         let original = original_form(&app, cx);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.open_security_unlock_prompt(window, cx));
@@ -851,8 +933,7 @@ mod tests {
             window.close_nya_dialog(cx);
         });
         cx.run_until_parked();
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(50));
+        cx.advance_clock(std::time::Duration::from_millis(50));
         draw(cx);
         cx.update(|window, cx| {
             assert!(app.read(cx).security.secrets_unlocked());
@@ -866,13 +947,14 @@ mod tests {
         draw(cx);
         cx.update(|window, cx| window.close_nya_dialog(cx));
         draw(cx);
+        cx.run_until_parked_with_frame();
         assert!(!app.read_with(cx, |app, _| app.security.unlock_prompt_open()));
     }
 
     #[gpui::test]
     fn security_unlock_idle_lock_hides_drafts_and_invalidates_requests(cx: &mut TestAppContext) {
         let root = TestTempDir::new("nyaterm-unlock-idle-lock");
-        let (app, cx, _) = hosted(cx, root.path(), true);
+        let (app, ref mut cx, _) = hosted(cx, root.path(), true);
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
                 let secret = app.text_input(

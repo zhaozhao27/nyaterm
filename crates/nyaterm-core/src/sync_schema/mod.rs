@@ -130,7 +130,7 @@ pub const FIXED_CLOUD_SYNC_SCOPE: SyncScope = SyncScope {
 };
 
 pub fn fixed_cloud_sync_field(field: &SyncFieldId) -> bool {
-    CORE_KINDS.contains(&field.resource.kind.as_str())
+    SYNC_CORE_KINDS.contains(&field.resource.kind.as_str())
         && supports_field(&field.resource.kind, &field.field)
 }
 
@@ -190,6 +190,33 @@ pub fn valid_fixed_cloud_sync_value(field: &SyncFieldId, value: &Value) -> bool 
         colors.terminal.extra.clear();
         return serde_json::to_value(colors).is_ok_and(|clean| clean == *value);
     }
+    if kind == "monitoring_dashboard" {
+        return match name {
+            "targets" => value.as_array().is_some_and(|items| {
+                items.iter().all(|item| {
+                    let Some(item) = item.as_object() else {
+                        return false;
+                    };
+                    item.get("connection_id").is_some_and(Value::is_string)
+                        && item.get("name_hint").is_none_or(Value::is_string)
+                        && {
+                            let value = Value::Object(item.clone());
+                            pick(&value, &["connection_id", "name_hint"]) == value
+                        }
+                })
+            }),
+            "metrics" => value.as_object().is_some_and(|metrics| {
+                metrics.get("gpu").is_none_or(Value::is_boolean)
+                    && metrics.get("npu").is_none_or(Value::is_boolean)
+                    && pick(value, &["gpu", "npu"]) == *value
+            }),
+            "name" | "layout" => value.is_string(),
+            "interval_secs" => value
+                .as_u64()
+                .is_some_and(|interval| (1..=60).contains(&interval)),
+            _ => false,
+        };
+    }
     fixed_scalar_or_list(value)
 }
 
@@ -216,6 +243,24 @@ pub const CORE_KINDS: &[&str] = &[
     "note",
     "note_folder",
     "theme",
+];
+/// Core resources in the current V4 replica stream. `CORE_KINDS` remains the
+/// historical fixed-snapshot set so older portable sync readers keep their
+/// compatibility contract.
+pub const SYNC_CORE_KINDS: &[&str] = &[
+    "connection",
+    "connection_group",
+    "connection_icon",
+    "proxy",
+    "proxy_group",
+    "tunnel",
+    "tunnel_group",
+    "command",
+    "command_category",
+    "note",
+    "note_folder",
+    "theme",
+    "monitoring_dashboard",
 ];
 pub const SECRET_KINDS: &[&str] = &[
     "key",
@@ -278,7 +323,7 @@ pub fn valid_preference(id: &str, value: &Value) -> bool {
 
 impl SyncScope {
     pub fn includes(&self, kind: &str) -> bool {
-        CORE_KINDS.contains(&kind)
+        SYNC_CORE_KINDS.contains(&kind)
             || (self.secrets && SECRET_KINDS.contains(&kind))
             || (self.preferences && kind == "preference")
             || (self.ai && ai::KINDS.contains(&kind))
@@ -418,10 +463,50 @@ pub fn project_record(kind: &str, source: &Value) -> Result<Value, String> {
                 &["name", "label", "swatch", "colors"],
             ));
         }
+        "monitoring_dashboard" => return project_monitoring_dashboard(source),
         "connection" => return project_connection(source),
         _ => return Err("Unsupported sync resource kind".into()),
     };
     Ok(pick(source, fields))
+}
+
+fn project_monitoring_dashboard(source: &Value) -> Result<Value, String> {
+    let mut result = pick(source, &["name", "layout", "interval_secs"]);
+    if let Some(targets) = source.get("targets") {
+        let targets = targets
+            .as_array()
+            .ok_or_else(|| "Invalid monitoring targets".to_string())?
+            .iter()
+            .map(|target| {
+                let target = target
+                    .as_object()
+                    .ok_or_else(|| "Invalid monitoring target".to_string())?;
+                let connection_id = target
+                    .get("connection_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Monitoring target is missing its connection id".to_string())?;
+                let name_hint = target
+                    .get("name_hint")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Ok(serde_json::json!({
+                    "connection_id": connection_id,
+                    "name_hint": name_hint,
+                }))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        result["targets"] = Value::Array(targets);
+    }
+    if let Some(metrics) = source.get("metrics") {
+        let metrics = metrics
+            .as_object()
+            .ok_or_else(|| "Invalid monitoring metrics".to_string())?;
+        result["metrics"] = serde_json::json!({
+            "gpu": metrics.get("gpu").and_then(Value::as_bool).unwrap_or(false),
+            "npu": metrics.get("npu").and_then(Value::as_bool).unwrap_or(false),
+        });
+    }
+    Ok(result)
 }
 
 fn pick(source: &Value, fields: &[&str]) -> Value {
@@ -488,7 +573,7 @@ fn project_connection(source: &Value) -> Result<Value, String> {
         }
     }
     if let Some(post_login) = source.get("post_login").filter(|value| !value.is_null()) {
-        result["post_login"] = pick(post_login, &["enabled", "command", "delay_ms"]);
+        result["post_login"] = pick(post_login, POST_LOGIN_FIELDS);
     }
     if kind == "serial" {
         result["serial"] = pick(source, connection_fields("serial"));
@@ -668,9 +753,9 @@ pub fn apply_record(kind: &str, original: &Value, projected: &Value) -> Result<V
         } else if kind == "connection" && field == "post_login" {
             let before = original
                 .get(field)
-                .map(|value| pick(value, &["enabled", "command", "delay_ms"]))
+                .map(|value| pick(value, POST_LOGIN_FIELDS))
                 .unwrap_or_else(|| serde_json::json!({}));
-            let after = pick(value, &["enabled", "command", "delay_ms"]);
+            let after = pick(value, POST_LOGIN_FIELDS);
             result[field] =
                 overlay_classified(original.get(field).unwrap_or(&Value::Null), &before, &after);
         } else if kind == "theme" && field == "colors" {
@@ -706,7 +791,7 @@ pub fn supports_field(kind: &str, field: &str) -> bool {
         return field == "$present" || ai::fields(kind).contains(&field);
     }
     if field == "$present" {
-        return CORE_KINDS.contains(&kind) || matches!(kind, "preference" | "keybinding");
+        return SYNC_CORE_KINDS.contains(&kind) || matches!(kind, "preference" | "keybinding");
     }
     if kind == "connection" {
         return matches!(
@@ -759,6 +844,7 @@ fn network_endpoint_fields(kind: &str) -> &'static [&'static str] {
             "target_host",
             "target_port",
             "bind_localhost",
+            "bind_address",
         ],
         _ => &[],
     }
@@ -790,6 +876,15 @@ fn overlay_classified(original: &Value, before: &Value, after: &Value) -> Value 
 }
 
 const SERIAL_CONNECT_PROMPT_FIELDS: &[&str] = &["port", "baud_rate"];
+
+const POST_LOGIN_FIELDS: &[&str] = &[
+    "enabled",
+    "command",
+    "delay_ms",
+    "interpret_escapes",
+    "interactive_enabled",
+    "steps",
+];
 
 fn connection_fields(field: &str) -> &'static [&'static str] {
     match field {
@@ -880,7 +975,7 @@ fn connection_fields(field: &str) -> &'static [&'static str] {
             "auto_fill_otp",
         ],
         "network" => &["proxy_id", "proxy_jump_id", "host_key_alias"],
-        "post_login" => &["enabled", "command", "delay_ms"],
+        "post_login" => POST_LOGIN_FIELDS,
         _ => &[],
     }
 }
@@ -948,6 +1043,10 @@ pub fn project_entities(
         (
             "quick_commands",
             vec![("commands", "command"), ("categories", "command_category")],
+        ),
+        (
+            "monitoring_dashboards",
+            vec![("dashboards", "monitoring_dashboard")],
         ),
         ("notes", vec![("notes", "note"), ("folders", "note_folder")]),
     ] {

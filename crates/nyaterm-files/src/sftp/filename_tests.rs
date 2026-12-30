@@ -83,6 +83,7 @@ pub(super) struct Files {
     pub(super) open_flags: Vec<(Vec<u8>, u32)>,
     pub(super) replace_on_open: Option<Vec<u8>>,
     pub(super) open_error: Option<u32>,
+    pub(super) open_error_once: Option<u32>,
     pub(super) stat_error_after_open: Option<u32>,
     pub(super) change_before_fstat: bool,
     pub(super) fstat_permissions: Option<u32>,
@@ -238,7 +239,7 @@ fn reply(
                 if let Some(error) = files.stat_error_after_open.take() {
                     files.stat_error = Some(error);
                 }
-                if let Some(error) = files.open_error {
+                if let Some(error) = files.open_error_once.take().or(files.open_error) {
                     return status(id, error);
                 }
                 if flags & 32 != 0
@@ -561,7 +562,10 @@ fn reply(
                 return status(id, error);
             }
             let content = files.contents.remove(&source).unwrap();
-            files.contents.insert(target, content);
+            files.contents.insert(target.clone(), content);
+            if let Some(attributes) = files.attributes.remove(&source) {
+                files.attributes.insert(target, attributes);
+            }
             return status(id, 0);
         }
         19 => {
@@ -761,6 +765,11 @@ pub(super) fn service_with_config(
                 sftp: Arc::new(SftpSession::new_with_config(client, client_config).await?),
                 connection: Arc::new(Mutex::new(Some(OpenSftpConnection::Multiplex))),
                 persistent: true,
+                lane: None,
+                lane_handle: None,
+                lane_permit: None,
+                keeps_connection: false,
+                owner: None,
             })
         })
         .unwrap();

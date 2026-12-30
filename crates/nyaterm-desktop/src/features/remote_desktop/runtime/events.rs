@@ -383,17 +383,25 @@ impl NyaTermApp {
             let visible_tab_roots = self.native_rdp_visible_tab_roots();
             let mut dirty =
                 self.drive_native_rdp_sessions(window, &visible_tab_roots, overlay.obscured, cx);
-            dirty |= self.drive_browser_tabs(window, overlay.obscured, cx);
+            // Application overlays are composed on the native overlay scope, so
+            // they cover the page without blanking it; only a surface painted in
+            // the window scene still forces the page to step aside.
+            let browser_covered = self.overlay_covers_browser_page(window, cx);
+            dirty |= self.drive_browser_tabs(window, browser_covered, cx);
             dirty
         };
         #[cfg(not(windows))]
         let mut dirty = false;
-        // Browser tabs drive on every platform that can host a webview; the
-        // RDP overlay above is Windows-only, so other platforms never obscure.
+        // Browser tabs drive on every platform that can host a webview. The RDP
+        // overlay above is Windows-only, so everyone else asks the shared root
+        // state: a dialog, a popup, or an overlay that blocks workspace focus
+        // (quick switch, screen lock, the quit confirmation) covers the page,
+        // and a native child window cannot be painted over, so it has to go.
         #[cfg(not(windows))]
         if nyaterm_core::browser::platform_supports_embedded(nyaterm_core::browser::host_platform())
         {
-            dirty |= self.drive_browser_tabs(window, false, cx);
+            let obscured = self.overlay_covers_browser_page(window, cx);
+            dirty |= self.drive_browser_tabs(window, obscured, cx);
         }
         dirty |= self.drive_deferred_rdp_starts(cx);
         dirty |= self.drive_rdp_resize_debounce();
@@ -485,7 +493,7 @@ impl NyaTermApp {
                         session.vnc_key_request = None;
                     }
                     session.vnc_server_capabilities = vnc_server_capabilities;
-                    session.state = state;
+                    session.set_state(state);
                 }
                 if let Some(message) = message {
                     self.shell.set_status(message);
@@ -509,7 +517,10 @@ impl NyaTermApp {
                         .active_window()
                         .is_none_or(|active| active == window.window_handle())
                 {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(text),
+                    );
                 }
             }
             VncRuntimeEvent::Error { error, fatal, .. } => {
@@ -663,7 +674,7 @@ impl NyaTermApp {
                         session.certificate_request = None;
                     }
                     session.server_capabilities = server_capabilities;
-                    session.state = view_state;
+                    session.set_state(view_state);
                 }
                 if let Some(message) = message {
                     self.shell.set_status(message);
@@ -820,7 +831,7 @@ impl NyaTermApp {
                     && !retried_with_nla
                     && let Some(session) = self.remote_desktop.sessions.get_mut(session_id)
                 {
-                    session.state = RemoteDesktopViewState::Failed;
+                    session.set_state(RemoteDesktopViewState::Failed);
                     cancel_rdp_reconnect_schedule(session);
                 }
                 if !should_reconnect && !retried_with_nla {
@@ -840,7 +851,7 @@ pub(super) fn set_rdp_view_error(
 ) {
     let error = RdpError::new(kind, message);
     session.error = Some(error.into());
-    session.state = RemoteDesktopViewState::Failed;
+    session.set_state(RemoteDesktopViewState::Failed);
 }
 
 pub(super) fn set_remote_view_error(
@@ -848,7 +859,7 @@ pub(super) fn set_remote_view_error(
     error: RemoteDesktopError,
 ) {
     session.error = Some(error);
-    session.state = RemoteDesktopViewState::Failed;
+    session.set_state(RemoteDesktopViewState::Failed);
 }
 
 pub(super) fn vnc_capabilities_for_state(

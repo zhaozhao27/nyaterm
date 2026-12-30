@@ -36,8 +36,6 @@ use crate::models::{NavItem, PanelSide, QuickCommandSortMode};
 use crate::widgets::small_button;
 
 pub(super) const PINNED_VIRTUAL_CATEGORY_ID: &str = "__pinned__";
-const SIDEBAR_CATEGORY_ROW_HEIGHT_PX: f32 = 28.;
-const SIDEBAR_COMMAND_ROW_HEIGHT_PX: f32 = 30.;
 
 #[derive(Debug)]
 pub(super) struct SidebarCategoryNode {
@@ -249,7 +247,7 @@ impl NyaTermApp {
         Some(
             div()
                 .flex_none()
-                .text_size(px(11.))
+                .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                 .text_color(rgb(self.theme_palette().text_dimmed))
                 .child(text)
                 .into_any_element(),
@@ -437,6 +435,14 @@ impl NyaTermApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.prompt_quick_command_export(cx);
                                 })),
+                            NyaMenuItem::separator(),
+                            NyaMenuItem::action(t!("quickCommands.clearAll"))
+                                .icon("icons/settings/trash.svg")
+                                .danger()
+                                .disabled(!app.commands.can_clear_quick_commands())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_clear_quick_commands_confirm(window, cx);
+                                })),
                         ]);
                         items
                     })
@@ -485,7 +491,7 @@ impl NyaTermApp {
             .child(quick_command_toolbar_icon_button(
                 palette,
                 "quick-command-sidebar-add",
-                "icons/conn/add.svg",
+                "icons/settings/plus.svg",
                 false,
                 t!("quickCommands.addCommand"),
                 cx.listener(|this, _, window, cx| {
@@ -560,7 +566,7 @@ impl NyaTermApp {
                 div()
                     .px_4()
                     .py_8()
-                    .text_size(px(11.))
+                    .text_size(nyaterm_ui::typography::UI_CAPTION_REMS)
                     .text_color(rgb(palette.text_dimmed))
                     .child(t!("quickCommands.noCommandsFound"))
                     .into_any_element(),
@@ -711,7 +717,7 @@ impl NyaTermApp {
                 move || format!("quick-command-sidebar-group-{id}")
             })
             .relative()
-            .h(px(SIDEBAR_CATEGORY_ROW_HEIGHT_PX))
+            .h(px(self.effective_ui_metrics().table_row_height()))
             .w_full()
             .flex_none()
             .pl(px(8. + depth as f32 * 16.))
@@ -978,7 +984,7 @@ impl NyaTermApp {
             )))
             .relative()
             .group(row_group.clone())
-            .h(px(SIDEBAR_COMMAND_ROW_HEIGHT_PX))
+            .h(px(self.effective_ui_metrics().menu_row_height()))
             .w_full()
             .pl(px(left_indent_px))
             .pr(px(4.))
@@ -1237,6 +1243,7 @@ mod tests {
             id: id.to_string(),
             label: label.to_string(),
             command: script.to_string(),
+            shortcut: None,
             category_id: category_id.map(ToOwned::to_owned),
             description: None,
             color_tag: None,

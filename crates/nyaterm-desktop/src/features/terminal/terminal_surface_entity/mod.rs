@@ -1,8 +1,8 @@
 use nyaterm_terminal_gpui::keywords::terminal_keyword_highlight_expanded_ranges;
 mod retained;
 use gpui::{
-    Context, Entity, FontFallbacks, IntoElement, MouseButton, Render, ScrollDelta, ScrollEvent,
-    SharedString, WeakEntity, Window, div, font, prelude::*, px, rgb, rgba,
+    Context, Entity, FontFallbacks, IntoElement, MouseButton, MouseMoveEvent, Render, ScrollDelta,
+    ScrollEvent, SharedString, WeakEntity, Window, div, font, prelude::*, px, rgb, rgba,
 };
 use nyaterm_terminal::{TerminalLineId, TerminalScreen, TerminalSnapshot};
 pub(in crate::features) use nyaterm_terminal_gpui::geometry::{
@@ -13,7 +13,7 @@ use nyaterm_terminal_gpui::gutter::{
     TerminalTimestampFormatter, terminal_gutter_labels, terminal_gutter_row_count,
     terminal_timestamp_format_width_chars,
 };
-use nyaterm_terminal_gpui::keywords::precompute_terminal_keyword_highlights_for_ranges_with_stats_and_cancel;
+use nyaterm_terminal_gpui::keywords::precompute_terminal_keyword_highlights_cooperatively;
 use nyaterm_terminal_gpui::keywords::window::{
     TerminalKeywordHighlightRequestKey, terminal_keyword_highlight_prefetch_rows,
     terminal_keyword_highlight_request_key, terminal_keyword_highlight_visible_rows,
@@ -37,9 +37,10 @@ use crate::features::terminal::terminal_surface::{
     TERMINAL_SCROLLBAR_COLUMN_WIDTH, TERMINAL_SCROLLBAR_MIN_THUMB_HEIGHT,
     TERMINAL_SCROLLBAR_TRACK_PADDING_RIGHT, TERMINAL_SCROLLBAR_TRACK_PADDING_Y,
     TerminalScrollbarInput, terminal_overview_marker_buckets, terminal_overview_marker_canvas,
-    terminal_scroll_offset_from_pointer, terminal_scrollbar_grab_offset_for_pointer,
-    terminal_scrollbar_metrics, terminal_scrollbar_thumb_element,
-    terminal_scrollbar_track_bounds_tracker, terminal_scrollbar_track_color, track_height,
+    terminal_overview_note_at_pointer, terminal_scroll_offset_from_pointer,
+    terminal_scrollbar_grab_offset_for_pointer, terminal_scrollbar_metrics,
+    terminal_scrollbar_thumb_element, terminal_scrollbar_track_bounds_tracker,
+    terminal_scrollbar_track_color, track_height,
 };
 use crate::models::{
     TerminalBufferCellPos, TerminalPerformanceOverlay, TerminalProtocolState, TerminalSelection,
@@ -52,6 +53,7 @@ use crate::terminal::{
     terminal_keyword_highlight_config_key,
 };
 use crate::theme::ThemePalette;
+use nyaterm_ui::NyaTooltip;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -194,6 +196,7 @@ pub(in crate::features) struct TerminalSurfacePaintChrome {
     pub normal_weight: f32,
     pub bold_weight: f32,
     pub bold_default_foreground: bool,
+    pub disable_remote_colors: bool,
     pub minimum_contrast_ratio: f32,
     pub cell_width: f32,
     pub cell_height: f32,
@@ -285,6 +288,10 @@ pub(in crate::features) struct TerminalSurface {
     /// Immutable projection of the rules owned by the session view.
     session_keyword_rules: Arc<Vec<nyaterm_core::models::KeywordHighlightRule>>,
     keyword_highlights_enabled: bool,
+    /// Which engines a user pattern may use. The policy decides which
+    /// patterns compile at all, so a change of it invalidates the cached
+    /// rows like a change of a rule does.
+    keyword_engine_policy: nyaterm_core::regex_engine::RegexEnginePolicy,
     keyword_config_key: Option<u64>,
     #[cfg(test)]
     keyword_config_key_computations: usize,
@@ -312,6 +319,7 @@ pub(in crate::features) struct TerminalSurface {
     normal_weight: f32,
     bold_weight: f32,
     bold_default_foreground: bool,
+    disable_remote_colors: bool,
     minimum_contrast_ratio: f32,
     cell_width: f32,
     cell_height: f32,
@@ -437,6 +445,7 @@ impl TerminalSurface {
             keyword_rules: empty_terminal_keyword_rules(),
             session_keyword_rules: Arc::new(Vec::new()),
             keyword_highlights_enabled: true,
+            keyword_engine_policy: nyaterm_core::regex_engine::RegexEnginePolicy::default(),
             keyword_config_key: None,
             #[cfg(test)]
             keyword_config_key_computations: 0,
@@ -462,6 +471,7 @@ impl TerminalSurface {
             normal_weight: 400.0,
             bold_weight: 700.0,
             bold_default_foreground: false,
+            disable_remote_colors: false,
             minimum_contrast_ratio: 1.0,
             cell_width: 8.0,
             cell_height: 16.0,
@@ -1226,6 +1236,7 @@ impl TerminalSurface {
             normal_weight,
             bold_weight,
             bold_default_foreground,
+            disable_remote_colors,
             minimum_contrast_ratio,
             cell_width,
             cell_height,
@@ -1247,6 +1258,7 @@ impl TerminalSurface {
             && (self.normal_weight - normal_weight).abs() < f32::EPSILON * 8.0
             && (self.bold_weight - bold_weight).abs() < f32::EPSILON * 8.0
             && self.bold_default_foreground == bold_default_foreground
+            && self.disable_remote_colors == disable_remote_colors
             && self.minimum_contrast_ratio == minimum_contrast_ratio
             && (self.cell_width - cell_width).abs() < f32::EPSILON * 8.0
             && (self.cell_height - cell_height).abs() < f32::EPSILON * 8.0
@@ -1264,6 +1276,11 @@ impl TerminalSurface {
         if self.palette.terminal_ansi != palette.terminal_ansi {
             self.invalidate_keyword_highlight_config();
         }
+        if self.disable_remote_colors != disable_remote_colors
+            && let Ok(mut cache) = self.layout_cache.lock()
+        {
+            cache.clear();
+        }
         self.palette = palette;
         self.font_family = font_family;
         self.font_fallbacks = font_fallbacks;
@@ -1271,6 +1288,7 @@ impl TerminalSurface {
         self.normal_weight = normal_weight;
         self.bold_weight = bold_weight;
         self.bold_default_foreground = bold_default_foreground;
+        self.disable_remote_colors = disable_remote_colors;
         self.minimum_contrast_ratio = minimum_contrast_ratio;
         self.cell_width = cell_width;
         self.cell_height = cell_height;
@@ -1593,14 +1611,14 @@ impl TerminalSurface {
                         Arc::new(compile_terminal_keyword_highlighter(rules.as_ref(), config))
                     });
                     let highlight_started_at = Instant::now();
-                    let result =
-                        precompute_terminal_keyword_highlights_for_ranges_with_stats_and_cancel(
-                            snapshot.as_ref(),
-                            highlighter.as_ref(),
-                            previous_highlights.as_deref(),
-                            &requested_ranges,
-                            || cancel_epoch.load(Ordering::Acquire) != request_cancel_epoch,
-                        );
+                    let result = precompute_terminal_keyword_highlights_cooperatively(
+                        snapshot.as_ref(),
+                        highlighter.as_ref(),
+                        previous_highlights.as_deref(),
+                        &requested_ranges,
+                        || cancel_epoch.load(Ordering::Acquire) != request_cancel_epoch,
+                    )
+                    .await;
                     let highlight_duration = highlight_started_at.elapsed();
                     (rules, highlighter, result, highlight_duration)
                 })
@@ -1647,6 +1665,7 @@ impl TerminalSurface {
                             processed_bytes = stats.processed_bytes,
                             oversized_wrapped_groups = stats.oversized_wrapped_groups,
                             degraded_rows = stats.degraded_rows,
+                            regex_limits_hit = stats.regex_limits_hit,
                             match_duration_us = stats.match_duration_us,
                             range_build_duration_us = stats.range_build_duration_us,
                             duration_us = highlight_duration.as_micros(),
@@ -1722,7 +1741,27 @@ impl TerminalSurface {
         TerminalKeywordHighlightConfig {
             line_roles: self.line_roles,
             ansi: self.palette.terminal_ansi,
+            engine_policy: self.keyword_engine_policy,
         }
+    }
+
+    /// Receive the engine policy of the user patterns.
+    ///
+    /// The policy decides which patterns compile, so a change of it drops the
+    /// compiled matcher and the cached rows.
+    pub(in crate::features) fn set_keyword_engine_policy(
+        &mut self,
+        policy: nyaterm_core::regex_engine::RegexEnginePolicy,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.keyword_engine_policy == policy {
+            return false;
+        }
+        self.keyword_engine_policy = policy;
+        self.invalidate_keyword_highlight_config();
+        self.schedule_keyword_highlights(true, self.keyword_highlight_output_pressure, cx);
+        cx.notify();
+        true
     }
 
     /// True when the terminal background is dark; matches
@@ -2067,6 +2106,7 @@ impl TerminalSurface {
         }
         let raw_lines = match event.delta {
             ScrollDelta::Lines(delta) => delta.y,
+            ScrollDelta::Pages(delta) => delta.y,
             ScrollDelta::Pixels(delta) => f32::from(delta.y) / self.cell_height.max(1.0),
         };
         if !app
@@ -2458,6 +2498,24 @@ impl TerminalSurface {
         } else {
             self.overview_marker_buckets_for_track_height(overview_track_height_px)
         };
+        let note_markers = overview_markers.clone();
+        let hover_note = self
+            .app
+            .as_ref()
+            .and_then(|app| {
+                let app = app.upgrade()?;
+                let hover = app.read(cx).terminal.note_navigation.hover.clone()?;
+                (hover.session_id == session_id).then(|| {
+                    app.read(cx)
+                        .terminal
+                        .view
+                        .views
+                        .get(session_id.as_str())
+                        .and_then(|view| view.command_blocks.note(hover.id))
+                        .map(str::to_owned)
+                })
+            })
+            .flatten();
 
         div()
             .id(SharedString::from(format!(
@@ -2481,6 +2539,7 @@ impl TerminalSurface {
                     .on_mouse_down(MouseButton::Left, {
                         let session_id = session_id.clone();
                         let app = app.clone();
+                        let note_markers = note_markers.clone();
                         cx.listener(move |_this, event: &gpui::MouseDownEvent, _window, cx| {
                             let Some(app) = app.clone() else {
                                 return;
@@ -2499,16 +2558,46 @@ impl TerminalSurface {
                                     });
                                 });
                             }
+                            let drag_session_id =
+                                (!session_id.is_empty()).then_some(session_id.clone());
+                            let Some(bounds) =
+                                app.read(cx).terminal_scrollbar_track_bounds_for_session(
+                                    drag_session_id.as_deref(),
+                                )
+                            else {
+                                return;
+                            };
+                            let metrics = app.read(cx).terminal_scrollbar_metrics_for_session(
+                                drag_session_id.as_deref(),
+                                bounds,
+                            );
+                            let local_y = f32::from(event.position.y - bounds.origin.y)
+                                .max(0.0)
+                                .round() as usize;
+                            let in_thumb = local_y >= metrics.thumb_top.max(0.0).round() as usize
+                                && local_y
+                                    <= (metrics.thumb_top + metrics.thumb_height).max(0.0).round()
+                                        as usize;
+                            if !in_thumb
+                                && let Some(marker) = terminal_overview_note_at_pointer(
+                                    &note_markers,
+                                    overview_total_rows,
+                                    track_height(bounds).round() as usize,
+                                    local_y,
+                                )
+                                && let Some(id) = marker.command_block_id
+                            {
+                                let jump_app = app.clone();
+                                let jump_session_id = session_id.clone();
+                                cx.defer(move |cx| {
+                                    jump_app.update(cx, |this, cx| {
+                                        this.jump_to_terminal_note(&jump_session_id, id, cx);
+                                    });
+                                });
+                                cx.stop_propagation();
+                                return;
+                            }
                             let repaint_session_id = app.update(cx, |this, _cx| {
-                                let drag_session_id =
-                                    (!session_id.is_empty()).then_some(session_id.clone());
-                                let bounds = this.terminal_scrollbar_track_bounds_for_session(
-                                    drag_session_id.as_deref(),
-                                )?;
-                                let metrics = this.terminal_scrollbar_metrics_for_session(
-                                    drag_session_id.as_deref(),
-                                    bounds,
-                                );
                                 let grab_offset_y = terminal_scrollbar_grab_offset_for_pointer(
                                     f32::from(event.position.y),
                                     f32::from(bounds.origin.y),
@@ -2543,6 +2632,46 @@ impl TerminalSurface {
                             });
                             Self::defer_surface_repaint(app, repaint_session_id, cx);
                             cx.stop_propagation();
+                        })
+                    })
+                    .on_mouse_move({
+                        let session_id = session_id.clone();
+                        let note_markers = note_markers.clone();
+                        let app = app.clone();
+                        cx.listener(move |_this, event: &MouseMoveEvent, _, cx| {
+                            let Some(app) = app.clone() else {
+                                return;
+                            };
+                            let Some(bounds) = app
+                                .read(cx)
+                                .terminal_scrollbar_track_bounds_for_session(Some(
+                                    session_id.as_str(),
+                                ))
+                            else {
+                                return;
+                            };
+                            let local_y = f32::from(event.position.y - bounds.origin.y)
+                                .max(0.0)
+                                .round() as usize;
+                            let marker = terminal_overview_note_at_pointer(
+                                &note_markers,
+                                overview_total_rows,
+                                track_height(bounds).round() as usize,
+                                local_y,
+                            )
+                            .and_then(|marker| marker.command_block_id)
+                            .map(|id| (id, local_y));
+                            let changed = app.update(cx, |this, cx| {
+                                this.set_terminal_note_marker_hover(&session_id, marker, cx)
+                            });
+                            if changed {
+                                cx.notify();
+                            }
+                        })
+                    })
+                    .when_some(hover_note, |this, note| {
+                        this.tooltip(move |window, cx| {
+                            NyaTooltip::new(note.clone()).build(window, cx)
                         })
                     })
                     .when_some(app.clone(), |this, app| {
@@ -2744,6 +2873,7 @@ impl Render for TerminalSurface {
         grid = grid
             .with_paint_exclusion(std::rc::Rc::clone(&composition_exclusion))
             .with_bold_default_foreground(self.bold_default_foreground)
+            .with_disable_remote_colors(self.disable_remote_colors)
             .with_minimum_contrast_ratio(self.minimum_contrast_ratio)
             .with_selection(self.selection_visual.and_then(|mut selection| {
                 if let Some(change) = self

@@ -272,6 +272,14 @@ impl NyaTermApp {
                 self.apply_terminal_snapshot_frame(snapshot, cx)
             }
             TerminalFrameEvent::Search(search) => self.apply_terminal_search_frame(search, cx),
+            TerminalFrameEvent::TriggerMatched {
+                session_id,
+                generation,
+                rule_id,
+            } => {
+                self.handle_trigger_matched(session_id, generation, rule_id, cx);
+                TerminalFrameApplyResult::default()
+            }
         }
     }
     pub(super) fn apply_terminal_output_frame(
@@ -618,6 +626,23 @@ impl NyaTermApp {
                 return TerminalFrameApplyResult::default();
             };
             view.complete_snapshot_request(frame.offset);
+            // A replay's recorded resize events are authoritative. Adopt only
+            // fresh live snapshots so a late scrollback reply cannot resize it.
+            if crate::models::is_playback_session_id(&frame.session_id)
+                && frame.offset == 0
+                && frame.revision >= view.screen_revision
+                && !terminal_snapshot_matches_grid_geometry(
+                    &frame.snapshot,
+                    view.screen.cols(),
+                    view.screen.rows(),
+                )
+            {
+                view.screen.resize(
+                    frame.snapshot.cols as u16,
+                    frame.snapshot.viewport_rows as u16,
+                );
+                view.clear_scrollback_query_caches();
+            }
             if !terminal_snapshot_matches_grid_geometry(
                 frame.snapshot.as_ref(),
                 view.screen.cols(),
@@ -954,11 +979,7 @@ impl NyaTermApp {
                     terminal_search_index_for_position(&matches, &occurrences, position);
                 if self.terminal.search.initial_anchor.take().is_some() {
                     let hit = &matches[occurrences[self.terminal.search.active_index].start];
-                    let view = &self.terminal.view.views[&session_id];
-                    let bottom = view.total_rows_for_ui().saturating_sub(view.scroll_offset);
-                    if !(bottom.saturating_sub(view.viewport_rows_for_ui())..bottom)
-                        .contains(&hit.line_index)
-                    {
+                    if !self.terminal_search_hit_visible(hit.line_index) {
                         self.reveal_terminal_absolute_line(hit.line_index, cx);
                     }
                 }

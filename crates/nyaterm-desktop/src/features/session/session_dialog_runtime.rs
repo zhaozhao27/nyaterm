@@ -353,6 +353,7 @@ impl NyaTermApp {
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
+        self.recording.stop_playback(session_id);
         self.remember_send_command_targets();
         if self.terminal_local_mode_session() == Some(session_id) {
             self.exit_terminal_local_mode(cx);
@@ -393,6 +394,7 @@ impl NyaTermApp {
         self.clear_zmodem_session(session_id, cx);
         self.session.remove_session_catalog(session_id);
         self.session.clear_event_bridge_session(session_id);
+        self.cleanup_trigger_session(session_id);
         self.terminal.remove_frame_session(session_id);
         self.terminal.remove_search_session_state(session_id);
         self.remove_terminal_surface(session_id);
@@ -406,7 +408,8 @@ impl NyaTermApp {
         self.transfer.remove_preview_tabs_for_session(session_id);
         self.sync_input.purge_session(session_id);
         self.reconcile_terminal_windows();
-        if self.session.restore_is_complete() {
+        if self.session.restore_is_complete() && !crate::models::is_playback_session_id(session_id)
+        {
             self.persist_open_tabs();
         }
         // The closed session may have been the last discovery consumer.

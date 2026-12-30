@@ -1,20 +1,21 @@
 use gpui::{Context, Div, InteractiveElement, Stateful, Window};
 
 use crate::features::NyaTermApp;
-use crate::models::{BottomPanelMode, NavItem, StartupCommandAction, WorkspaceSplitDirection};
+use crate::models::{StartupCommandAction, WorkspaceSplitDirection, WorkspaceTabId};
 use crate::shortcuts::{
-    CloseTab, CopySelectedConnections, DownloadFiles, DuplicateSession,
-    DuplicateSessionWithCommand, LockScreen, ManageSyncGroups, MultiplexSsh,
-    MultiplexSshWithCommand, NewLocalTerminal, NewSession, NextTab, NextTerminalGroup, OpenChat,
-    OpenLayoutMenu, OpenNewSessionMenu, OpenSettings, PreviousTab, PreviousTerminalGroup,
-    QuickSwitch, RenameFile, ResetZoom, SetCompactLayout, SetStandardLayout, ShortcutId,
-    ShortcutInvocation, ShowAllCommands, ShowCommandSuggestions, SplitHorizontal, SplitVertical,
-    SwitchToTab, TemporarySshLink, TerminalClear, TerminalClearAll, TerminalCommandNext,
-    TerminalCommandPrevious, TerminalCommandSelect, TerminalCopy, TerminalCopyOrInterrupt,
-    TerminalFind, TerminalLocalMode, TerminalPaste, TerminalPasteSelected, TerminalSelectAll,
-    ToggleLeftSidebar, ToggleNativeFullscreen, TogglePaneFocus, ToggleRdpFullscreen,
-    ToggleRecording, ToggleRightSidebar, ToggleWorkspaceFocus, Unsplit, UploadFile, ZoomIn,
-    ZoomOut,};
+    BrowserFillCredentials, CloseTab, CommandShortcutTarget, CopySelectedConnections,
+    DownloadFiles, DuplicateSession, DuplicateSessionWithCommand, FocusTerminalCommandNotes,
+    LockScreen, ManageSyncGroups, MultiplexSsh, MultiplexSshWithCommand, NewLocalTerminal,
+    NewSession, NextTab, NextTerminalGroup, OpenChat, OpenLayoutMenu, OpenNewSessionMenu,
+    OpenSettings, PreviousTab, PreviousTerminalGroup, QuickSwitch, RenameFile, ResetZoom,
+    SetCompactLayout, SetStandardLayout, ShortcutId, ShortcutInvocation, ShowAllCommands,
+    ShowCommandSuggestions, SplitHorizontal, SplitVertical, SwitchToTab, TemporarySshLink,
+    TerminalClear, TerminalClearAll, TerminalCommandNext, TerminalCommandPrevious,
+    TerminalCommandSelect, TerminalCopy, TerminalCopyOrInterrupt, TerminalFind, TerminalLocalMode,
+    TerminalPaste, TerminalPasteSelected, TerminalSelectAll, ToggleLeftSidebar,
+    ToggleNativeFullscreen, TogglePaneFocus, ToggleRdpFullscreen, ToggleRecording,
+    ToggleRightSidebar, ToggleWorkspaceFocus, Unsplit, UploadFile, ZoomIn, ZoomOut,
+};
 use nyaterm_core::models::workspace_layout::BaseLayoutMode;
 
 fn shortcut_interceptor_dispatches(id: ShortcutId) -> bool {
@@ -30,6 +31,7 @@ fn shortcut_interceptor_dispatches(id: ShortcutId) -> bool {
             | ShortcutId::TerminalCommandPrevious
             | ShortcutId::TerminalCommandNext
             | ShortcutId::TerminalCommandSelect
+            | ShortcutId::FocusTerminalCommandNotes
             | ShortcutId::ToggleWorkspaceFocus
     )
 }
@@ -49,11 +51,29 @@ impl NyaTermApp {
                     // Interceptors run before GPUI's keymap, so this is the only place
                     // that can keep a key being recorded (Ctrl+W, Ctrl+Shift+W, ...)
                     // from also firing the action already bound to it.
+                    if this.commands.quick_editor().is_some()
+                        && this.commands.quick_shortcut_recorder().is_focused(window)
+                    {
+                        this.record_quick_command_shortcut(&event.keystroke, window, cx);
+                        return true;
+                    }
+                    if this.settings.has_settings_draft()
+                        && this.shell.settings_active_tab() == crate::models::SettingsTab::General
+                        && this.settings_panel.read(cx).quake_focus.is_focused(window)
+                    {
+                        this.record_quake_hotkey(&event.keystroke, window, cx);
+                        return true;
+                    }
                     if this.settings.keybinding_recording().is_some() {
                         if !this.settings.keybinding_focus().is_focused(window) {
                             return false;
                         }
                         this.record_keybinding_keystroke(&event.keystroke, cx);
+                        return true;
+                    }
+                    if this.terminal.command_note_navigation_active()
+                        && this.handle_terminal_command_note_keystroke(&event.keystroke, cx)
+                    {
                         return true;
                     }
                     // Interceptors run before the keymap's text-input preference.
@@ -75,6 +95,35 @@ impl NyaTermApp {
                         .is_some_and(|main| main.window_id() == window_id);
                     if !main_window && !editor_window {
                         return false;
+                    }
+                    if main_window && this.try_focus_security_search(&event.keystroke, window, cx) {
+                        return true;
+                    }
+                    if main_window
+                        && let Some(target) = this
+                            .commands
+                            .shortcut_registry
+                            .resolve(&event.keystroke, &event.context_stack)
+                    {
+                        match target {
+                            CommandShortcutTarget::QuickCommand(id) => {
+                                this.apply_quick_command_by_id(&id, false, cx)
+                            }
+                            CommandShortcutTarget::TerminalMacro(id) => {
+                                if let Some(document) = this
+                                    .commands
+                                    .macros
+                                    .catalog
+                                    .macros
+                                    .iter()
+                                    .find(|d| d.id == id)
+                                    .cloned()
+                                {
+                                    this.request_macro_run(document, cx);
+                                }
+                            }
+                        }
+                        return true;
                     }
                     let Some(invocation) = crate::shortcuts::resolve_shortcut_invocation(
                         &event.keystroke,
@@ -172,6 +221,12 @@ impl NyaTermApp {
                 nyaterm_terminal::command_navigation::CommandNavigationAction::Select,
                 cx,
             ),
+            ShortcutId::FocusTerminalCommandNotes => {
+                self.focus_terminal_command_notes(window, cx);
+            }
+            ShortcutId::ToggleTerminalCommandNotesPanel => {
+                self.toggle_terminal_command_notes_panel(window, cx);
+            }
             ShortcutId::TerminalSelectAll => {
                 self.execute_title_menu_command(&TitleMenuCommand::TerminalSelectAll, window, cx)
             }
@@ -314,10 +369,7 @@ impl NyaTermApp {
                 self.execute_title_menu_command(&TitleMenuCommand::OpenSettings, window, cx)
             }
             ShortcutId::OpenChat => {
-                self.ensure_panel_open(NavItem::AiAssistant, cx);
-                window.focus(self.ai.chat_focus(), cx);
-                self.shell.set_status("AI panel focused".to_string());
-                cx.notify();
+                self.toggle_ai_panel(window, cx);
             }
             ShortcutId::ShowAllCommands => {
                 self.toggle_quick_commands_panel(window, cx);
@@ -333,6 +385,18 @@ impl NyaTermApp {
             ShortcutId::UploadFile => self.upload_transfer_browser_files_shortcut(cx),
             ShortcutId::DownloadFiles => self.download_transfer_browser_files_shortcut(window, cx),
             ShortcutId::CopySelectedConnections => self.copy_selected_connections(cx),
+            ShortcutId::BrowserFillCredentials => {
+                // The chord exists for the page, so it does nothing anywhere
+                // else instead of falling through to another action.
+                if let Some(id) = self
+                    .active_workspace_tab()
+                    .as_deref()
+                    .and_then(WorkspaceTabId::browser_id)
+                    .map(str::to_string)
+                {
+                    self.fill_browser_credentials(&id, cx);
+                }
+            }
             ShortcutId::LockScreen => self.lock_app(window, cx),
         }
         true
@@ -400,6 +464,10 @@ impl NyaTermApp {
             .on_action(direct_handler!(
                 TerminalCommandSelect,
                 TerminalCommandSelect
+            ))
+            .on_action(direct_handler!(
+                FocusTerminalCommandNotes,
+                FocusTerminalCommandNotes
             ))
             .on_action(direct_handler!(TerminalSelectAll, TerminalSelectAll))
             .on_action(direct_handler!(TerminalLocalMode, TerminalLocalMode))
@@ -470,6 +538,10 @@ impl NyaTermApp {
             .on_action(direct_handler!(
                 CopySelectedConnections,
                 CopySelectedConnections
+            ))
+            .on_action(direct_handler!(
+                BrowserFillCredentials,
+                BrowserFillCredentials
             ))
             .on_action(direct_handler!(LockScreen, LockScreen))
     }

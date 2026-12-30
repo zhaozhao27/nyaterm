@@ -2,7 +2,9 @@ use rust_i18n::t;
 
 use gpui::{Context, KeyDownEvent, PathPromptOptions, SharedString, Window};
 use nyaterm_core::KeywordHighlightRule;
+use nyaterm_core::regex_engine::RegexEnginePolicy;
 use nyaterm_store::StoreDomain;
+use std::io::Read as _;
 
 use crate::features::{NyaTermApp, runtime_jobs::await_blocking_job, text_inputs::TextInputSetup};
 use crate::models::{KeywordHighlightEditorField, KeywordHighlightPathPromptResult};
@@ -29,6 +31,21 @@ impl NyaTermApp {
         self.terminal.apply_line_role_highlighting(enabled, cx);
         self.invalidate_paint_theme_caches();
         self.save_appearance_settings(cx);
+    }
+
+    /// Set which engines a user pattern may use.
+    ///
+    /// The policy decides which patterns compile at all, so the open terminals
+    /// have to hear about the change.
+    pub(in crate::features) fn set_keyword_engine_policy(
+        &mut self,
+        policy: RegexEnginePolicy,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings.set_keyword_engine_policy(policy) {
+            return;
+        }
+        self.save_keyword_highlights(cx);
     }
 
     pub(in crate::features) fn save_keyword_highlights(&mut self, cx: &mut Context<Self>) {
@@ -76,7 +93,7 @@ impl NyaTermApp {
         }
         if !self.settings.begin_keyword_highlight_path_prompt() {
             self.shell
-                .set_status("keyword highlight import picker is already open".to_string());
+                .set_status(t!("settings.keywordHighlightImporting").to_string());
             cx.notify();
             return;
         }
@@ -84,13 +101,15 @@ impl NyaTermApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(SharedString::from("Import keyword highlight JSON")),
+            prompt: Some(SharedString::from(
+                t!("settings.keywordHighlightImportTitle").to_string(),
+            )),
         };
         let store = self.store_blocking_client();
         let scheduler = self.blocking_jobs.clone();
         let receiver = cx.prompt_for_paths(options);
         self.shell
-            .set_status("selecting keyword highlight import file".to_string());
+            .set_status(t!("settings.keywordHighlightImportTitle").to_string());
         cx.spawn(async move |this, cx| {
             let result = match receiver.await {
                 Ok(Ok(Some(paths))) => match paths.into_iter().next() {
@@ -107,6 +126,8 @@ impl NyaTermApp {
                                             imported_rules: result.imported_rules,
                                             updated_rules: result.updated_rules,
                                             total_rules: result.total_rules,
+                                            skipped_rules: result.skipped_rules,
+                                            first_rejection: result.first_rejection,
                                         }
                                     }
                                     Err(error) => {
@@ -151,6 +172,8 @@ impl NyaTermApp {
                 imported_rules,
                 updated_rules,
                 total_rules,
+                skipped_rules,
+                first_rejection,
             } => {
                 // Adopt the persisted rules and their draft baseline together (#1449).
                 self.settings.adopt_imported_keyword_config(config);
@@ -158,26 +181,43 @@ impl NyaTermApp {
                 self.refresh_visible_terminal_surfaces(cx);
                 self.forget_text_inputs("keyword.highlight.");
                 self.request_settings_panel_refresh(cx);
-                self.shell.set_status(format!(
-                    "imported {imported_rules} keyword highlight rule(s), updated {updated_rules}, total {total_rules}"
-                ));
+                let mut status = t!(
+                    "settings.keywordHighlightImportSuccess",
+                    imported = imported_rules,
+                    updated = updated_rules,
+                    total = total_rules
+                )
+                .to_string();
+                if skipped_rules > 0 {
+                    status.push(' ');
+                    status.push_str(&t!(
+                        "settings.keywordHighlightImportSkipped",
+                        count = skipped_rules
+                    ));
+                    if let Some(rejection) = first_rejection {
+                        let reason = if rejection.needs_enhanced {
+                            t!("terminalCtx.invalidRulePatternNeedsEnhanced")
+                        } else {
+                            t!("settings.keywordHighlightInvalidRegex")
+                        };
+                        status.push_str(&format!(" ({} — {reason})", rejection.rule_name));
+                    }
+                }
+                self.shell.set_status(status);
                 self.settings
                     .update_store_status(self.shell.status().to_string(), true);
             }
-            KeywordHighlightPathPromptResult::Cancelled => {
+            KeywordHighlightPathPromptResult::Cancelled
+            | KeywordHighlightPathPromptResult::Closed => {
                 self.shell
-                    .set_status("keyword highlight import cancelled".to_string());
+                    .set_status(t!("settings.keywordHighlightImportCancelled").to_string());
             }
             KeywordHighlightPathPromptResult::Failed(error) => {
-                self.shell
-                    .set_status(format!("keyword highlight import failed: {error}"));
+                self.shell.set_status(
+                    t!("settings.keywordHighlightImportFailed", error = error).to_string(),
+                );
                 self.settings
                     .update_store_status(self.shell.status().to_string(), false);
-            }
-            KeywordHighlightPathPromptResult::Closed => {
-                self.shell.set_status(
-                    "keyword highlight import picker closed before returning".to_string(),
-                );
             }
         }
     }
@@ -510,20 +550,27 @@ fn normalize_keyword_highlight_color(value: &str) -> String {
 }
 
 fn read_keyword_highlight_import_text(path: &std::path::Path) -> Result<String, String> {
-    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
-    if metadata.len() > MAX_KEYWORD_HIGHLIGHT_IMPORT_BYTES {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_KEYWORD_HIGHLIGHT_IMPORT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_KEYWORD_HIGHLIGHT_IMPORT_BYTES {
         return Err(format!(
             "import file is too large to import ({} bytes > {} bytes)",
-            metadata.len(),
+            bytes.len(),
             MAX_KEYWORD_HIGHLIGHT_IMPORT_BYTES
         ));
     }
-    std::fs::read_to_string(path).map_err(|error| error.to_string())
+    String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_keyword_highlight_color, parse_keyword_highlight_text_input_id};
+    use super::{
+        MAX_KEYWORD_HIGHLIGHT_IMPORT_BYTES, normalize_keyword_highlight_color,
+        parse_keyword_highlight_text_input_id, read_keyword_highlight_import_text,
+    };
     use crate::models::KeywordHighlightEditorField;
 
     #[test]
@@ -545,5 +592,17 @@ mod tests {
     fn normalizes_progressive_keyword_highlight_colors() {
         assert_eq!(normalize_keyword_highlight_color("A2-c4_FF9"), "#a2c4ff");
         assert_eq!(normalize_keyword_highlight_color(""), "#");
+    }
+
+    #[test]
+    fn keyword_highlight_import_rejects_a_file_that_grows_after_open() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            temp.path(),
+            vec![b'x'; MAX_KEYWORD_HIGHLIGHT_IMPORT_BYTES as usize + 1],
+        )
+        .unwrap();
+        let error = read_keyword_highlight_import_text(temp.path()).unwrap_err();
+        assert!(error.contains("too large"));
     }
 }

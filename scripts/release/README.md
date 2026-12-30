@@ -47,17 +47,20 @@ available; there is no automatic hosted-runner fallback.
 
 ## Release size and diagnostics
 
-Ordinary release builds disable cross-crate LTO (`lto = false`) and use
-optimization level 3 and symbol stripping for the application and MCP on all
-desktop platforms. Codegen units default to
-one, with a package override of 16 for `nyaterm-app` to allow parallel code
-generation. Its dependencies and MCP retain the default of one.
+Ordinary release builds disable LTO (`lto = "off"`, which also disables
+`.rlib` bitcode embedding and intra-crate ThinLocal LTO) and default to size
+optimization (`opt-level = "s"`), `codegen-units = 16`, and symbol stripping
+for the application and MCP on all desktop platforms. Latency- and
+throughput-sensitive crates (terminal, GPUI, rendering, SSH/SFTP, files, PTY,
+and ZMODEM) explicitly pin `opt-level = 3` and `codegen-units = 1`.
+The monolithic `nyaterm-desktop` crate caps `codegen-units = 4` so 14--16 GiB
+GitHub-hosted runners saturate their CPUs without swap thrashing.
 The `nyaterm-i18n` optimization-level override remains in place for the known
-macOS x64 compiler issue. Linux Focal builds inherit the same release profile.
-Development builds and separately released native components are unaffected.
-Build time, peak memory and binary size with this profile still require
-measurement, including in the Focal builder. With `lto = false`, Cargo can still
-perform local Thin LTO within crates that use multiple codegen units.
+macOS x64 compiler issue. Linux Focal builds inherit the same release profile,
+use `lld` inside the Ubuntu 20.04 container, and mount an isolated persistent
+cache directory on self-hosted runners (or restore Cargo/OpenGL caches on hosted
+runners). Development builds and separately released native components are
+unaffected.
 
 Panic unwinding remains enabled: executor and plugin workers rely on catching
 panics. A stripped release still records the panic message and source location,
@@ -214,6 +217,13 @@ payloads, and generate/verify the manifests without publishing. The `release-can
 packages, manifests, hashes, release notes and per-target source records for 30
 days. This is distinct from OS code signing/notarization.
 
+Release does not run the Rust test matrix. Rust CI remains independent from
+packaging. macOS x64 builds
+run on the Apple Silicon `macos-15` runner by default, cross-compile the Intel
+target, and perform a Rosetta smoke test on the packaged bundle. Set
+`macos_x64_runner=intel` for an Intel-runner recovery. The native package
+workflow also accepts `cargo_timings` for an optional Cargo timing artifact.
+
 `source_ref` is resolved once to a full SHA. Reusing `source_run_id` requires a
 completed run of this repository's Release workflow and complete v2
 source/version/target/variant/compiler/lockfile/build-configuration records and
@@ -310,16 +320,16 @@ full regular CI. `Rust gate` and `Docs gate` always report. Rust changes retain
 Linux x64, macOS arm64 and Windows x64 tests. Rust 1.100.1 is pinned in the root
 `rust-toolchain.toml`; frozen diagnostic builds keep their requested compiler.
 
-Rust CI, snapshots and formal releases call the same `rust-tests.yml` workflow
-at a frozen full source SHA. Snapshots, formal releases, manual dispatches, the
-weekly schedule and PRs carrying `run-full-tests` run the `full` tier: six jobs
+Rust CI and snapshots call the same `rust-tests.yml` workflow at a frozen full
+source SHA. Snapshots, manual dispatches, the weekly schedule and PRs carrying
+`run-full-tests` run the `full` tier: six jobs
 covering desktop/rest separately on Linux, macOS and Windows. Ordinary PRs,
 branch pushes and Merge Queue checks select the `fast` tier, which runs full
 `rest` + `desktop` on Linux while exercising the OS-sensitive `platform` crate
 suite (and native shell/WKWebView/resource probes) on macOS and Windows without
-spinning up separate Windows/macOS desktop runners. New release packages wait
-for every job in the full six-job matrix to pass; verified candidate recovery
-retains its existing provenance and signature gates.
+spinning up separate Windows/macOS desktop runners. Release packaging is
+independent from this test matrix and performs its own package, updater and
+provenance validation gates.
 Linux tests use Ubuntu 22.04. Pull requests stay on hosted x64 runners; version
 tags and self-hosted rehearsals run rest tests on `nyaterm-x64` and desktop tests
 natively on `nyaterm-arm64`, allowing both suites to run on separate machines.
@@ -348,7 +358,7 @@ Existing Windows native shell/resource, SSH lifecycle and tmux jobs remain gates
 For a rehearsal matching the release Linux machines, dispatch `Release` from the
 reviewed candidate revision with `source_ref` set to that same full SHA,
 `verify_release=true`, `upload_release=false`, and `self_hosted_linux=true`.
-The runner choice covers preflight, tests, native packages and focal packages.
+The runner choice covers preflight, native packages and focal packages.
 A tag still automatically builds, verifies and publishes; rehearsals do not move
 tags, alter the existing draft or publish downstream channels. After a rehearsal
 passes, the existing `source_run_id` flow can publish the identical signed bytes.

@@ -21,6 +21,19 @@ fn cold_start_restores_workspaces_and_adds_only_an_explicit_new_window() {
         (0, vec!["--new-window", "ssh://host"], 1),
         (2, vec![], 2),
         (2, vec!["--reuse-window"], 2),
+        (
+            0,
+            vec![
+                "--reuse-window",
+                "--local",
+                "--shell",
+                "pwsh.exe",
+                "--cwd",
+                r"D:\Projects",
+            ],
+            1,
+        ),
+        (2, vec!["--local", "--shell=pwsh.exe"], 2),
         (2, vec!["--new-window", "ssh://host"], 3),
     ] {
         let root = TestTempDir::new("nyaterm-cold-window-routing");
@@ -194,6 +207,61 @@ fn shared_state_refresh_does_not_retrigger_startup_screen_lock() {
 }
 
 #[test]
+fn startup_screen_lock_engages_the_privacy_shield() {
+    use super::DesktopController;
+    use crate::app_shell::AppShellStartup;
+    use crate::test_support::TestAppCleanup;
+    use gpui::{AppContext as _, TestAppContext};
+    use nyaterm_core::{ActivationRequest, AppRuntime, RuntimeMode, test_support::TestTempDir};
+
+    // Engaging the lock synchronously drives the full bootstrap and window
+    // update chain, which needs more stack than a default test thread has.
+    crate::thread_owner::named_thread("startup-privacy-lock")
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let root = TestTempDir::new("nyaterm-startup-privacy-lock");
+            let mut cx = TestAppContext::single();
+            let _cleanup = TestAppCleanup::new(&cx);
+            cx.update(nyaterm_ui::init_components);
+            let runtime = AppRuntime::from_parts_for_test(
+                RuntimeMode::Portable,
+                root.path().to_path_buf(),
+                root.join("config"),
+                root.join("logs"),
+                root.join("cache"),
+                None,
+            );
+            let mut startup = AppShellStartup::prepare(&runtime);
+            let mut snapshot =
+                futures::executor::block_on(startup.take_pending_bootstrap().unwrap())
+                    .outcome
+                    .unwrap();
+            snapshot.settings.enable_startup_lock = true;
+            let controller = cx.new(|cx| DesktopController::new(runtime, startup, cx));
+            let request =
+                ActivationRequest::from_os_args([1; 16], std::iter::empty::<std::ffi::OsString>());
+            controller.update(&mut cx, |controller, cx| {
+                controller
+                    .open_startup_workspaces(request.parse(), cx)
+                    .unwrap();
+                assert!(!controller.screen_locked());
+                controller.install_process_snapshot(snapshot, cx);
+                assert!(controller.screen_locked());
+                assert!(
+                    controller.process_state.is_some(),
+                    "startup lock must engage after process state delivery"
+                );
+                assert!(controller.privacy_lock.engaged());
+                let lock_window = controller.windows.values().next().map(|entry| entry.handle);
+                assert_eq!(controller.privacy_lock.lock_window(), lock_window);
+            });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn external_routing_reuses_plain_launches_and_opens_only_explicit_new_windows() {
     use super::{DesktopController, WorkspaceWindow};
     use crate::app_shell::{AppShell, AppShellStartup};
@@ -299,6 +367,29 @@ fn external_routing_reuses_plain_launches_and_opens_only_explicit_new_windows() 
                 .unwrap()
                 .has_conflicting_window_options()
         );
+        controller.route_activation(
+            request(
+                11,
+                &[
+                    "--reuse-window",
+                    "--local",
+                    "--shell",
+                    "pwsh.exe",
+                    "--cwd",
+                    r"D:\Projects",
+                ],
+            ),
+            cx,
+        );
+        assert_eq!(controller.windows.len(), 4);
+        assert!(matches!(
+            new_shell.read(cx).pending_activations.back().unwrap().actions.as_slice(),
+            [Ok(nyaterm_core::activation::ActivationAction::Connect(
+                nyaterm_core::activation::ExternalConnectionRequest::Local {
+                    shell: Some(shell), cwd: Some(cwd),
+                },
+            ))] if shell == "pwsh.exe" && cwd == r"D:\Projects"
+        ));
         controller.closing_workspaces.extend(ids);
         controller.closing_workspaces.insert(third);
         controller.closing_workspaces.insert(fourth);
@@ -306,5 +397,64 @@ fn external_routing_reuses_plain_launches_and_opens_only_explicit_new_windows() 
         assert_eq!(controller.windows.len(), 4);
         controller.route_activation(request(10, &[]), cx);
         assert_eq!(controller.windows.len(), 5);
+    });
+}
+
+#[test]
+fn startup_activation_delivery_records_pending_request_without_closing_targets() {
+    use super::{DesktopController, WorkspaceWindow};
+    use crate::app_shell::{AppShell, AppShellStartup};
+    use crate::test_support::TestAppCleanup;
+    use gpui::{AppContext as _, TestAppContext, px, size};
+    use nyaterm_core::{ActivationRequest, AppRuntime, RuntimeMode, test_support::TestTempDir};
+
+    let root = TestTempDir::new("nyaterm-startup-activation-delivery");
+    let mut cx = TestAppContext::single();
+    let _cleanup = TestAppCleanup::new(&cx);
+    let runtime = AppRuntime::from_parts_for_test(
+        RuntimeMode::Portable,
+        root.path().to_path_buf(),
+        root.join("config"),
+        root.join("logs"),
+        root.join("cache"),
+        None,
+    );
+    let startup = AppShellStartup::prepare(&runtime);
+    let controller = cx.new(|cx| DesktopController::new(runtime.clone(), startup, cx));
+    let session_hub = cx.read(|cx| controller.read(cx).session_hub.clone());
+    let workspace_id = WorkspaceId::new();
+    let window_startup = cx.read(|cx| controller.read(cx).startup.for_workspace(workspace_id));
+    let handle = cx.open_window(size(px(800.), px(600.)), |_, cx| {
+        AppShell::new(
+            runtime,
+            None,
+            window_startup,
+            workspace_id,
+            controller.clone(),
+            session_hub,
+            cx,
+        )
+    });
+    let shell = handle.root(&mut cx).unwrap();
+    controller.update(&mut cx, |controller, cx| {
+        controller.windows.insert(
+            workspace_id,
+            WorkspaceWindow {
+                handle: handle.into(),
+                shell: shell.downgrade(),
+            },
+        );
+        let parsed = ActivationRequest::from_os_args(
+            [7; 16],
+            ["ssh://startup.example.com"].map(std::ffi::OsString::from),
+        )
+        .parse();
+        assert!(controller.deliver_startup_activation(Some(workspace_id), parsed.clone(), cx));
+        assert_eq!(controller.most_recent_workspace_id, Some(workspace_id));
+        assert_eq!(shell.read(cx).pending_activations.len(), 1);
+
+        controller.closing_workspaces.insert(workspace_id);
+        assert!(!controller.deliver_startup_activation(Some(workspace_id), parsed, cx));
+        assert_eq!(shell.read(cx).pending_activations.len(), 1);
     });
 }

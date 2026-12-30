@@ -24,7 +24,26 @@ fn shared_backend_preserves_caller_macros_fallback_interpolation_and_global_loca
     let key = "language.name";
     assert_eq!(rust_i18n::t!(key, locale = "fr"), "Français");
     assert_eq!(rust_i18n::t!(key, locale = "pt-BR"), "Português (Brasil)");
-    assert_eq!(rust_i18n::available_locales!().len(), 7);
+    assert_eq!(
+        rust_i18n::available_locales!().len(),
+        nyaterm_i18n::available_locales().len()
+    );
+    apply_locale("ru_RU.UTF-8");
+    assert_eq!(rust_i18n::t!(key), "Русский");
+    assert_eq!(
+        rust_i18n::t!(
+            "savedConnections.importWizardResultShowing",
+            shown = 2,
+            total = 5
+        ),
+        "Показано: 2 из 5"
+    );
+    assert_eq!(
+        rust_i18n::t!("passwordManager.referencedBy", names = "demo")
+            .lines()
+            .last(),
+        Some("demo")
+    );
     assert_eq!(
         rust_i18n::t!(
             "updater.releaseDateShort",
@@ -36,6 +55,21 @@ fn shared_backend_preserves_caller_macros_fallback_interpolation_and_global_loca
         "2026-11-15"
     );
     rust_i18n::set_locale(&previous);
+}
+
+#[test]
+fn browser_sign_in_error_names_the_rejected_account_once_in_every_locale() {
+    preload().unwrap();
+    let username = "demo@example.org";
+    for locale in nyaterm_i18n::available_locales() {
+        let message = rust_i18n::t!(
+            "browser.errorCredentialsRejected",
+            locale = locale.as_ref(),
+            username = username
+        );
+        assert_eq!(message.matches(username).count(), 1, "{locale}");
+        assert!(!message.contains("{username}"), "{locale}");
+    }
 }
 
 #[test]
@@ -56,5 +90,30 @@ fn command_target_picker_uses_shared_catalog_through_caller_macros() {
     assert_eq!(
         rust_i18n::t!("serialSend.selectedTargets", locale = "zh-CN", count = 2),
         "已选 2 个会话"
+    );
+}
+
+#[test]
+fn native_rdp_disconnects_translate_logoff_and_interpolate_both_reason_codes() {
+    preload().unwrap();
+    assert_eq!(
+        rust_i18n::t!("remoteDesktop.nativeLoggedOff", locale = "zh-CN"),
+        "远程会话已注销。"
+    );
+    assert_eq!(
+        rust_i18n::t!(
+            "remoteDesktop.nativeEndedReason",
+            locale = "zh-CN",
+            code = 99
+        ),
+        "远程会话已结束（原因 99）。"
+    );
+    assert_eq!(
+        rust_i18n::t!(
+            "remoteDesktop.nativeDisconnectedReason",
+            locale = "zh-CN",
+            code = 516
+        ),
+        "远程会话已断开（原因 516）。"
     );
 }

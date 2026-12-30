@@ -128,14 +128,14 @@ fn draw(cx: &mut VisualTestContext) {
     });
 }
 
-fn host<'a>(cx: &'a mut TestAppContext, app: &Entity<NyaTermApp>) -> &'a mut VisualTestContext {
+fn host(cx: &mut TestAppContext, app: &Entity<NyaTermApp>) -> VisualTestContext {
     let app = app.clone();
-    let (_, cx) = cx.add_window_view(move |window, cx| {
+    let (_, mut cx) = cx.add_window_view(move |window, cx| {
         cx.observe(&app, |_, _, cx| cx.notify()).detach();
         let fixture = cx.new(|_| AssetFixture { app });
         nya_root(fixture, window, cx)
     });
-    draw(cx);
+    draw(&mut cx);
     cx
 }
 
@@ -185,13 +185,85 @@ fn wait_for(
 }
 
 #[test]
+fn connection_rename_from_asset_menu_edits_the_name_in_place() {
+    for mode in [AssetViewMode::List, AssetViewMode::Cards] {
+        let root = TestTempDir::new("nyaterm-assets-rename");
+        let mut cx = TestAppContext::single();
+        let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let app = app(&mut cx, &root, mode);
+        let cx = &mut host(&mut cx, &app);
+        // GPUI only emits input focus transitions in an active window.
+        cx.update(|window, _| window.activate_window());
+        draw(cx);
+        let position = item_position(cx, mode, "first");
+        click(cx, position, MouseButton::Right, 1);
+        cx.simulate_keystrokes("down down down enter");
+        draw(cx);
+        draw(cx);
+        cx.update(|window, cx| {
+            let state = &app.read(cx).connection_state;
+            let field = &state.asset_rename("first").unwrap().field;
+            assert!(field.read(cx).component_focus_handle(cx).is_focused(window));
+            assert!(state.sidebar_rename().is_none());
+        });
+        cx.simulate_input("新名称");
+        draw(cx);
+        cx.update(|window, cx| {
+            let state = &app.read(cx).connection_state;
+            let field = &state.asset_rename("first").unwrap().field;
+            assert_eq!(field.read(cx).value(cx), "新名称", "input in {mode:?}");
+            window.blur(cx);
+        });
+        wait_for(cx, &app, |app| {
+            app.connection_state.connection_by_id("first").unwrap().name == "新名称"
+        });
+        app.read_with(cx, |app, _| {
+            assert!(app.connection_state.asset_rename("first").is_none());
+            assert_eq!(
+                app.connection_state
+                    .connection_by_id("second")
+                    .unwrap()
+                    .name,
+                "second"
+            );
+        });
+    }
+}
+
+#[test]
+fn asset_selection_changes_only_when_clicking_the_checkbox() {
+    for (mode, selector) in [
+        (AssetViewMode::List, "asset-select-row-first"),
+        (AssetViewMode::Cards, "asset-select-card-first"),
+    ] {
+        let root = TestTempDir::new("nyaterm-assets-checkbox");
+        let mut cx = TestAppContext::single();
+        let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+        let app = app(&mut cx, &root, mode);
+        let cx = &mut host(&mut cx, &app);
+        for checked in [true, false] {
+            let checkbox = cx.debug_bounds(selector).unwrap();
+            click(cx, checkbox.center(), MouseButton::Left, 1);
+            for id in ["first", "second"] {
+                let position = item_position(cx, mode, id);
+                click(cx, position, MouseButton::Left, 1);
+                app.read_with(cx, |app, _| {
+                    assert_eq!(app.start_workspace.is_asset_selected("first"), checked);
+                    assert!(!app.start_workspace.is_asset_selected("second"));
+                });
+            }
+        }
+    }
+}
+
+#[test]
 fn assets_connect_only_on_left_double_click_and_keep_editor_buttons_separate() {
     for mode in [AssetViewMode::List, AssetViewMode::Cards] {
         let root = TestTempDir::new("nyaterm-assets-double-click");
         let mut cx = TestAppContext::single();
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = app(&mut cx, &root, mode);
-        let cx = host(&mut cx, &app);
+        let cx = &mut host(&mut cx, &app);
         for count in [1, 2, 3] {
             app.update(cx, |app, _| app.shell.set_status("untouched"));
             let position = item_position(cx, mode, "first");
@@ -251,7 +323,7 @@ fn asset_context_targets_follow_rows_fixed_actions_sort_and_search_and_reset_on_
         let mut cx = TestAppContext::single();
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = app(&mut cx, &root, mode);
-        let cx = host(&mut cx, &app);
+        let cx = &mut host(&mut cx, &app);
         for id in ["first", "second", "third"] {
             let position = item_position(cx, mode, id);
             click(cx, position, MouseButton::Right, 1);
@@ -331,7 +403,7 @@ fn asset_menu_on_an_unselected_asset_connects_copies_moves_and_deletes_only_that
         let mut cx = TestAppContext::single();
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = app(&mut cx, &root, mode);
-        let cx = host(&mut cx, &app);
+        let cx = &mut host(&mut cx, &app);
         app.update(cx, |app, cx| {
             app.toggle_asset_selection("first", cx);
             app.toggle_asset_selection("second", cx);
@@ -430,7 +502,7 @@ fn asset_menu_connect_copy_and_move_use_the_whole_asset_selection() {
         let mut cx = TestAppContext::single();
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = app(&mut cx, &root, mode);
-        let cx = host(&mut cx, &app);
+        let cx = &mut host(&mut cx, &app);
         app.update(cx, |app, cx| {
             app.toggle_asset_selection("first", cx);
             app.toggle_asset_selection("second", cx);
@@ -540,7 +612,7 @@ fn large_asset_connect_selection_requires_confirmation_and_rechecks_targets() {
             app.shell.set_status("untouched");
             cx.notify();
         });
-        let cx = host(&mut cx, &app);
+        let cx = &mut host(&mut cx, &app);
         app.update(cx, |app, cx| app.toggle_asset_select_all(cx));
         draw(cx);
         app.read_with(cx, |app, _| {
@@ -613,7 +685,7 @@ fn asset_menu_delete_includes_selection_hidden_by_search_and_cancel_preserves_it
         let mut cx = TestAppContext::single();
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = app(&mut cx, &root, mode);
-        let cx = host(&mut cx, &app);
+        let cx = &mut host(&mut cx, &app);
         app.update(cx, |app, cx| {
             app.toggle_asset_selection("first", cx);
             app.toggle_asset_selection("second", cx);
@@ -677,7 +749,7 @@ fn asset_menu_on_a_selected_asset_deletes_the_whole_asset_selection() {
         let mut cx = TestAppContext::single();
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = app(&mut cx, &root, mode);
-        let cx = host(&mut cx, &app);
+        let cx = &mut host(&mut cx, &app);
         app.update(cx, |app, cx| app.toggle_asset_select_all(cx));
         draw(cx);
         app.read_with(cx, |app, _| {
@@ -699,7 +771,7 @@ fn asset_menu_on_an_unselected_asset_deletes_only_that_asset() {
         let mut cx = TestAppContext::single();
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = app(&mut cx, &root, mode);
-        let cx = host(&mut cx, &app);
+        let cx = &mut host(&mut cx, &app);
         app.update(cx, |app, cx| {
             app.toggle_asset_selection("first", cx);
             app.toggle_asset_selection("second", cx);
@@ -731,7 +803,7 @@ fn asset_virtual_list_context_uses_the_current_scrolled_connection() {
                 .collect();
             app.connection_state.replace_loaded(connections, Vec::new());
         });
-        let cx = host(&mut cx, &app);
+        let cx = &mut host(&mut cx, &app);
         app.update(cx, |app, cx| {
             let scroll = if mode == AssetViewMode::List {
                 app.start_workspace.list_scroll()
@@ -768,7 +840,7 @@ fn asset_menu_rechecks_a_connection_removed_after_opening() {
         let mut cx = TestAppContext::single();
         let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
         let app = app(&mut cx, &root, mode);
-        let cx = host(&mut cx, &app);
+        let cx = &mut host(&mut cx, &app);
         let position = item_position(cx, mode, "first");
         click(cx, position, MouseButton::Right, 1);
         app.update(cx, |app, _| {
@@ -910,7 +982,7 @@ fn asset_batch_edit_opens_mixed_selection_on_first_protocol_without_confirmation
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
     let app = mixed_protocol_app(&mut cx, &root);
-    let cx = host(&mut cx, &app);
+    let cx = &mut host(&mut cx, &app);
     let selected = app.read_with(cx, |app, _| app.start_workspace.selected_asset_ids());
     cx.update(|window, cx| app.update(cx, |app, cx| app.open_asset_batch_edit(window, cx)));
     draw(cx);
@@ -931,7 +1003,7 @@ fn asset_batch_edit_opens_directly_when_the_selection_has_one_protocol() {
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
     let app = app(&mut cx, &root, AssetViewMode::List);
-    let cx = host(&mut cx, &app);
+    let cx = &mut host(&mut cx, &app);
     app.update(cx, |app, _| {
         app.start_workspace.clear_asset_selection();
         app.start_workspace.toggle_asset_selection("first");
@@ -953,7 +1025,7 @@ fn visible_selection_keeps_shift_anchor_and_preserves_hidden_items() {
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
     let app = mixed_protocol_app(&mut cx, &root);
-    let cx = host(&mut cx, &app);
+    let cx = &mut host(&mut cx, &app);
     draw(cx);
     app.update(cx, |app, cx| {
         let records = app.start_workspace.visible_records().to_vec();
@@ -1012,7 +1084,7 @@ fn batch_text_events_update_apply_state_and_undo_removes_patch() {
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
     let app = mixed_protocol_app(&mut cx, &root);
-    let cx = host(&mut cx, &app);
+    let cx = &mut host(&mut cx, &app);
     cx.update(|window, cx| app.update(cx, |app, cx| app.open_asset_batch_edit(window, cx)));
     app.update(cx, |app, cx| {
         assert!(!app.start_workspace.asset_batch().has_edits());
@@ -1072,7 +1144,7 @@ fn stale_batch_completion_preserves_a_new_editor_and_refresh_failure_reports_sav
     let mut cx = TestAppContext::single();
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
     let app = app(&mut cx, &root, AssetViewMode::List);
-    let cx = host(&mut cx, &app);
+    let cx = &mut host(&mut cx, &app);
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.start_workspace.select_asset_only("first");
@@ -1145,7 +1217,7 @@ fn narrow_batch_form_retains_zero_applicability_rows_and_enables_them_after_back
     let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
     let app = app(&mut cx, &root, AssetViewMode::List);
     {
-        let visual = host(&mut cx, &app);
+        let visual = &mut host(&mut cx, &app);
         visual.update(|window, cx| {
             app.update(cx, |app, cx| {
                 let connection: SavedConnection = serde_json::from_value(serde_json::json!({
@@ -1166,7 +1238,7 @@ fn narrow_batch_form_retains_zero_applicability_rows_and_enables_them_after_back
         });
     }
     let form_app = app.clone();
-    let (_, visual) = cx.add_window_view(move |window, cx| {
+    let (_, ref mut visual) = cx.add_window_view(move |window, cx| {
         cx.observe(&form_app, |_, _, cx| cx.notify()).detach();
         let fixture = cx.new(|_| AssetBatchFormFixture { app: form_app });
         nya_root(fixture, window, cx)
@@ -1203,5 +1275,97 @@ fn narrow_batch_form_retains_zero_applicability_rows_and_enables_them_after_back
             1
         );
         assert!(draft.field_available(BatchFieldKey::RdpWidth));
+    });
+}
+
+#[test]
+fn asset_port_column_sits_between_address_and_connection_time_and_supports_sort_search_and_resize()
+{
+    use crate::features::assets::AssetColumn;
+    use nyaterm_core::AssetSortDirection;
+
+    let root = TestTempDir::new("nyaterm-assets-port-column");
+    let mut cx = TestAppContext::single();
+    let _cleanup = crate::test_support::TestAppCleanup::new(&cx);
+    let app = app(&mut cx, &root, AssetViewMode::List);
+    app.update(&mut cx, |app, _| {
+        let mut ssh_high = ssh_connection("ssh-2222");
+        if let nyaterm_core::ConnectionType::Ssh { port, .. } = &mut ssh_high.config {
+            *port = 2222;
+        }
+        let connections = vec![
+            connection("local-1"),
+            rdp_connection("rdp-3389"),
+            ssh_connection("ssh-22"),
+            ssh_high,
+        ];
+        app.connection_state.replace_loaded(connections, Vec::new());
+    });
+
+    let cx = &mut host(&mut cx, &app);
+    let address_header = cx.debug_bounds("asset-sort-address").unwrap();
+    let port_header = cx.debug_bounds("asset-sort-port").unwrap();
+    let time_header = cx.debug_bounds("asset-sort-connectionTime").unwrap();
+    assert_eq!(address_header.right(), port_header.left());
+    assert_eq!(port_header.right(), time_header.left());
+
+    click(cx, port_header.center(), MouseButton::Left, 1);
+    app.read_with(cx, |app, _| {
+        let sort = app.start_workspace.sort().unwrap();
+        assert_eq!(sort.key, AssetSortKey::Port);
+        assert_eq!(sort.direction, AssetSortDirection::Asc);
+        assert_eq!(
+            app.start_workspace
+                .visible_records()
+                .iter()
+                .map(|record| record.connection.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ssh-22", "ssh-2222", "rdp-3389", "local-1"]
+        );
+    });
+
+    click(cx, port_header.center(), MouseButton::Left, 1);
+    app.read_with(cx, |app, _| {
+        let sort = app.start_workspace.sort().unwrap();
+        assert_eq!(sort.key, AssetSortKey::Port);
+        assert_eq!(sort.direction, AssetSortDirection::Desc);
+        assert_eq!(
+            app.start_workspace
+                .visible_records()
+                .iter()
+                .map(|record| record.connection.id.as_str())
+                .collect::<Vec<_>>(),
+            ["rdp-3389", "ssh-2222", "ssh-22", "local-1"]
+        );
+    });
+
+    app.update(cx, |app, cx| {
+        let initial = app.start_workspace.column_width(AssetColumn::Port);
+        app.start_workspace
+            .begin_column_resize(AssetColumn::Port, 200.);
+        assert!(app.start_workspace.update_column_resize(100.));
+        assert_eq!(app.start_workspace.column_width(AssetColumn::Port), 68.);
+        assert!(app.start_workspace.update_column_resize(230.));
+        assert_eq!(
+            app.start_workspace.column_width(AssetColumn::Port),
+            initial + 30.
+        );
+        assert!(app.start_workspace.finish_column_resize());
+
+        app.start_workspace.search_field().update(cx, |_, cx| {
+            cx.emit(NyaInputEvent::Changed("2222".into()));
+        });
+        cx.notify();
+    });
+    draw(cx);
+    app.read_with(cx, |app, _| {
+        assert_eq!(
+            app.start_workspace
+                .visible_records()
+                .iter()
+                .map(|record| record.connection.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ssh-2222"]
+        );
     });
 }

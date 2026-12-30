@@ -9,6 +9,7 @@ pub mod exchange;
 pub mod recorder;
 pub mod runner;
 pub mod script;
+pub mod trigger;
 
 pub const MAX_STEPS: usize = 1_000;
 pub const MAX_PROGRAM_BYTES: usize = 1024 * 1024;
@@ -28,6 +29,8 @@ pub struct MacroCatalog {
 pub struct TerminalMacro {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
     #[serde(default)]
     pub category_id: Option<String>,
     #[serde(default)]
@@ -261,6 +264,7 @@ impl TerminalMacro {
         Self {
             id,
             name,
+            shortcut: None,
             category_id: None,
             description: String::new(),
             version: 1,

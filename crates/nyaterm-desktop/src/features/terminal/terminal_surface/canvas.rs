@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     ClickEvent, Context, FontWeight, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
-    SharedString, div, prelude::*, px, rgb, rgba,
+    SharedString, div, prelude::*, px, rgb, rgba, svg,
 };
 use nyaterm_terminal::{TerminalScreen, TerminalSnapshot};
-use nyaterm_ui::{NyaContextMenu, NyaCopy, NyaPaste, NyaSelectAll};
+use nyaterm_ui::{NyaContextMenu, NyaCopy, NyaPaste, NyaSelectAll, NyaTooltip};
 
 use crate::features::NyaTermApp;
 use crate::features::terminal::terminal_runtime::TerminalMouseReportRequest;
@@ -37,6 +37,8 @@ use nyaterm_terminal_gpui::decorations::{
 
 #[cfg(test)]
 mod character_input_tests;
+#[cfg(test)]
+mod right_click_tests;
 
 fn terminal_capslock(window: &gpui::Window) -> gpui::Capslock {
     if cfg!(target_os = "macos") {
@@ -87,6 +89,22 @@ impl NyaTermApp {
     ) {
         if !self.terminal.input.focus.is_focused(window) {
             return;
+        }
+
+        if self
+            .session
+            .active_id()
+            .is_some_and(crate::models::is_playback_session_id)
+        {
+            // Playback keeps normal application shortcuts available, while all
+            // terminal editing and protocol input remains read-only.
+            if !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt
+            {
+                cx.stop_propagation();
+                return;
+            }
         }
 
         if self.handle_terminal_local_mode_key(event, cx) {
@@ -709,6 +727,7 @@ impl NyaTermApp {
         };
         let send_preview = self.send_command_target_preview(&session_id);
         let output_session_id = session_id.clone();
+        let drop_session_id = output_session_id.clone();
         let performance_overlay = self
             .terminal
             .view
@@ -779,6 +798,46 @@ impl NyaTermApp {
                 || self.settings.summary().interaction_mouse_events_require_alt);
         let context_menu_app = cx.entity().downgrade();
         let context_menu_session_id = session_id.clone();
+        let is_adb_shell = matches!(
+            self.session
+                .metadata(&output_session_id)
+                .map(|metadata| &metadata.launch_config),
+            Some(SessionLaunchConfig::AdbShell(_))
+        );
+        let (command_note_count, alternate_screen) = self
+            .terminal
+            .view
+            .views
+            .get(&session_id)
+            .map(|view| {
+                (
+                    view.command_blocks.note_count(),
+                    view.protocol_state.alternate_screen,
+                )
+            })
+            .unwrap_or((0, false));
+        let mut command_notes_overlay_top = 6.0_f32;
+        if local_mode_active {
+            command_notes_overlay_top += 28.0;
+        }
+        if show_sync_action_overlay {
+            command_notes_overlay_top += 28.0;
+        }
+        if is_adb_shell {
+            command_notes_overlay_top += 36.0;
+        }
+        let show_command_notes_panel = is_active
+            && !session_id.is_empty()
+            && show_command_blocks
+            && !alternate_screen
+            && self.terminal.command_notes_panel.open;
+        let show_command_notes_trigger = is_active
+            && !session_id.is_empty()
+            && show_command_blocks
+            && !alternate_screen
+            && !self.terminal.search.open
+            && !show_command_notes_panel
+            && command_note_count > 0;
 
         // Menus and terminal chrome inherit the UI typography. Terminal text
         // surfaces set their own font so it cannot leak into popup labels.
@@ -787,6 +846,7 @@ impl NyaTermApp {
             .flex_1()
             .h_full()
             .min_h_0()
+            .relative()
             .bg(self.shell_terminal_surface_color(palette.terminal_bg))
             .text_color(rgb(palette.terminal_fg))
             .child(
@@ -897,7 +957,10 @@ impl NyaTermApp {
                                 .pt(px(self.terminal_content_insets().top))
                                 .pb(px(self.terminal_content_insets().bottom))
                                 .overflow_hidden()
-                                .can_drop(|drag, _, _| drag.is::<gpui::ExternalPaths>())
+                                .can_drop(move |drag, _, _| {
+                                    !crate::models::is_playback_session_id(&drop_session_id)
+                                        && drag.is::<gpui::ExternalPaths>()
+                                })
                                 .on_drag_move({
                                     let session_id = output_session_id.clone();
                                     cx.listener(
@@ -977,8 +1040,17 @@ impl NyaTermApp {
                                             this.activate_workspace_pane(session_id.clone(), cx);
                                             this.clear_terminal_context_word();
                                             window.focus(&this.terminal.input.focus, cx);
-                                            if let Some(cell) = this
-                                                .point_to_terminal_cell_for_session(
+                                            let action = this
+                                                .settings
+                                                .summary()
+                                                .interaction_terminal_right_click_action;
+                                            // Alt gives the application first chance at the click.
+                                            // If it isn't tracking the mouse, fall back to Paste.
+                                            let prefer_paste = action
+                                                == nyaterm_core::TerminalRightClickAction::Paste
+                                                && !event.modifiers.alt;
+                                            if !prefer_paste
+                                                && let Some(cell) = this.point_to_terminal_cell_for_session(
                                                     Some(session_id.as_str()),
                                                     event.position,
                                                     cx,
@@ -999,11 +1071,7 @@ impl NyaTermApp {
                                                 cx.stop_propagation();
                                                 return;
                                             }
-                                            match this
-                                                .settings
-                                                .summary()
-                                                .interaction_terminal_right_click_action
-                                            {
+                                            match action {
                                                 nyaterm_core::TerminalRightClickAction::Paste => {
                                                     this.paste_from_clipboard(window, cx);
                                                     this.clear_terminal_selection(cx);
@@ -1381,6 +1449,61 @@ impl NyaTermApp {
                     )
                     .when(is_active && self.terminal.search.open, |this| {
                         this.child(self.terminal_search_bar(cx))
+                    })
+                    .when(show_command_notes_panel, |this| {
+                        this.child(self.terminal_command_notes_overlay(
+                            command_notes_overlay_top,
+                            cx,
+                        ))
+                    })
+                    .when(show_command_notes_trigger, |this| {
+                        let tooltip = t!("terminalCommandNotes.open").to_string();
+                        this.child(
+                            div()
+                                .id("terminal-command-notes-trigger")
+                                .debug_selector(|| "terminal-command-notes-trigger".into())
+                                .absolute()
+                                .top(px(command_notes_overlay_top))
+                                .right(px(22.))
+                                .h(px(22.))
+                                .px_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgba((palette.border << 8) | 0xc8))
+                                .bg(rgba((palette.surface << 8) | 0xe6))
+                                .shadow_sm()
+                                .occlude()
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_size(nyaterm_ui::typography::UI_MICRO_REMS)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.text_muted))
+                                .hover(|style| {
+                                    style
+                                        .bg(rgb(palette.hover))
+                                        .border_color(rgb(palette.primary))
+                                        .text_color(rgb(palette.text))
+                                })
+                                .tooltip(move |window, cx| {
+                                    NyaTooltip::new(tooltip.clone()).build(window, cx)
+                                })
+                                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_terminal_command_notes_panel(window, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .size(px(12.))
+                                        .flex_none()
+                                        .path("icons/notes.svg")
+                                        .text_color(rgb(palette.primary)),
+                                )
+                                .child(command_note_count.to_string()),
+                        )
                     }),
             );
         let element_construction_duration = element_stage_started_at.elapsed();
@@ -1476,6 +1599,7 @@ fn terminal_canvas_session_kind_label(config: &SessionLaunchConfig) -> &'static 
     match config {
         SessionLaunchConfig::Local(_) => "Local",
         SessionLaunchConfig::Ssh(_) => "SSH",
+        SessionLaunchConfig::Sftp(_) => "SFTP",
         SessionLaunchConfig::Et(_) => "ET",
         SessionLaunchConfig::Mosh(_) => "Mosh",
         SessionLaunchConfig::Telnet(config) if config.raw_tcp => "Raw TCP",
@@ -1617,7 +1741,9 @@ mod tests {
     #[test]
     fn ctrl_insert_in_nested_input_preserves_input_shortcuts_without_terminal_bytes() {
         let overrides = HashMap::from([("terminal.copy".into(), "ctrl+alt+c".into())]);
-        assert_terminal_shortcut_dispatch(&overrides, "ctrl-insert", TestShortcutEffect::InputCopy);
+        for chord in ["ctrl-insert", "ctrl-c"] {
+            assert_terminal_shortcut_dispatch(&overrides, chord, TestShortcutEffect::InputCopy);
+        }
     }
 
     #[test]
@@ -2005,7 +2131,7 @@ mod tests {
             .then(|| cx.new(|cx| NyaInputState::new(cx, "search input text")));
         #[cfg(target_os = "macos")]
         let input: Option<Entity<NyaInputState>> = None;
-        let (_, vcx) = cx.add_window_view(|window, cx| {
+        let (_, ref mut vcx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|_| TerminalKeyDispatchView {
                 app: app.clone(),
                 input: input.clone(),
@@ -2030,10 +2156,16 @@ mod tests {
             }
             if let TestShortcutEffect::Clipboard(case) = effect {
                 if let Some(text) = case.clipboard {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.into()));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        gpui::ClipboardItem::new_string(text.into()),
+                    );
                 }
             } else {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string("paste payload".into()));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    gpui::ClipboardItem::new_string("paste payload".into()),
+                );
             }
         });
         vcx.run_until_parked();
@@ -2065,20 +2197,10 @@ mod tests {
         }
         vcx.run_until_parked();
 
-        #[cfg(not(target_os = "macos"))]
-        if matches!(effect, TestShortcutEffect::InputCopy) {
-            // NyaInput's current baseline uses Ctrl+C, not Ctrl+Insert. An
-            // unbound Ctrl+Insert must leave both clipboard and session alone.
-            assert_eq!(
-                vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
-                    .as_deref(),
-                Some("paste payload")
-            );
-            vcx.simulate_keystrokes("ctrl-c");
-            vcx.run_until_parked();
-        }
-
-        let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        let copied = vcx.update(|_, cx| {
+            cx.read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|item| item.text())
+        });
         match effect {
             TestShortcutEffect::Clipboard(case) => {
                 assert_eq!(

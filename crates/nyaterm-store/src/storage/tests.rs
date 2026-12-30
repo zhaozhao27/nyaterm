@@ -16,6 +16,34 @@ use nyaterm_core::{
 };
 
 #[test]
+fn terminal_scrollback_loads_legacy_limit_and_round_trips_large_and_unlimited_values() {
+    let root = TestTempDir::new("nyaterm-terminal-scrollback");
+    let store = ConnectionStore::open(root.path()).unwrap();
+    store
+        .save_settings_value(&serde_json::json!({
+            "terminal": {"scrollback_lines": 100_000, "future": true}
+        }))
+        .unwrap();
+    let mut settings = store.load_app_settings_summary().unwrap();
+    assert_eq!(settings.terminal_scrollback_limit(), 100_000);
+    for lines in [999_999, 0, 5000] {
+        settings.terminal_scrollback_lines = lines;
+        store.save_terminal_settings(&settings).unwrap();
+        let raw = store.load_settings_value().unwrap();
+        assert_eq!(raw["terminal"]["scrollback_lines"], lines);
+        assert_eq!(raw["terminal"]["future"], true);
+        settings = store.load_app_settings_summary().unwrap();
+        assert_eq!(settings.terminal_scrollback_lines, lines);
+        let expected = if lines == 0 {
+            nyaterm_core::models::settings::MAX_TERMINAL_SCROLLBACK_LINES
+        } else {
+            lines
+        };
+        assert_eq!(settings.terminal_scrollback_limit(), expected as usize);
+    }
+}
+
+#[test]
 fn system_theme_preferences_load_legacy_settings_and_round_trip_future_modes() {
     use nyaterm_core::themes::appearance::ThemeMode;
     let dir = unique_temp_dir("system-theme-compatibility");
@@ -1020,6 +1048,7 @@ fn exports_and_imports_portable_snapshot() {
             is_open: false,
             auto_open: true,
             bind_localhost: true,
+            bind_address: None,
             group_id: Some("tg-1".to_string()),
         }])
         .expect("seed tunnels");
@@ -2404,6 +2433,7 @@ fn load_tunnels_reads_legacy_tunnel_table() {
         is_open: true,
         auto_open: true,
         bind_localhost: true,
+        bind_address: None,
         group_id: None,
     };
     let txn = store.db.begin_write().expect("txn");
@@ -2414,6 +2444,72 @@ fn load_tunnels_reads_legacy_tunnel_table() {
     assert_eq!(loaded, vec![tunnel]);
 
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn rename_connection_keeps_legacy_and_unknown_fields() {
+    let root = TestTempDir::new("nyaterm-rename-legacy");
+    let store = ConnectionStore::open(root.path()).unwrap();
+    let key = entity_key("connections/", "legacy");
+    let mut legacy = serde_json::json!({
+        "id":"legacy", "type":"ssh", "name":"Old", "host":"localhost",
+        "agent_forwarding":true, "future":{"keep":true}
+    });
+    let txn = store.db.begin_write().unwrap();
+    write_json_in_txn(&txn, CONNECTIONS_TABLE, &key, &legacy).unwrap();
+    txn.commit().unwrap();
+    store.rename_connection("legacy", "Old", "New").unwrap();
+    let txn = store.db.begin_read().unwrap();
+    let table = txn.open_table(CONNECTIONS_TABLE).unwrap();
+    let raw = table.get(key.as_str()).unwrap().unwrap();
+    let mut value: serde_json::Value = deserialize_json(raw.value()).unwrap();
+    assert!(
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("updated_at_ms")
+            .unwrap()
+            .is_u64()
+    );
+    legacy["name"] = "New".into();
+    assert_eq!(value, legacy);
+}
+
+#[test]
+fn rename_connection_preserves_current_config_and_encrypted_password() {
+    let root = TestTempDir::new("nyaterm-rename-connection");
+    let store = ConnectionStore::open(root.path()).unwrap();
+    let mut connection = ssh_connection_for_asset("rename");
+    connection.auth = Some(ConnectionAuth {
+        mode: "password".into(),
+        password: Some("fixture".to_string().into()),
+        ..Default::default()
+    });
+    store.save_connection(&connection).unwrap();
+    let original = connection.name.clone();
+    connection.description = Some("changed while editing".into());
+    store.save_connection(&connection).unwrap();
+    let before = connection_password_record(&store, "rename");
+    assert!(store.rename_connection("rename", &original, "  ").is_err());
+    store
+        .rename_connection("rename", &original, "  新名称  ")
+        .unwrap();
+    assert!(
+        store
+            .rename_connection("rename", &original, "stale")
+            .is_err()
+    );
+    let after = connection_password_record(&store, "rename");
+    assert!(before.password.expose_secret() == after.password.expose_secret());
+    drop(store);
+    let store = ConnectionStore::open(root.path()).unwrap();
+    let saved = store.get_connection("rename").unwrap().unwrap();
+    assert_eq!(saved.name, "新名称");
+    assert_eq!(saved.description, connection.description);
+    assert!(saved.auth.unwrap().password.as_deref() == Some("fixture"));
+    store.delete_connection("rename").unwrap();
+    assert!(store.rename_connection("rename", "新名称", "gone").is_err());
+    assert!(store.get_connection("rename").unwrap().is_none());
 }
 
 #[test]
@@ -3636,6 +3732,9 @@ fn save_general_and_diagnostics_settings_roundtrip() {
     summary.startup_mode = nyaterm_core::models::startup::StartupMode::LastSession;
     summary.startup_restore_window_layout = false;
     summary.minimize_to_tray = true;
+    summary.launch_at_login = true;
+    assert!(summary.quake_mode_hotkey.is_empty());
+    summary.quake_mode_hotkey = "ctrl+alt+backquote".into();
     summary.confirm_on_close = false;
     summary.open_new_connection_after_save = true;
     summary.language = "zh-CN".to_string();
@@ -3643,6 +3742,8 @@ fn save_general_and_diagnostics_settings_roundtrip() {
     assert!(saved.startup_mode.restores_last_session());
     assert!(!saved.startup_restore_window_layout);
     assert!(saved.minimize_to_tray);
+    assert!(saved.launch_at_login);
+    assert_eq!(saved.quake_mode_hotkey, "ctrl+alt+backquote");
     assert!(!saved.confirm_on_close);
     assert!(saved.open_new_connection_after_save);
     assert_eq!(saved.language, "zh-CN");
@@ -3661,6 +3762,10 @@ fn save_general_and_diagnostics_settings_roundtrip() {
     let raw = store.load_settings_value().expect("raw");
     assert_eq!(
         raw["general"]["minimize_to_tray"],
+        serde_json::Value::Bool(true)
+    );
+    assert_eq!(
+        raw["general"]["launch_at_login"],
         serde_json::Value::Bool(true)
     );
     assert_eq!(
@@ -3703,7 +3808,7 @@ fn save_general_settings_preserves_every_shipped_ui_language() {
     let store = ConnectionStore::open(&dir).expect("store");
     let mut summary = store.load_app_settings_summary().expect("load");
 
-    for language in ["en", "zh-CN", "zh-TW", "ja", "ko", "fr", "pt-BR"] {
+    for language in ["en", "zh-CN", "zh-TW", "ja", "ko", "fr", "pt-BR", "ru"] {
         summary.language = language.to_string();
         let saved = store.save_general_settings(&summary).expect("save general");
         assert_eq!(saved.language, language, "saved summary for {language}");
@@ -3714,6 +3819,13 @@ fn save_general_settings_preserves_every_shipped_ui_language() {
             "persisted ui.language for {language}"
         );
     }
+
+    drop(store);
+    let store = ConnectionStore::open(&dir).expect("reopen settings");
+    assert_eq!(
+        store.load_app_settings_summary().expect("reload").language,
+        summary.language
+    );
 
     // Legacy aliases stay untouched in storage; the UI resolves them on read.
     summary.language = "pt_BR".to_string();
@@ -4200,7 +4312,7 @@ fn header_status_settings_roundtrip_and_preserve_unknown_ui_fields() {
 }
 
 #[test]
-fn free_type_legacy_default_and_round_trip_preserve_unknown_settings() {
+fn free_type_and_osc52_write_default_on_and_preserve_unknown_settings() {
     let dir = unique_temp_dir("free-type-settings");
     let store = ConnectionStore::open(&dir).unwrap();
     store
@@ -4211,19 +4323,19 @@ fn free_type_legacy_default_and_round_trip_preserve_unknown_settings() {
         .unwrap();
     let mut settings = store.load_app_settings_summary().unwrap();
     assert!(settings.interaction_free_type_enabled);
-    for enabled in [false, true] {
-        settings.interaction_free_type_enabled = enabled;
+    assert!(settings.interaction_allow_osc52_clipboard_write);
+    for (free_type, osc52) in [(true, false), (false, true)] {
+        settings.interaction_free_type_enabled = free_type;
+        settings.interaction_allow_osc52_clipboard_write = osc52;
         let saved = store.save_interaction_settings(&settings).unwrap();
-        assert_eq!(saved.interaction_free_type_enabled, enabled);
-        assert_eq!(
-            store
-                .load_app_settings_summary()
-                .unwrap()
-                .interaction_free_type_enabled,
-            enabled
-        );
+        let loaded = store.load_app_settings_summary().unwrap();
+        for summary in [saved, loaded] {
+            assert_eq!(summary.interaction_free_type_enabled, free_type);
+            assert_eq!(summary.interaction_allow_osc52_clipboard_write, osc52);
+        }
         let raw = store.load_settings_value().unwrap();
-        assert_eq!(raw["interaction"]["free_type_enabled"], enabled);
+        assert_eq!(raw["interaction"]["free_type_enabled"], free_type);
+        assert_eq!(raw["interaction"]["allow_osc52_clipboard_write"], osc52);
         assert_eq!(raw["interaction"]["future_option"]["enabled"], true);
         assert_eq!(raw["future_section"]["value"], 42);
     }
@@ -4259,6 +4371,39 @@ fn retired_ime_setting_survives_loading_and_saving_interaction_settings() {
             serde_json::json!({"keep": true})
         );
     }
+}
+
+#[test]
+fn interaction_default_encoding_roundtrips_all_supported_charsets() {
+    let dir = unique_temp_dir("interaction-default-encoding");
+    let store = ConnectionStore::open(&dir).expect("store");
+    let mut settings = store.load_app_settings_summary().expect("load");
+
+    for encoding in nyaterm_core::character_encoding::CharacterEncoding::ALL {
+        settings.interaction_default_encoding = encoding.label().to_string();
+        let saved = store
+            .save_interaction_settings(&settings)
+            .expect("save interaction settings");
+        assert_eq!(saved.interaction_default_encoding, encoding.label());
+
+        let raw = store.load_settings_value().expect("raw settings");
+        assert_eq!(raw["interaction"]["default_encoding"], encoding.label());
+
+        let loaded = store.load_app_settings_summary().expect("reload");
+        assert_eq!(loaded.interaction_default_encoding, encoding.label());
+    }
+
+    settings.interaction_default_encoding = "shift-jis".to_string();
+    let saved = store
+        .save_interaction_settings(&settings)
+        .expect("save alias");
+    assert_eq!(saved.interaction_default_encoding, "Shift_JIS");
+
+    settings.interaction_default_encoding = "unsupported-encoding".to_string();
+    let saved = store
+        .save_interaction_settings(&settings)
+        .expect("save unsupported encoding");
+    assert_eq!(saved.interaction_default_encoding, "UTF-8");
 }
 
 #[test]
@@ -4348,6 +4493,7 @@ fn app_settings_summary_reads_and_updates_host_key_policy() {
             "quick_cmd_view_mode": "compact",
             "quick_cmd_sort_mode": "useCount",
             "file_explorer_view_mode": "tree",
+            "file_explorer_typing_mode": "select",
             "file_explorer_show_hidden_files": false,
             "file_explorer_auto_sync_cwd_connection_ids": ["conn-1", "conn-1", " ", "conn-2"],
             "file_explorer_favorite_dirs_by_connection_id": {
@@ -4425,6 +4571,10 @@ fn app_settings_summary_reads_and_updates_host_key_policy() {
     assert_eq!(
         summary.ui_file_explorer_view_mode,
         nyaterm_core::TransferBrowserViewMode::Tree
+    );
+    assert_eq!(
+        summary.ui_file_explorer_typing_mode,
+        nyaterm_core::FileExplorerTypingMode::Select
     );
     assert!(!summary.ui_file_explorer_show_hidden_files);
     assert_eq!(
@@ -4521,6 +4671,7 @@ fn app_settings_summary_reads_and_updates_host_key_policy() {
     );
     assert!(summary.startup_mode.restores_last_session());
     assert!(summary.minimize_to_tray);
+    assert!(summary.quake_mode_hotkey.is_empty());
     assert!(!summary.confirm_on_close);
     assert!(summary.enable_screen_lock);
     assert_eq!(summary.idle_lock_minutes, 12);
@@ -4669,6 +4820,7 @@ fn app_settings_summary_reads_and_updates_host_key_policy() {
 
     let mut favorite_update = summary.clone();
     favorite_update.ui_file_explorer_view_mode = nyaterm_core::TransferBrowserViewMode::List;
+    favorite_update.ui_file_explorer_typing_mode = nyaterm_core::FileExplorerTypingMode::Search;
     favorite_update.ui_file_explorer_show_hidden_files = true;
     favorite_update.ui_file_explorer_auto_sync_cwd_connection_ids = vec![
         "conn-3".to_string(),
@@ -4700,6 +4852,10 @@ fn app_settings_summary_reads_and_updates_host_key_policy() {
         nyaterm_core::TransferBrowserViewMode::List
     );
     assert_eq!(
+        updated.ui_file_explorer_typing_mode,
+        nyaterm_core::FileExplorerTypingMode::Search
+    );
+    assert_eq!(
         updated
             .ui_file_explorer_favorite_dirs_by_connection_id
             .get("conn-2"),
@@ -4714,6 +4870,10 @@ fn app_settings_summary_reads_and_updates_host_key_policy() {
     assert_eq!(
         json_path(&stored, &["ui", "file_explorer_view_mode"]).and_then(|value| value.as_str()),
         Some("list")
+    );
+    assert_eq!(
+        json_path(&stored, &["ui", "file_explorer_typing_mode"]).and_then(|value| value.as_str()),
+        Some("search")
     );
     assert_eq!(
         json_path(
@@ -6729,6 +6889,74 @@ fn ai_settings_encrypt_and_merge_masked_provider_secrets() {
 }
 
 #[test]
+fn ai_settings_profile_command_policy_survives_reopen_and_can_be_cleared() {
+    use nyaterm_core::ai::external_agents::command_execution_mode;
+    use nyaterm_core::{AgentCommandExecutionMode as Mode, AiAgentKind};
+
+    let dir = unique_temp_dir("ai-command-policy");
+    let store = ConnectionStore::open(&dir).unwrap();
+    let mut raw = default_settings_value();
+    raw["ai"] = serde_json::json!({
+        "schema_version": 8,
+        "agent_command_execution_mode": "auto",
+        "external_agent_permission_mode": "confirm",
+        "external_agents": [{
+            "id": "builtin-codex", "name": "Codex", "strategy": "codex",
+            "executable": "codex-acp", "enabled": true, "futureField": 123
+        }]
+    });
+    store.save_settings_value(&raw).unwrap();
+    let mut settings = store.load_ai_settings().unwrap();
+    assert_eq!(
+        command_execution_mode(&settings, &AiAgentKind::Codex),
+        Some(Mode::ConfirmEach)
+    );
+    settings.external_agents.as_mut().unwrap()[0].terminal_command_policy = Some(Mode::Auto);
+    store.save_ai_settings(settings).unwrap();
+    drop(store);
+
+    let store = ConnectionStore::open(&dir).unwrap();
+    let mut settings = store.load_ai_settings().unwrap();
+    assert_eq!(
+        command_execution_mode(&settings, &AiAgentKind::Codex),
+        Some(Mode::Auto)
+    );
+    use nyaterm_core::ai::external_agents::permissions::Rule;
+    let profile = &mut settings.external_agents.as_mut().unwrap()[0];
+    let mut permissions = profile.permissions(&settings.external_agent_permission_mode);
+    assert_eq!(permissions.matching_preset(), None);
+    assert_eq!(permissions.read_files, Rule::Ask);
+    permissions.read_files = Rule::Allow;
+    permissions.delete_files = Rule::Deny;
+    profile.terminal_command_policy = None;
+    profile.tool_permissions = Some(permissions);
+    store.save_ai_settings(settings).unwrap();
+    drop(store);
+
+    let store = ConnectionStore::open(&dir).unwrap();
+    let mut settings = store.load_ai_settings().unwrap();
+    let profile = &mut settings.external_agents.as_mut().unwrap()[0];
+    assert_eq!(profile.tool_permissions, Some(permissions));
+    assert_eq!(profile.extra["futureField"], 123);
+    profile.reset_permissions();
+    store.save_ai_settings(settings).unwrap();
+    drop(store);
+
+    let store = ConnectionStore::open(&dir).unwrap();
+    let settings = store.load_ai_settings().unwrap();
+    assert_eq!(
+        command_execution_mode(&settings, &AiAgentKind::Codex),
+        Some(Mode::ConfirmEach)
+    );
+    assert_eq!(
+        settings.external_agents.unwrap()[0].extra["futureField"],
+        123
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn ai_settings_loads_and_normalizes_legacy_embedded_settings() {
     let dir = unique_temp_dir("ai-settings-legacy");
     let store = ConnectionStore::open(&dir).expect("store");
@@ -6888,6 +7116,7 @@ fn quick_commands_round_trip_and_upsert_preserves_created_use_count() {
                 id: "cmd-1".to_string(),
                 label: "List".to_string(),
                 command: "ls -la".to_string(),
+                shortcut: None,
                 category_id: Some("cat-shell".to_string()),
                 description: Some("List files".to_string()),
                 color_tag: Some("blue".to_string()),
@@ -6923,6 +7152,7 @@ fn quick_commands_round_trip_and_upsert_preserves_created_use_count() {
                 id: "cmd-1".to_string(),
                 label: "List all".to_string(),
                 command: "ls -lah".to_string(),
+                shortcut: None,
                 category_id: Some("cat-shell".to_string()),
                 description: None,
                 color_tag: Some("green".to_string()),
@@ -7036,6 +7266,7 @@ fn quick_commands_export_matches_tauri_json_shape() {
             id: "cmd-1".to_string(),
             label: "List".to_string(),
             command: "ls -la".to_string(),
+            shortcut: None,
             category_id: Some("cat-shell".to_string()),
             description: Some("List files".to_string()),
             color_tag: Some("blue".to_string()),
@@ -8877,6 +9108,39 @@ fn deleting_migrated_shared_icon_clears_legacy_references_without_recreating_it(
 }
 
 #[test]
+fn keyword_engine_round_trips_and_preserves_legacy_and_future_settings() {
+    use nyaterm_core::regex_engine::RegexEnginePolicy;
+    let dir = unique_temp_dir("keyword-engine");
+    let store = ConnectionStore::open(&dir).unwrap();
+    let key = "keyword_highlights_engine_policy";
+    for terminal in [
+        serde_json::json!({}),
+        serde_json::json!({(key): "future_engine"}),
+    ] {
+        store
+            .save_settings_value(&serde_json::json!({"terminal": terminal}))
+            .unwrap();
+        let mut config = store.load_keyword_highlights().unwrap();
+        assert_eq!(config.engine_policy, RegexEnginePolicy::Auto);
+        config.enabled = true;
+        store.save_keyword_highlights(&config).unwrap();
+        let saved = store.load_settings_value().unwrap();
+        assert_eq!(saved["terminal"].get(key), terminal.get(key));
+    }
+    let mut config = store.load_keyword_highlights().unwrap();
+    for policy in [RegexEnginePolicy::LinearOnly, RegexEnginePolicy::Auto] {
+        config.engine_policy = policy;
+        store.save_keyword_highlights(&config).unwrap();
+        assert_eq!(
+            store.load_keyword_highlights().unwrap().engine_policy,
+            policy
+        );
+    }
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn editing_keywords_preserves_both_values_of_the_retired_soft_wrap_setting() {
     let dir = unique_temp_dir("keyword-wrap-compatibility");
     let store = ConnectionStore::open(&dir).expect("store");
@@ -9104,6 +9368,12 @@ fn recording_input_opt_in_preserves_legacy_unknown_fields_sync_and_backup() {
         .unwrap();
     let mut settings = source.load_app_settings_summary().unwrap();
     assert!(!settings.recording_include_input);
+    assert_eq!(
+        settings.recording_default_mode,
+        nyaterm_core::RecordingMode::Transcript
+    );
+    settings.recording_default_mode = nyaterm_core::RecordingMode::Asciicast;
+    settings.recording_path_template = "{session}.cast.zst".to_string();
     settings.recording_include_input = true;
     source.save_recording_settings(&settings).unwrap();
     assert_eq!(
@@ -9118,6 +9388,12 @@ fn recording_input_opt_in_preserves_legacy_unknown_fields_sync_and_backup() {
         snapshot.recalculate_hash().unwrap();
         let target = ConnectionStore::open(&target_dir).unwrap();
         target.apply_raw_portable_snapshot(&snapshot).unwrap();
+        let restored = target.load_app_settings_summary().unwrap();
+        assert_eq!(
+            restored.recording_default_mode,
+            nyaterm_core::RecordingMode::Asciicast
+        );
+        assert_eq!(restored.recording_path_template, "{session}.cast.zst");
         assert!(
             target
                 .load_app_settings_summary()
@@ -9953,6 +10229,71 @@ fn default_session_settings_round_trip_per_kind_and_reject_non_objects() {
 }
 
 #[test]
+fn default_session_settings_accept_every_catalog_kind_and_keep_local_distinct() {
+    let root = TestTempDir::new("nyaterm-default-session-every-kind");
+    let store = ConnectionStore::open(root.path()).unwrap();
+    // The catalog key is the connection-kind id, which for a local terminal is
+    // `local` while its serde discriminator is `local_terminal`.
+    let payloads = [
+        ("et", r#"{"name":"","type":"et","host":"localhost"}"#),
+        ("mosh", r#"{"name":"","type":"mosh","host":"localhost"}"#),
+        ("ssh", r#"{"name":"","type":"ssh","host":"localhost"}"#),
+        (
+            "local",
+            r#"{"name":"","type":"local_terminal","shell_path":"default","encoding":"UTF-8"}"#,
+        ),
+        (
+            "telnet",
+            r#"{"name":"","type":"telnet","host":"localhost"}"#,
+        ),
+        (
+            "serial",
+            r#"{"name":"","type":"serial","port_name":"COM1"}"#,
+        ),
+        ("rdp", r#"{"name":"","type":"rdp","host":"localhost"}"#),
+        ("vnc", r#"{"name":"","type":"vnc","host":"localhost"}"#),
+        (
+            "spice",
+            r#"{"name":"","type":"spice","endpoint":{"host":"localhost","port":5900,"tls_port":null}}"#,
+        ),
+        (
+            "adb",
+            r#"{"name":"","type":"adb","device":{"kind":"usb","serial":"dev"}}"#,
+        ),
+        ("ftp", r#"{"name":"","type":"ftp","host":"localhost"}"#),
+        ("sftp", r#"{"name":"","type":"sftp","host":"localhost"}"#),
+        (
+            "browser",
+            r#"{"name":"","type":"browser","url":"https://example.test/"}"#,
+        ),
+    ];
+    for (kind, raw) in payloads {
+        let settings: serde_json::Value = serde_json::from_str(raw).unwrap();
+        store
+            .save_default_session_settings(kind, &settings)
+            .unwrap_or_else(|error| panic!("{kind} defaults should save: {error}"));
+    }
+    let stored = store.load_default_session_settings().unwrap().unwrap();
+    assert_eq!(stored["local"]["type"], "local_terminal");
+    assert_eq!(stored["local"]["encoding"], "UTF-8");
+    for (kind, _) in payloads {
+        assert!(stored.get(kind).is_some(), "{kind} defaults missing");
+    }
+
+    // A payload for a different protocol can never claim this key.
+    let before = store.load_default_session_settings().unwrap();
+    assert!(
+        store
+            .save_default_session_settings(
+                "local",
+                &serde_json::json!({"name":"","type":"ssh","host":"localhost"}),
+            )
+            .is_err()
+    );
+    assert_eq!(store.load_default_session_settings().unwrap(), before);
+}
+
+#[test]
 fn default_session_settings_survive_backup_restore_with_unknown_protocols() {
     let root = unique_temp_dir("defaults-backup");
     let store = ConnectionStore::open(&root).unwrap();
@@ -10498,6 +10839,7 @@ fn mosh_connections_preserve_extensions_credentials_and_native_backup_compatibil
     let source = ConnectionStore::open(&source_dir).unwrap();
     let connection: SavedConnection = serde_json::from_value(serde_json::json!({
         "id":"mosh", "name":"Mosh", "type":"mosh", "host":"example.test", "username":"test",
+        "post_login":{"enabled":true,"command":"a\\p","delay_ms":500,"interpret_escapes":true},
         "mosh":{"udp_port_start":60100,"udp_port_end":60105,"future_option":42},
         "auth":{"mode":"password","password":"fixture-password"}, "future_field":true
     }))
@@ -10520,6 +10862,7 @@ fn mosh_connections_preserve_extensions_credentials_and_native_backup_compatibil
     let assert_mosh = |store: &ConnectionStore| {
         let restored = store.get_connection("mosh").unwrap().unwrap();
         let value = serde_json::to_value(&restored).unwrap();
+        assert_eq!(value["post_login"]["interpret_escapes"], true);
         assert_eq!(value["mosh"]["future_option"], 42);
         assert_eq!(value["future_field"], true);
         assert_eq!(value["mosh"]["udp_port_start"], 60100);
@@ -10919,6 +11262,29 @@ fn action_layouts_roundtrip_preserves_legacy_defaults_and_future_preferences() {
     assert!(store.load_app_settings_summary().is_err());
     assert!(store.save_general_settings(&summary).is_err());
     assert_eq!(store.load_settings_value().unwrap(), raw);
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn legacy_post_login_commands_keep_literal_backslashes_without_a_new_field() {
+    let dir = unique_temp_dir("legacy-post-login");
+    let store = ConnectionStore::open(&dir).unwrap();
+    let original = serde_json::json!({"enabled":true,"command":r"C:\temp\new","delay_ms":500});
+    let connection: SavedConnection = serde_json::from_value(serde_json::json!({
+        "id":"legacy", "name":"Legacy", "type":"ssh", "host":"example.test", "username":"test",
+        "post_login": original
+    }))
+    .unwrap();
+    store.save_connection(&connection).unwrap();
+    let loaded = store
+        .get_connection("legacy")
+        .unwrap()
+        .unwrap()
+        .post_login
+        .unwrap();
+    assert!(!loaded.interpret_escapes);
+    assert_eq!(serde_json::to_value(loaded).unwrap(), original);
     drop(store);
     std::fs::remove_dir_all(dir).ok();
 }
