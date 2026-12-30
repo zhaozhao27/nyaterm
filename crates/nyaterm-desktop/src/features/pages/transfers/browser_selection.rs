@@ -3,7 +3,7 @@ use crate::features::NyaTermApp;
 use crate::models::{TransferBrowserContextTarget, TransferBrowserDragSelectionState};
 use gpui::{ClickEvent, Context, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Window};
 use nyaterm_core::truncate_preview;
-use nyaterm_files::sftp::SftpFileEntry;
+use nyaterm_files::sftp::{RemoteFilePath, SftpFileEntry};
 use std::collections::HashSet;
 
 /// Converts a selection identity key to its display path so raw-path-token is not
@@ -597,19 +597,35 @@ impl NyaTermApp {
             );
             return;
         }
-        if self.settings.summary().transfer_ask_save_location {
-            let remote_paths = entries
-                .into_iter()
-                .map(|entry| entry.remote_path())
-                .collect::<Vec<_>>();
-            self.prompt_transfer_download_directory_and_start(remote_paths, window, cx);
-            return;
-        }
-        let total = entries.len();
         let remote_paths = entries
             .into_iter()
             .map(|entry| entry.remote_path())
             .collect();
+        self.start_sftp_download_jobs_for_paths(remote_paths, window, cx);
+    }
+
+    /// 下载单个条目，不依赖浏览器选择：双击打开在没有外部编辑通道的后端上走这里。
+    pub(in crate::features::pages::transfers) fn start_sftp_download_for_entry(
+        &mut self,
+        entry: SftpFileEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_sftp_download_jobs_for_paths(vec![entry.remote_path()], window, cx);
+    }
+
+    /// 下载按钮与双击打开共用：目录询问、目标解析、入队与状态提示只此一条路径。
+    fn start_sftp_download_jobs_for_paths(
+        &mut self,
+        remote_paths: Vec<RemoteFilePath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.summary().transfer_ask_save_location {
+            self.prompt_transfer_download_directory_and_start(remote_paths, window, cx);
+            return;
+        }
+        let total = remote_paths.len();
         let targets = match self.resolve_transfer_download_targets(remote_paths, None) {
             Ok(targets) => targets,
             Err(error) => {

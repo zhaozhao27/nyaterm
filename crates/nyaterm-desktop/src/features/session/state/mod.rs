@@ -82,6 +82,8 @@ pub(in crate::features) struct SessionFeatureState {
     locked_tabs: HashSet<String>,
     tab_drag: Option<SessionTabDragState>,
     protocols: SessionProtocolRuntimeState,
+    /// 串口会话 → Android 文件服务键。由 Cooker 绑定推导，端口或设备变化时重算。
+    adb_session_keys: HashMap<String, String>,
 }
 
 pub(in crate::features) struct SessionFeatureFocus {
@@ -210,6 +212,7 @@ impl SessionFeatureState {
             locked_tabs: HashSet::new(),
             tab_drag: None,
             protocols: SessionProtocolRuntimeState::default(),
+            adb_session_keys: HashMap::new(),
         }
     }
 

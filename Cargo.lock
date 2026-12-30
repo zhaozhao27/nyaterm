@@ -7993,6 +7993,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nyaterm-cooker"
+version = "2.2.1"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nyaterm-core"
 version = "2.2.1"
 dependencies = [
@@ -8076,6 +8085,7 @@ dependencies = [
  "nyaterm-cloud-storage",
  "nyaterm-completion-runtime",
  "nyaterm-connections-gpui",
+ "nyaterm-cooker",
  "nyaterm-core",
  "nyaterm-executor",
  "nyaterm-file-browser-gpui",

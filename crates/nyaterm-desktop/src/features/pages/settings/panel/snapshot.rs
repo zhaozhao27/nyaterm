@@ -64,6 +64,7 @@ pub(in crate::features) enum SettingsSectionPresentation {
     Transfer,
     Security,
     SyncBackup,
+    Cooker,
 }
 
 #[derive(Clone)]
@@ -125,7 +126,8 @@ impl SettingsSnapshot {
             | SettingsTab::RemoteMonitoring
             | SettingsTab::TerminalGeneral
             | SettingsTab::Search
-            | SettingsTab::Security => self.settings == other.settings,
+            | SettingsTab::Security
+            | SettingsTab::Cooker => self.settings == other.settings,
         }
     }
 }

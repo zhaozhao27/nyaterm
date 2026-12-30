@@ -791,6 +791,7 @@ impl NyaTermApp {
         // from releasing the lease in the middle of that bind.
         !self.android.pending.is_empty()
             || self.session.dialog_temporary_link_protocol() == crate::temporary_ssh_link::TemporaryLinkProtocol::Adb
+            || !self.android.headless.is_empty()
             || self
                 .session
                 .start_pending_entries()
@@ -1101,4 +1102,98 @@ impl NyaTermApp {
             }
         }));
     }
+}
+
+/// 绑定一台 adb 设备并取得其文件服务。
+///
+/// 串口会话（Cooker 绑定）与显式 Android 会话共用：tracker 启动、transport
+/// 校验与服务注册必须一致，否则同一设备会有两份互相顶替的运行时。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::features) fn bind_android_device(
+    component: nyaterm_core::plugins::native::NativeLaunch,
+    tracker: &nyaterm_android::devices::SharedDeviceService,
+    ticket: &nyaterm_android::operation::AdbOperationControl,
+    binding_lease: nyaterm_android::devices::DeviceTrackerLease,
+    device: &nyaterm_core::models::android::AdbDeviceSelector,
+    generation: u64,
+    check_cancelled: &dyn Fn() -> Result<(), nyaterm_android::error::AdbError>,
+    name: String,
+    device_key: String,
+    directory: String,
+    screen: nyaterm_core::models::android::AndroidScreenSettings,
+) -> Result<(AndroidSessionConfig, Arc<AdbFileService>), nyaterm_android::error::AdbError> {
+    check_cancelled()?;
+    let client = AdbClient::local(Some(
+        component
+            .root
+            .join("adb")
+            .join(if cfg!(windows) { "adb.exe" } else { "adb" })
+            .as_path(),
+    ))?
+    .with_component(component)
+    .with_server_manager(tracker.server_manager());
+    tracker.ensure_with_control(&client, ticket)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let snapshot = loop {
+        check_cancelled()?;
+        let snapshot = tracker.snapshot();
+        if snapshot.revision > 0 {
+            break snapshot;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(nyaterm_android::error::AdbError::Timeout);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let binding = client.bind_with_control(device, generation, ticket)?;
+    check_cancelled()?;
+    let snapshot = if snapshot.devices.iter().any(|entry| {
+        entry.serial == binding.serial
+            && entry.status == nyaterm_android::adb::client::DeviceStatus::Online
+            && entry.transport_id == binding.transport_id
+    }) {
+        snapshot
+    } else {
+        // Explicit TCP connect may create the online mapping. Wait for that
+        // new binding's tracker epoch rather than treating it as an old task.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            check_cancelled()?;
+            let current = tracker.snapshot();
+            if current.tracker_generation != snapshot.tracker_generation
+                || current.server_generation != snapshot.server_generation
+            {
+                return Err(nyaterm_android::error::AdbError::Offline);
+            }
+            if current.devices.iter().any(|entry| {
+                entry.serial == binding.serial
+                    && entry.status == nyaterm_android::adb::client::DeviceStatus::Online
+                    && entry.transport_id == binding.transport_id
+            }) {
+                break current;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(nyaterm_android::error::AdbError::Timeout);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    };
+    let files = Arc::new(AdbFileService::new(binding.clone()).with_discovery_lease(binding_lease));
+    tracker.register_runtime_since(&files.runtime, &snapshot)?;
+    Ok((
+        AndroidSessionConfig {
+            access: crate::models::session::AndroidSessionAccess::Adb(Box::new(
+                crate::models::session::AdbSessionAccess { binding, client },
+            )),
+            name,
+            temporary: false,
+            device_key,
+            device: device.clone(),
+            directory,
+            screen,
+            cols: 80,
+            rows: 24,
+        },
+        files,
+    ))
 }

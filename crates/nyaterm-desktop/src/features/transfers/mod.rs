@@ -179,6 +179,18 @@ impl NyaTermApp {
         self.remote_file_service_for_session(&session_id, config, FileAccessPurpose::Interactive)
     }
 
+    /// 文件操作目标的稳定身份。串口会话接入 adb 后含设备键：改绑或解绑都会让
+    /// 延迟操作（删除、重命名确认）对不上而拒绝执行，避免打到另一块板子上。
+    pub(in crate::features) fn file_endpoint_identity(
+        &self,
+        endpoint: &crate::features::file_manager::PaneEndpoint,
+    ) -> Option<String> {
+        let session_id = endpoint.session_id()?;
+        self.session
+            .adb_key_for_session(session_id)
+            .map(|key| format!("{session_id}|{key}"))
+    }
+
     pub(in crate::features) fn file_browser_service_for_session(
         &mut self,
         session_id: &str,
@@ -200,11 +212,18 @@ impl NyaTermApp {
                 .ok_or_else(|| anyhow::anyhow!(nyaterm_android::mtp::Error::Disconnected))
                 .and_then(|config| self.mtp_file_service(&config.device_key))
                 .map(FileBrowserService::Mtp),
-            Some(nyaterm_files::file_browser::FileBrowserBackendKind::Adb) => self
-                .android_config_for_session(session_id)
-                .ok_or_else(|| anyhow::Error::new(nyaterm_android::error::AdbError::Offline))
-                .and_then(|config| self.android.file_service(&config.device_key))
-                .map(FileBrowserService::Adb),
+            Some(nyaterm_files::file_browser::FileBrowserBackendKind::Adb) => {
+                let key = self
+                    .android_config_for_session(session_id)
+                    .map(|config| config.device_key)
+                    .or_else(|| {
+                        self.session
+                            .adb_key_for_session(session_id)
+                            .map(str::to_string)
+                    })
+                    .ok_or_else(|| anyhow::Error::new(nyaterm_android::error::AdbError::Offline))?;
+                self.android.file_service(&key).map(FileBrowserService::Adb)
+            }
             Some(nyaterm_files::file_browser::FileBrowserBackendKind::Local) => {
                 Ok(FileBrowserService::local())
             }

@@ -106,6 +106,7 @@ pub struct NyaTermApp {
     /// Ports and Services: self-contained entities that own their data.
     pub(in crate::features) host_tool_panels: crate::features::remote::HostToolPanels,
     pub(in crate::features) networktools: NetworkToolsFeatureState,
+    pub(in crate::features) cooker: super::cooker::CookerFeatureState,
     pub(in crate::features) remote_desktop: RemoteDesktopFeatureState,
     pub(in crate::features) browser: BrowserFeature,
     pub(in crate::features) android: crate::features::android::AndroidFeatureState,

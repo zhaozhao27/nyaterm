@@ -84,9 +84,11 @@ impl NyaTermApp {
                     .file_browser_backend_support_for_session(session_id)
                     .is_some()
             }),
-            active_session_id
-                .as_deref()
-                .is_some_and(|session_id| self.session.is_disconnected(session_id)),
+            // 串口断线只影响终端；板子的 adb 文件通道按自己的租约判定。
+            active_session_id.as_deref().is_some_and(|session_id| {
+                self.session.is_disconnected(session_id)
+                    && self.session.adb_key_for_session(session_id).is_none()
+            }),
         );
         let panel_height = self.transfer.panel_height().clamp(60., 600.);
         let height_is_resizing = self.transfer.panel_height_is_resizing();

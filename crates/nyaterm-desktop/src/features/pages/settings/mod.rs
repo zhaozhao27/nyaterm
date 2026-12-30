@@ -9,6 +9,7 @@ use nyaterm_ui::{NyaButton, NyaSwitch};
 use super::super::NyaTermApp;
 
 mod ai;
+mod cooker;
 mod flush;
 mod global_search;
 mod inputs;

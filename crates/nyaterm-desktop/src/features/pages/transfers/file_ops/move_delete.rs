@@ -1,5 +1,6 @@
 use crate::features::NyaTermApp;
 use crate::features::pages::transfers::confirmations::file_delete_body;
+use crate::features::transfers::file_operations::FileOperationEndpoint;
 use crate::features::view_widgets::dialogs::ConfirmationOptions;
 use crate::models::{
     TransferJobEvent, TransferJobKind, TransferJobOutput, TransferJobResult, TransferJobState,
@@ -379,6 +380,11 @@ impl NyaTermApp {
         let detail = file_delete_body(backend, &paths);
         self.shell
             .set_status(t!("fileTransfer.statusDeleteConfirmOpened").to_string());
+        // 冻结确认时的活动会话与设备；切换标签或改绑后这次删除作废。
+        let target = self.session.active_id_owned();
+        let identity = target.as_deref().and_then(|session_id| {
+            self.file_endpoint_identity(&FileOperationEndpoint::Session(session_id.to_string()))
+        });
         self.open_structured_confirm_dialog(
             (
                 title,
@@ -386,6 +392,17 @@ impl NyaTermApp {
                 action,
                 ConfirmationOptions::default_action(true),
                 move |app, window, cx| {
+                    let still_current = target.as_deref().is_some_and(|session_id| {
+                        app.session.active_id() == Some(session_id)
+                            && app.file_endpoint_identity(&FileOperationEndpoint::Session(
+                                session_id.to_string(),
+                            )) == identity
+                    });
+                    if !still_current {
+                        app.shell
+                            .set_status(t!("cooker.error.targetChanged").to_string());
+                        return true;
+                    }
                     app.start_sftp_delete_batch(paths.clone(), window, cx);
                     true
                 },

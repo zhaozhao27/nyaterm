@@ -1,0 +1,14 @@
+# 本机 release 编译的并行度：16 核留 4 核给桌面与 I/O。
+[build]
+jobs = 12
+
+# 链接用 lld：多线程，链接大产物（nyaterm 约 300MB）比 GNU ld 快数倍。
+# 只影响链接阶段，产物语义不变（段布局/体积有细微差异）。
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+# Windows 侧（在那台机器上编）：LLVM 的 lld-link 是 link.exe 的 drop-in。
+# 路径用绝对路径，避免依赖 PATH 刷新。
+[target.x86_64-pc-windows-msvc]
+linker = "C:\\Program Files\\LLVM\\bin\\lld-link.exe"

@@ -258,7 +258,7 @@ def create_deb(stage, output, version, machine=None):
             Priority: optional
             Architecture: {}
             Maintainer: NyaTerm compatibility packaging <noreply@github.com>
-            Depends: bash, {}
+            Depends: bash, {}, adb, fastboot
             Recommends: libvulkan1 | mesa-vulkan-drivers
             Description: NyaTerm Ubuntu 20.04 compatibility build with GPU rendering and a CPU fallback
              Includes MCP and private Mesa runtime; native protocol components are installed separately.

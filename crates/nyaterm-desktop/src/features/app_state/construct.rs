@@ -181,6 +181,7 @@ impl NyaTermApp {
         activity_bar_layout.ensure_plugin_entry();
         activity_bar_layout.ensure_remote_monitor_entries();
         activity_bar_layout.ensure_host_tool_entries();
+        activity_bar_layout.ensure_cooker_entry();
         settings.ui_activity_bar_left_top = activity_bar_layout.left_top.clone();
         settings.ui_activity_bar_right_bottom = activity_bar_layout.right_bottom.clone();
         settings.ui_activity_bar_hidden_items = activity_bar_layout.hidden_items.clone();
@@ -474,6 +475,7 @@ impl NyaTermApp {
             remote_panels,
             host_tool_panels,
             networktools,
+            cooker: Default::default(),
             remote_desktop: RemoteDesktopFeatureState::new(cx.focus_handle()),
             browser: BrowserFeature::default(),
             android: crate::features::android::AndroidFeatureState::new(android_devices),
@@ -573,6 +575,8 @@ impl NyaTermApp {
         }
 
         app.update_custom_icons(custom_icons, cx);
+        // 串口会话的文件浏览依赖 Cooker 绑定快照，不等面板第一次渲染。
+        app.ensure_cooker_pump(cx);
         // The cached settings panel starts on General, even before navigation
         // opens it. Build that tab's input before publishing its first snapshot.
         app.ensure_settings_tab_inputs(crate::models::SettingsTab::General, cx);

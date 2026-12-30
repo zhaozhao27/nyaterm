@@ -16,6 +16,8 @@ pub(in crate::features) mod labels;
 mod mtp;
 mod performance;
 mod runtime;
+
+pub(in crate::features) use runtime::bind_android_device;
 mod settings;
 mod surface;
 #[cfg(test)]
@@ -24,7 +26,7 @@ mod toolbar;
 mod view;
 
 // Attempts survive window transfers; a window-local counter can accept stale results.
-fn next_generation() -> u64 {
+pub(in crate::features) fn next_generation() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -140,6 +142,9 @@ pub(in crate::features) struct AndroidFeatureState {
     cleanup: Vec<CleanupTicket>,
     pub(super) retired_textures: Vec<ScreenTexture>,
     pub(in crate::features) pending: HashMap<String, String>,
+    /// 串口会话通过 Cooker 绑定要求保留的设备键。没有标签页，但同样算消费者：
+    /// 回收、发现租约和跨窗摘除都按它判断。
+    pub(super) headless: HashSet<String>,
     pub(super) tracker: SharedDeviceService,
     pub(super) clock: Option<gpui::Task<()>>,
     pub(super) tracker_revision: (u64, u64),
@@ -166,6 +171,7 @@ impl AndroidFeatureState {
             cleanup: Vec::new(),
             retired_textures: Vec::new(),
             pending: HashMap::new(),
+            headless: HashSet::new(),
             tracker,
             clock: None,
             tracker_revision: (0, 0),
@@ -223,6 +229,7 @@ impl AndroidFeatureState {
     ) -> anyhow::Result<Arc<AdbFileService>> {
         self.devices
             .get(key)
+            .filter(|device| device.files.runtime.is_valid())
             .map(|device| device.files.clone())
             .ok_or_else(|| anyhow::Error::new(nyaterm_android::error::AdbError::Offline))
     }
@@ -248,6 +255,7 @@ impl AndroidFeatureState {
         self.cleanup.retain(|ticket| !ticket.is_complete());
         self.devices.retain(|key, lease| {
             consumers.contains(key)
+                || self.headless.contains(key)
                 || self.pending.contains_key(key)
                 || Arc::strong_count(&lease.files) > Arc::strong_count(&lease.owners)
         });
@@ -380,7 +388,10 @@ impl AndroidFeatureState {
             })
             .collect();
         for (key, _) in &devices {
-            if !self.views.values().any(|view| &view.device_key == key) {
+            // 串口会话仍在本窗口使用该设备时不能摘除，否则侧栏再也查不到服务。
+            if !self.views.values().any(|view| &view.device_key == key)
+                && !self.headless.contains(key)
+            {
                 self.devices.remove(key);
             }
         }

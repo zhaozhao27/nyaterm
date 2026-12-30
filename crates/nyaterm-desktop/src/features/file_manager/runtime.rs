@@ -586,6 +586,8 @@ impl NyaTermApp {
             return;
         }
         let count = selection.entries.len();
+        // 冻结确认时的目标：期间改绑到另一台设备就放弃这次删除。
+        let identity = self.file_endpoint_identity(&selection.endpoint);
         self.open_confirm_dialog(
             (
                 t!("fileExplorer.delete").to_string(),
@@ -593,6 +595,11 @@ impl NyaTermApp {
                 t!("fileExplorer.delete").to_string(),
                 ConfirmationOptions::default_action(true),
                 move |app, _, cx| {
+                    if app.file_endpoint_identity(&selection.endpoint) != identity {
+                        app.shell
+                            .set_status(t!("cooker.error.targetChanged").to_string());
+                        return true;
+                    }
                     for entry in &selection.entries {
                         app.submit_file_mutation(
                             origin.clone(),
@@ -624,6 +631,7 @@ impl NyaTermApp {
             return;
         }
         self.forget_text_inputs("file-manager.name");
+        let identity = self.file_endpoint_identity(&selection.endpoint);
         let initial = if matches!(kind, FileManagerNameKind::Rename) {
             selection
                 .entries
@@ -654,6 +662,11 @@ impl NyaTermApp {
                     .into_any_element()
                 },
                 move |app, _, cx| {
+                    if app.file_endpoint_identity(&selection.endpoint) != identity {
+                        app.shell
+                            .set_status(t!("cooker.error.targetChanged").to_string());
+                        return true;
+                    }
                     let name = app
                         .existing_text_input("file-manager.name")
                         .map(|field| field.read(cx).value(cx))

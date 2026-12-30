@@ -65,7 +65,18 @@ impl NyaTermApp {
             crate::models::SessionLaunchConfig::AdbShell(config)
             | crate::models::SessionLaunchConfig::AdbFiles(config)
             | crate::models::SessionLaunchConfig::AdbScreen(config) => config,
-            _ => return None,
+            // 串口会话接入 Cooker 绑定的 adb 设备：用该租约的初始目录，不能落回本机 home。
+            _ => {
+                let key = self.session.adb_key_for_session(session_id)?;
+                return Some(
+                    self.android
+                        .devices
+                        .get(key)
+                        .map(|lease| lease.config.directory.clone())
+                        .filter(|directory| !directory.is_empty())
+                        .unwrap_or_else(nyaterm_core::models::android::default_android_directory),
+                );
+            }
         };
         Some(if config.directory.is_empty() {
             nyaterm_core::models::android::default_android_directory()
@@ -208,8 +219,10 @@ impl NyaTermApp {
             return;
         };
         self.validate_android_browser_cache(&session_id);
+        // 串口会话的板子文件通道不随串口断线失效。
         if self.session.active_file_browser_backend().is_none()
-            || self.session.is_disconnected(&session_id)
+            || (self.session.is_disconnected(&session_id)
+                && self.session.adb_key_for_session(&session_id).is_none())
             || self.transfer.has_browser_session_cache(&session_id)
             || self.transfer.browser_view().loading
             || self.transfer.browser_view().error.is_some()

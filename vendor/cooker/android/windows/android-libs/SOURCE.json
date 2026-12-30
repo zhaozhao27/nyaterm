@@ -1,0 +1,7 @@
+{
+  "target": "x86_64-pc-windows-msvc",
+  "source": {
+    "name": "FFmpeg BtbN n8.1 win64 gpl-shared",
+    "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip"
+  }
+}

@@ -13,7 +13,7 @@ use gpui::ListState;
 use nyaterm_core::AiExecutionProfile;
 use nyaterm_files::file_browser::FileBrowserBackendKind;
 use nyaterm_transport::{SessionEvent, SessionInfo, SessionKind, SessionManager, SshSessionConfig};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -529,7 +529,12 @@ impl SessionFeatureState {
         &self,
         session_id: &str,
     ) -> Option<FileBrowserBackendKind> {
-        if self.is_disconnected(session_id) {
+        // 串口断线只影响终端，板子的文件通道仍可用；其他会话断线即不可浏览。
+        if self.is_disconnected(session_id)
+            && self
+                .session_info(session_id)
+                .is_none_or(|info| info.kind != SessionKind::Serial)
+        {
             return None;
         }
         self.file_browser_backend_support_for_session(session_id)
@@ -552,6 +557,11 @@ impl SessionFeatureState {
                 },
             ),
             SessionKind::LocalPty => Some(FileBrowserBackendKind::Local),
+            // 串口会话的文件浏览走 Cooker 绑定的 adb 设备；没绑定时保持不支持。
+            SessionKind::Serial => self
+                .adb_session_keys
+                .get(session_id)
+                .map(|_| FileBrowserBackendKind::Adb),
             SessionKind::Ftp => Some(FileBrowserBackendKind::Remote),
             SessionKind::Et | SessionKind::Mosh | SessionKind::Ssh => self
                 .metadata(session_id)
@@ -561,6 +571,32 @@ impl SessionFeatureState {
             _ => None,
         }
     }
+    /// 串口会话对应的 Android 文件服务键。
+    pub(in crate::features) fn adb_key_for_session(&self, session_id: &str) -> Option<&str> {
+        self.adb_session_keys.get(session_id).map(String::as_str)
+    }
+
+    /// 覆盖整张映射；返回设备键发生变化的会话，供调用方失效旧列表。
+    pub(in crate::features) fn set_adb_session_keys(
+        &mut self,
+        keys: HashMap<String, String>,
+    ) -> Vec<String> {
+        if self.adb_session_keys == keys {
+            return Vec::new();
+        }
+        let mut changed: Vec<String> = self
+            .adb_session_keys
+            .keys()
+            .chain(keys.keys())
+            .filter(|id| self.adb_session_keys.get(*id) != keys.get(*id))
+            .cloned()
+            .collect();
+        changed.sort();
+        changed.dedup();
+        self.adb_session_keys = keys;
+        changed
+    }
+
     pub(in crate::features) fn active_file_browser_backend(
         &self,
     ) -> Option<FileBrowserBackendKind> {

@@ -744,7 +744,13 @@ impl NyaTermApp {
                                 self.mcp
                                     .capabilities
                                     .terminal_executions
-                                    .recovery_required(&session_id),
+                                    .recovery_required(&session_id)
+                                    && !self.session.metadata(&session_id).is_some_and(|metadata| {
+                                        matches!(
+                                            metadata.launch_config,
+                                            crate::models::session::SessionLaunchConfig::Serial(_)
+                                        )
+                                    }),
                                 |menu| {
                                     let recovery_id = session_id.clone();
                                     menu.child(rows.item(

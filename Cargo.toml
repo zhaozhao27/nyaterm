@@ -22,6 +22,7 @@ members = [
     "crates/nyaterm-host-tools-gpui",
     "crates/nyaterm-remote-monitor-gpui",
     "crates/nyaterm-connections-gpui",
+    "crates/nyaterm-cooker",
     "crates/nyaterm-file-browser-gpui",
     "crates/nyaterm-ai-gpui",
     "crates/nyaterm-notes-gpui",

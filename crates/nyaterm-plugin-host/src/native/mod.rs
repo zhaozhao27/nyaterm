@@ -118,6 +118,10 @@ impl NativeService {
                     registry.reap();
                 }
                 refresh(&registry, &snapshots, &changed);
+                if let Ok(registry) = &mut registry {
+                    import_bundled(registry, &snapshots, &changed, &stop);
+                }
+                refresh(&registry, &snapshots, &changed);
                 while let Ok(request) = receiver.recv() {
                     match request {
                         Request::Stop => break,
@@ -381,6 +385,79 @@ fn refresh(
         });
     }
 }
+/// 首次启动导入随包附带的签名组件（`<exe>/native-components/<slug>.zip`）。
+/// 只在该组件未安装且未被用户禁用时执行；签名由包内 manifest 校验，不联网。
+fn import_bundled(
+    registry: &mut Registry,
+    snapshots: &Arc<RwLock<Vec<NativeSnapshot>>>,
+    changed: &Arc<dyn Fn() + Send + Sync>,
+    stop: &Arc<AtomicBool>,
+) {
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    let Some(directory) = executable.parent().map(|parent| parent.join("native-components")) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("zip") {
+            continue;
+        }
+        let Some(id) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| {
+                NativeComponentId::ALL
+                    .into_iter()
+                    .find(|id| id.slug() == stem)
+            })
+        else {
+            continue;
+        };
+        if registry
+            .selection(id)
+            .ok()
+            .and_then(|selection| selection.active)
+            .is_some()
+        {
+            continue;
+        }
+        if registry
+            .preferences
+            .components
+            .get(&id)
+            .is_some_and(|preference| preference.disabled || preference.uninstall_pending)
+        {
+            continue;
+        }
+        let check = || {
+            if stop.load(Ordering::Acquire) {
+                Err(PluginError::new(
+                    ErrorCode::Shutdown,
+                    "Component service stopped",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let result = change(registry, id, NativeAction::Import(path), &check, snapshots, changed);
+        registry.reap();
+        // 与 Request::Change 的收尾一致：导入结束必须放掉 phase，否则插件页卡在安装中。
+        update(snapshots, id, changed, |snapshot| {
+            snapshot.phase = None;
+            snapshot.error = result
+                .as_ref()
+                .err()
+                .filter(|error| error.code != ErrorCode::Cancelled)
+                .cloned();
+        });
+    }
+}
+
 fn client() -> PluginResult<reqwest::blocking::Client> {
     // Blocking Response::read applies this timeout to each read. The async
     // read_timeout wrapper requires a Tokio reactor on the polling thread,

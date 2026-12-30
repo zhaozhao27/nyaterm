@@ -72,6 +72,7 @@ pub(crate) enum NavItem {
     SecurityAuth,
     SyncBackupHistory,
     Recording,
+    Cooker,
 }
 
 impl NavItem {
@@ -98,6 +99,7 @@ impl NavItem {
             NavItem::SecurityAuth => "securityAuth.title",
             NavItem::SyncBackupHistory => "panel.syncBackupHistory",
             NavItem::Recording => "recording.panelTitle",
+            NavItem::Cooker => "panel.cooker",
             NavItem::Workspace => return None,
         })
     }
@@ -180,6 +182,7 @@ impl NavItem {
             NavItem::SecurityAuth => "Security / Auth",
             NavItem::SyncBackupHistory => "Sync / Backup",
             NavItem::Recording => "Recording",
+            NavItem::Cooker => "Cooker",
         }
     }
 
@@ -205,6 +208,7 @@ impl NavItem {
             NavItem::SyncBackupHistory => "Cloud Sync",
             NavItem::SecurityAuth => "Security",
             NavItem::Recording => "Recording",
+            NavItem::Cooker => "Cooker",
             NavItem::Settings => "Settings",
             NavItem::Plugins => "Plugins",
             NavItem::Workspace => "Workspace",
@@ -236,6 +240,7 @@ impl NavItem {
             NavItem::Services => "icons/services.svg",
             NavItem::NetworkTools => "icons/networktools.svg",
             NavItem::Recording => "icons/record.svg",
+            NavItem::Cooker => "icons/cooker.svg",
             NavItem::Workspace => "icons/workspace.svg",
         }
     }
@@ -250,6 +255,7 @@ impl NavItem {
                 | NavItem::SecurityAuth
                 | NavItem::SyncBackupHistory
                 | NavItem::Plugins
+                | NavItem::Cooker
         )
     }
 
@@ -302,6 +308,7 @@ impl NavItem {
             NavItem::SecurityAuth => "securityAuth",
             NavItem::SyncBackupHistory => "syncBackupHistory",
             NavItem::Recording => "recording",
+            NavItem::Cooker => "cooker",
         }
     }
 
@@ -329,6 +336,7 @@ impl NavItem {
             "securityAuth" | "security" => Some(NavItem::SecurityAuth),
             "syncBackupHistory" | "syncBackup" => Some(NavItem::SyncBackupHistory),
             "recording" => Some(NavItem::Recording),
+            "cooker" => Some(NavItem::Cooker),
             _ => None,
         }
     }
@@ -481,6 +489,8 @@ impl Default for ActivityBarLayoutState {
                 "fileExplorer".to_string(),
                 "notes".to_string(),
                 "network".to_string(),
+                "networktools".to_string(),
+                "cooker".to_string(),
                 "securityAuth".to_string(),
             ],
             left_bottom: vec![
@@ -528,6 +538,7 @@ impl ActivityBarLayoutState {
         layout.ensure_plugin_entry();
         layout.ensure_remote_monitor_entries();
         layout.ensure_host_tool_entries();
+        layout.ensure_cooker_entry();
         settings.ui_activity_bar_left_top = layout.left_top;
         settings.ui_activity_bar_left_bottom = layout.left_bottom;
         settings.ui_activity_bar_right_top = layout.right_top;
@@ -608,6 +619,33 @@ impl ActivityBarLayoutState {
                 .unwrap_or(self.right_top.len());
             self.right_top.insert(insert_at, id.into());
         }
+    }
+
+    /// Cooker 面板放在左栏上部（networktools 之后）。
+    ///
+    /// 上一版把它插在左下 settings 前面；只迁移这种位置，用户后来自己挪过的不动。
+    pub(crate) fn ensure_cooker_entry(&mut self) {
+        if let Some((zone, index)) = self.find_entry("cooker") {
+            let ours = zone == ActivityBarZone::LeftBottom
+                && self
+                    .left_bottom
+                    .get(index + 1)
+                    .map(|next| next == "settings")
+                    .unwrap_or(true);
+            if !ours {
+                return;
+            }
+            self.zone_mut(zone).remove(index);
+        }
+        let insert_at = self
+            .left_top
+            .iter()
+            .position(|id| id == "networktools")
+            .map(|index| index + 1)
+            .or_else(|| self.left_top.iter().position(|id| id == "network"))
+            .map(|index| index + 1)
+            .unwrap_or(self.left_top.len());
+        self.left_top.insert(insert_at, "cooker".to_string());
     }
 
     /// Add the new entry before restoring panels, without changing saved placement.

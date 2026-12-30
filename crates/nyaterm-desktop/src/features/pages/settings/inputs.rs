@@ -164,6 +164,7 @@ impl NyaTermApp {
             SettingsTab::Transfer => self.ensure_transfer_inputs(cx),
             SettingsTab::Security => self.ensure_security_inputs(cx),
             SettingsTab::SyncBackup => self.ensure_cloud_sync_settings_inputs(cx),
+            SettingsTab::Cooker => self.ensure_cooker_settings_inputs(cx),
         }
     }
 

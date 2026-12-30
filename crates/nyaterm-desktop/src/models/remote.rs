@@ -20,6 +20,7 @@ pub(crate) enum SettingsTab {
     Transfer,
     Security,
     SyncBackup,
+    Cooker,
 }
 
 impl SettingsTab {
@@ -39,6 +40,7 @@ impl SettingsTab {
             Self::Transfer => "settings.groupTransfer",
             Self::Security => "settings.groupSecurity",
             Self::SyncBackup => "settings.groupSyncBackup",
+            Self::Cooker => "settings.cooker",
         }
     }
 
@@ -59,6 +61,7 @@ impl SettingsTab {
             Self::Transfer => "icons/settings/transfer.svg",
             Self::Security => "icons/settings/security.svg",
             Self::SyncBackup => "icons/settings/backup.svg",
+            Self::Cooker => "icons/cooker.svg",
         }
     }
 
@@ -71,7 +74,7 @@ impl SettingsTab {
                 Some("terminal_session")
             }
             Self::AiGeneral | Self::AiModels | Self::AiRules | Self::AiAgents => Some("ai_group"),
-            Self::Transfer | Self::Security | Self::SyncBackup => None,
+            Self::Transfer | Self::Security | Self::SyncBackup | Self::Cooker => None,
         }
     }
 }

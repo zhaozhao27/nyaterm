@@ -1,0 +1,54 @@
+{
+  "flashes": [
+    {
+      "name": "sfc0",
+      "flash_type": "nor",
+      "total_kb": 16384,
+      "erase_block_kb": 32,
+      "entries": [
+        {
+          "name": "boot",
+          "offset_kb": 0,
+          "size_kb": 256,
+          "fs_type": "squashfs"
+        },
+        {
+          "name": "tag",
+          "offset_kb": 256,
+          "size_kb": 512,
+          "fs_type": "squashfs"
+        },
+        {
+          "name": "kernel",
+          "offset_kb": 768,
+          "size_kb": 4096,
+          "fs_type": "squashfs"
+        },
+        {
+          "name": "rootfs",
+          "offset_kb": 4864,
+          "size_kb": 4096,
+          "fs_type": "squashfs"
+        },
+        {
+          "name": "recovery",
+          "offset_kb": 8960,
+          "size_kb": 2560,
+          "fs_type": "squashfs"
+        },
+        {
+          "name": "system",
+          "offset_kb": 11520,
+          "size_kb": 4608,
+          "fs_type": "squashfs"
+        },
+        {
+          "name": "config",
+          "offset_kb": 16128,
+          "size_kb": 256,
+          "fs_type": "squashfs"
+        }
+      ]
+    }
+  ]
+}

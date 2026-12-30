@@ -147,7 +147,14 @@ impl NyaTermApp {
                     self.open_legacy_transfer_editor(entry, session, window, cx)
                 }
                 FileOpenMode::Default => {
-                    self.open_transfer_external_for_session(entry, session, cx)
+                    if !self.redirect_external_open_to_download(
+                        &entry,
+                        session.as_deref(),
+                        window,
+                        cx,
+                    ) {
+                        self.open_transfer_external_for_session(entry, session, cx);
+                    }
                 }
                 FileOpenMode::System => self.open_transfer_system_for_session(entry, session, cx),
             }

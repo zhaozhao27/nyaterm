@@ -1,0 +1,1 @@
+libusb-1.0.dll: libusb 1.0.27 (VS2022 x64), https://github.com/libusb/libusb/releases/tag/v1.0.27, LGPL-2.1

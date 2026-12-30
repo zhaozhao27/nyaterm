@@ -55,3 +55,6 @@ nyaterm-portable
 /src-tauri
 docs/
 .agents/
+
+# Extracted from the adjacent ZIP when needed.
+/vendor/cooker/android/windows/avcodec-62.dll

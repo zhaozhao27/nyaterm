@@ -2,7 +2,6 @@ use super::DesktopController;
 use crate::features::WorkspaceCloseSnapshot;
 use crate::features::shell::tray::show_window as show_tray_window;
 use futures::FutureExt as _;
-use gpui::AppContext as _;
 use gpui::Context;
 use gpui::Task;
 use nyaterm_core::DeviceWindowManifest;

@@ -491,7 +491,10 @@ impl NyaTermApp {
             self.terminal.clear_active_session_assist();
         }
         self.prune_workspace_split();
-        self.mark_file_manager_session_disconnected(session_id, true, cx);
+        // 串口会话映射到 adb 设备时，文件面板走的是另一条通道，不跟着断。
+        if self.session.adb_key_for_session(session_id).is_none() {
+            self.mark_file_manager_session_disconnected(session_id, true, cx);
+        }
         cx.notify();
     }
 

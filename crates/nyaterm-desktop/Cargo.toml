@@ -14,6 +14,7 @@ nyaterm-remote-monitor-gpui.workspace = true
 nyaterm-connections-gpui.workspace = true
 nyaterm-file-browser-gpui.workspace = true
 nyaterm-ai-gpui.workspace = true
+nyaterm-cooker = { path = "../nyaterm-cooker" }
 nyaterm-notes-gpui.workspace = true
 nyaterm-host-tools-gpui.workspace = true
 nyaterm-executor.workspace = true

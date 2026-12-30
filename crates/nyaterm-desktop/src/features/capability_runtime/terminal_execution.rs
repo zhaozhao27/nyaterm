@@ -826,6 +826,13 @@ impl NyaTermApp {
         profile
     }
 
+    /// 串口会话不做恢复守卫：命令发不进去时用户直接在终端里敲，守卫只会碍事。
+    fn session_is_serial(&self, session_id: &str) -> bool {
+        self.session.metadata(session_id).is_some_and(|metadata| {
+            matches!(metadata.launch_config, SessionLaunchConfig::Serial(_))
+        })
+    }
+
     fn allows_auto_posix_promotion(&self, session_id: &str) -> bool {
         self.session.metadata(session_id).is_some_and(|metadata| {
             metadata.ai_execution_profile == AiExecutionProfile::Auto
@@ -1126,11 +1133,19 @@ impl NyaTermApp {
                 .pending_posix_executions
                 .contains_key(&request.session_id)
         {
-            let recovering = self
-                .mcp
-                .capabilities
-                .terminal_executions
-                .recovery_required(&request.session_id);
+            // 串口会话永不报告恢复态；残留守卫顺手清掉。
+            if self.session_is_serial(&request.session_id) {
+                self.mcp
+                    .capabilities
+                    .terminal_executions
+                    .confirm_recovered(&request.session_id);
+            }
+            let recovering = !self.session_is_serial(&request.session_id)
+                && self
+                    .mcp
+                    .capabilities
+                    .terminal_executions
+                    .recovery_required(&request.session_id);
             Self::reject_terminal_execution(
                 self,
                 request,

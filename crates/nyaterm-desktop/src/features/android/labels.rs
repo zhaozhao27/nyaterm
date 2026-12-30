@@ -25,7 +25,7 @@ pub(in crate::features) fn screen_validation_message(
     .into_owned()
 }
 
-pub(super) enum AndroidError {
+pub(in crate::features) enum AndroidError {
     Backend(AdbError),
     Fatal(String),
     Disconnected,
@@ -65,7 +65,7 @@ impl AndroidError {
             Self::JobFailed => "JobFailed",
         }
     }
-    pub(super) fn message(&self) -> String {
+    pub(in crate::features) fn message(&self) -> String {
         match self {
             Self::Backend(error) => adb_error_message(error),
             Self::Fatal(code) => fatal_message(code).into_owned(),

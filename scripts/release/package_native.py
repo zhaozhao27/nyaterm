@@ -888,7 +888,7 @@ def create_linux_deb(
             Priority: optional
             Architecture: {linux_deb_arch(info.target)}
             Maintainer: Kang <noreply@nyaterm.app>
-            Depends: {dependencies}
+            Depends: {dependencies}, adb, fastboot
             Recommends: libvulkan1 | mesa-vulkan-drivers
             Description: NyaTerm native GPUI terminal and SSH client
              Native terminal workspace with SSH, SFTP and remote operations.

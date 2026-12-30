@@ -214,6 +214,7 @@ impl SettingsPanel {
                 settings_nav_item(SettingsTab::Transfer),
                 settings_nav_item(SettingsTab::Security),
                 settings_nav_item(SettingsTab::SyncBackup),
+                settings_nav_item(SettingsTab::Cooker),
             ]),
         ]
     }
@@ -246,6 +247,7 @@ impl SettingsPanel {
             SettingsTab::Transfer => self.transfer_settings_section(cx).into_any_element(),
             SettingsTab::Security => self.security_settings_section(cx).into_any_element(),
             SettingsTab::SyncBackup => self.cloud_sync_settings_section(cx).into_any_element(),
+            SettingsTab::Cooker => self.cooker_settings_section(cx).into_any_element(),
         }
     }
 
@@ -383,6 +385,7 @@ fn settings_tab_nav_id(tab: SettingsTab) -> &'static str {
         SettingsTab::Transfer => "settings-tab-transfer",
         SettingsTab::Security => "settings-tab-security",
         SettingsTab::SyncBackup => "settings-tab-sync-backup",
+        SettingsTab::Cooker => "settings-tab-cooker",
     }
 }
 
@@ -403,6 +406,7 @@ fn settings_tab_from_nav_id(id: &str) -> Option<SettingsTab> {
         "settings-tab-transfer" => Some(SettingsTab::Transfer),
         "settings-tab-security" => Some(SettingsTab::Security),
         "settings-tab-sync-backup" => Some(SettingsTab::SyncBackup),
+        "settings-tab-cooker" => Some(SettingsTab::Cooker),
         _ => None,
     }
 }

@@ -362,6 +362,10 @@ impl SettingsPanel {
         })
     }
 
+    pub(in crate::features::pages::settings) fn app_entity(&self) -> Option<Entity<NyaTermApp>> {
+        self.app.upgrade()
+    }
+
     pub(in crate::features::pages::settings) fn app_runtime(
         &self,
         cx: &Context<Self>,

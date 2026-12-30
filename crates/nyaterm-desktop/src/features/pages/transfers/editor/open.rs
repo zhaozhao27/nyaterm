@@ -172,6 +172,36 @@ impl NyaTermApp {
         );
     }
 
+    /// adb/mtp 没有外部编辑通道：把“打开”降级为下载，与下载按钮共用重名策略。
+    /// 下载队列按活动会话解析来源，源不是活动会话时返回 false 保持原行为。
+    pub(in crate::features) fn redirect_external_open_to_download(
+        &mut self,
+        entry: &SftpFileEntry,
+        session_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(source) = session_id
+            .map(str::to_string)
+            .or_else(|| self.session.active_id_owned())
+        else {
+            return false;
+        };
+        if !matches!(
+            self.session.file_browser_backend_for_session(&source),
+            Some(nyaterm_files::file_browser::FileBrowserBackendKind::Adb)
+                | Some(nyaterm_files::file_browser::FileBrowserBackendKind::Mtp)
+        ) || self.session.active_id() != Some(source.as_str())
+        {
+            return false;
+        }
+        self.shell.set_status(
+            "external editing is unavailable for this backend; downloaded instead".to_string(),
+        );
+        self.start_sftp_download_for_entry(entry.clone(), window, cx);
+        true
+    }
+
     pub(in crate::features) fn open_legacy_transfer_editor(
         &mut self,
         entry: SftpFileEntry,
@@ -192,6 +222,14 @@ impl NyaTermApp {
                 self.open_transfer_editor_direct_for_session(entry, session_id, window, cx)
             }
             RemoteFileTextKind::Binary => {
+                if self.redirect_external_open_to_download(
+                    &entry,
+                    session_id.as_deref(),
+                    window,
+                    cx,
+                ) {
+                    return;
+                }
                 self.transfer
                     .set_browser_status("known binary file opened externally");
                 self.open_transfer_external_for_session(entry, session_id, cx);
@@ -310,14 +348,21 @@ impl NyaTermApp {
 
     pub(in crate::features) fn open_unknown_transfer_file_external(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(state) = self.transfer.take_unknown_file_dialog() else {
             cx.notify();
             return;
         };
-        self.open_transfer_external_for_session(state.entry, state.session_id, cx);
+        if !self.redirect_external_open_to_download(
+            &state.entry,
+            state.session_id.as_deref(),
+            window,
+            cx,
+        ) {
+            self.open_transfer_external_for_session(state.entry, state.session_id, cx);
+        }
     }
 
     pub(in crate::features) fn open_unknown_transfer_file_internal(
